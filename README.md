@@ -37,6 +37,7 @@ deepseek-harness 插件：统一管理多个 AI 编程服务的账号，并把�
 - [用量徽标与 Token 用量](#用量徽标与-token-用量)
 - [配置项](#配置项)
 - [开发](#开发)
+- [开发环境运行指南（macOS 实测）](docs/dev-run-guide.md) ← **看不懂从哪开始？先读这份短文档**
 
 ---
 
@@ -1150,6 +1151,9 @@ CodeBuddy 账号列表，而不是本插件备份。两者结构完全不同：
 凭据 → 3 条变红；`mergeAccounts` 去掉文件内去重 → 1 条变红。
 
 ## 开发
+
+> 📖 **只想把工程在 macOS 上跑起来？** 跳过本节长文，直接看
+> [`docs/dev-run-guide.md`](docs/dev-run-guide.md) —— 全步骤实测版。
 
 ```sh
 pnpm test          # 单元测试（快速，无网络，全部 mock）
