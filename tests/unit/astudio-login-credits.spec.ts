@@ -227,7 +227,7 @@ describe('AStudio 每日签到（Credits & Claim）', () => {
       expect(pendingCall[1].headers).toMatchObject({
         Accept: 'application/json',
         clientType: '21',
-        studioVersion: '3.5.2',
+        studioVersion: ASTUDIO.studioVersion,
       })
 
       const completeCall = mockFetch.mock.calls[1]
@@ -236,7 +236,7 @@ describe('AStudio 每日签到（Credits & Claim）', () => {
         'Content-Type': 'application/json',
         Accept: 'application/json',
         clientType: '21',
-        studioVersion: '3.5.2',
+        studioVersion: ASTUDIO.studioVersion,
       })
       expect(JSON.parse(completeCall[1].body)).toEqual({ popupId: 1234, instanceKey: 'inst-abc' })
     })
@@ -261,7 +261,7 @@ describe('AStudio 每日签到（Credits & Claim）', () => {
       const call = mockFetch.mock.calls[0]
       expect(call[1].headers).toMatchObject({
         clientType: '21',
-        studioVersion: '3.5.2',
+        studioVersion: ASTUDIO.studioVersion,
       })
     })
 
@@ -464,7 +464,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
       text: async () => JSON.stringify({
         code: 0,
         data: [
-          { uid: '17469144703', ssoSessionId: 'sso-val-123', username: 'TestUser' },
+          { uid: '13900000000', ssoSessionId: 'sso-val-123', username: 'TestUser' },
         ],
       }),
     } as Response)
@@ -472,7 +472,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
     const res = await pollAstudioWechatScan('testfd', { fetcher: mockFetch })
     expect(res.status).toBe('scanned')
     if (res.status === 'scanned') {
-      expect(res.account.uid).toBe('17469144703')
+      expect(res.account.uid).toBe('13900000000')
       expect(res.account.ssoSessionId).toBe('sso-val-123')
       expect(res.account.username).toBe('TestUser')
       expect(res.accounts).toHaveLength(1)
@@ -487,14 +487,14 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
     } as Response)
 
     const account: AstudioWechatAccount = {
-      uid: '17469144703',
+      uid: '13900000000',
       ssoSessionId: 'sso-bind-token',
     }
     const bindRes = await bindAstudioWechatSession('fd123456', account, { fetcher: mockFetch })
     expect(bindRes.ok).toBe(true)
     const callArgs = mockFetch.mock.calls[0]
     expect(callArgs[0]).toContain('/SSOService/wx/scanlogin/bind')
-    expect(callArgs[1].body).toContain('accountId=17469144703')
+    expect(callArgs[1].body).toContain('accountId=13900000000')
     expect(callArgs[1].body).toContain('ssoSessionId=sso-bind-token')
   })
 
@@ -512,7 +512,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
         status: 200,
         json: async () => ({
           code: 0,
-          data: { nickname: 'AstronDev', mobile: '17469144703' },
+          data: { nickname: 'AstronDev', mobile: '13900000000' },
         }),
       } as Response)
       // 3. bot/models/configs
@@ -532,15 +532,15 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
       } as Response)
 
     const account: AstudioWechatAccount = {
-      uid: '17469144703',
+      uid: '13900000000',
       ssoSessionId: 'sso-exchange-token',
       username: 'InitUser',
     }
 
     const cred = await completeAstudioLogin(account, { fetcher: mockFetch })
     expect(cred.access_token).toBe('model-bearer-token-12345')
-    expect(cred.account_id).toBe('17469144703')
-    expect(cred.uid).toBe('17469144703')
+    expect(cred.account_id).toBe('13900000000')
+    expect(cred.uid).toBe('13900000000')
     expect(cred.nickname).toBe('AstronDev')
     expect(cred.sso_session_id).toBe('sso-exchange-token')
     expect(cred.login_method).toBe('wechat')
@@ -775,6 +775,17 @@ describe('AStudio Provider Credits & Jet Hub RPC 接线验证', () => {
       // ⚠️ marvis（2026-11-09）：`JetHubAuths` 的键是 **provider id**，值是 auth 实例。
       //    漏这一格时 `pnpm typecheck:tests` 会直接编译失败（不是运行时才炸）。
       marvis: blank(),
+      // ⚠️ agnescode 两站（2026-11-19，PR #128）：同一条判据 —— 键是 provider id，
+      //    **两站各一格**。漏掉时 `pnpm typecheck:tests` 直接编译失败（本 PR 提交时
+      //    实测就是这两处红：本文件 + `jet-hub-rpc-signature.spec.ts`）。
+      agnescode: blank(),
+      agnescodeintl: blank(),
+      today: blank(),
+      todayintl: blank(),
+      qurwork: blank(),
+      // ⚠️ DevEco Code（2026-12-12）：`JetHubAuths` 是全量键，漏一个就编译失败
+      //    （本文件跑 `pnpm typecheck:tests`）。值必须是同形状的桩。
+      deveco: blank(),
       astudio: astudioAuth,
     }
 

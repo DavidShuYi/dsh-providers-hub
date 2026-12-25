@@ -4,6 +4,7 @@ import {
   QODER_CATALOG_SCENES,
   QODER_MODEL_LIST_PATH,
   fetchQoderRemoteModels,
+  mergeQoderAppOnlyModels,
   parseQoderRemoteModels,
   parseQoderRemoteModelsForScenes,
   qoderRemoteModelToFallback,
@@ -99,6 +100,39 @@ const REMOTE_LMODEL = {
   },
 }
 
+/**
+ * Sanitized real model entry captured from Qoder CN/Global app catalogs on 2026-11-25
+ * with the verified 10/app/app/app tuple. Account and auth fields are omitted.
+ */
+const REMOTE_HUNGERG = {
+  key: 'hmodel',
+  display_name: 'HungerG',
+  enable: true,
+  is_free: true,
+  price_factor: 0,
+  original_price_factor: 0,
+  is_vl: true,
+  is_reasoning: true,
+  max_input_tokens: 1000000,
+  context_config: {
+    '1M': { token_count: 1000000 },
+    '200K': { token_count: 200000, is_default: true },
+    '400K': { token_count: 400000 },
+  },
+  thinking_config: {
+    disabled: {},
+    enabled: { efforts: { high: {}, max: { is_default: true }, low: {} }, is_default: true },
+  },
+  minimal_version: {
+    cli: '9999.9999.9999', qoder_work: '9999.9999.9999', mobile: '9999.9999.9999',
+    jb_plugin: '9999.9999.9999', cloud_agents: '9999.9999.9999', qoder_wake: '9999.9999.9999',
+  },
+  is_lite_plan: true,
+  tags: ['free'],
+  source: 'system',
+  format: 'openai',
+}
+
 describe('parseQoderRemoteModels', () => {
   it('把远端条目转成兜底表同形（价格/免费/上下文按档位表最大档）', () => {
     const models = parseQoderRemoteModels({ chat: [REMOTE_DFMODEL, REMOTE_MMODEL] })
@@ -173,6 +207,65 @@ describe('parseQoderRemoteModels', () => {
     })
   })
 
+  /**
+   * 双语文本块的读取口径（对齐官方 `Yg1()` / `Zq()`）。
+   *
+   * ⚠️ 每条都对着**一个会静默失效的方向**：认错键 ⇒ 整条徽标消失；
+   * 不 trim ⇒ 上游发一个空格画出一个**空胶囊**。
+   */
+  describe('promotion 的双语文本按官方四键口径读（2026-11-18 对齐）', () => {
+    const promo = (extra: Record<string, unknown>) => qoderRemoteModelToFallback({
+      key: 'm', display_name: 'M', price_factor: 0.5,
+      promotion: { active: false, window_start: '22:00', window_end: '08:00', ...extra },
+    })?.promotion
+
+    it('只发 cn_zh ⇒ 中文槽拿到，英文槽不填（跨语言兜底在下游）', () => {
+      expect(promo({ badge: { cn_zh: '错峰 4 折' } })?.badgeZh).toBe('错峰 4 折')
+      expect(promo({ badge: { cn_zh: '错峰 4 折' } })?.badgeEn).toBeUndefined()
+    })
+
+    it('只发 en_us ⇒ 英文槽拿到', () => {
+      expect(promo({ badge: { en_us: 'Off-Peak 60% off' } })?.badgeEn).toBe('Off-Peak 60% off')
+    })
+
+    it('两个都发 ⇒ 先手键优先（zh 先于 cn_zh，en 先于 en_us）', () => {
+      const p = promo({ badge: { zh: '甲', cn_zh: '乙', en: 'A', en_us: 'B' } })
+      expect(p?.badgeZh).toBe('甲')
+      expect(p?.badgeEn).toBe('A')
+    })
+
+    it('★ description 与 badge 同口径读，且**两条腿互不影响**', () => {
+      const p = promo({ badge: { zh: '错峰 4 折' }, description: { zh: '错峰时段4折优惠（10 PM-8 AM UTC+8）' } })
+      expect(p?.badgeZh).toBe('错峰 4 折')
+      expect(p?.descriptionZh).toBe('错峰时段4折优惠（10 PM-8 AM UTC+8）')
+    })
+
+    it('★★ description 走**同一个**四键解析器（区域变体也必须读出来）', () => {
+      // 守的是「同一 schema 两套判据」：badge 读了 cn_zh/en_us 而 description 只读 zh/en 时，
+      // 上游改发区域变体就变成「徽标还在、原话没了」，且两条腿都静默（零日志）。
+      expect(promo({ description: { cn_zh: '中文原话' } })?.descriptionZh).toBe('中文原话')
+      expect(promo({ description: { en_us: 'English note' } })?.descriptionEn).toBe('English note')
+      // 优先级同 badge：zh 先于 cn_zh / en 先于 en_us。
+      expect(promo({ description: { zh: '甲', cn_zh: '乙' } })?.descriptionZh).toBe('甲')
+      expect(promo({ description: { en: 'A', en_us: 'B' } })?.descriptionEn).toBe('A')
+    })
+
+    it('★ 去空白：两边带空格要 trim，纯空白按官方口径**视为空**（否则画一个空胶囊）', () => {
+      expect(promo({ badge: { zh: '  错峰 4 折  ' } })?.badgeZh).toBe('错峰 4 折')
+      expect(promo({ badge: { zh: '   ' } })?.badgeZh).toBeUndefined()
+      expect(promo({ badge: { zh: ' ' , en: 'Off-Peak' } })?.badgeEn).toBe('Off-Peak')
+      // 英文格同样要 trim —— 用例名写着「两边」，原先只断言了中文格 ⇒ 英文腿零守卫
+      // （变异「英文格不 trim」在补这两行之前全绿）。
+      expect(promo({ badge: { en: '  Off-Peak 60% off  ' } })?.badgeEn).toBe('Off-Peak 60% off')
+      expect(promo({ badge: { en: '   ' } })?.badgeEn).toBeUndefined()
+    })
+
+    it('badge 不是对象 / 没有 badge ⇒ 都不产出（官方 XS0 也只吃对象）', () => {
+      expect(promo({ badge: '错峰 4 折' })?.badgeZh).toBeUndefined()
+      expect(promo({})?.badgeZh).toBeUndefined()
+    })
+  })
+
   it('丢掉 enable:false 与形状不符的条目，并按 id 去重', () => {
     const models = parseQoderRemoteModels({
       chat: [
@@ -216,21 +309,25 @@ describe('parseQoderRemoteModelsForScenes（chat ∪ app）', () => {
     expect(QODER_CATALOG_SCENES).toEqual(['chat', 'app'])
   })
 
-  it('app 独有的 QoDuck 会被并进来，且排在 chat 的模型之后', () => {
-    const models = parseQoderRemoteModelsForScenes({
-      chat: [REMOTE_DFMODEL],
-      app: [REMOTE_DFMODEL, REMOTE_LMODEL],
-    })
-    expect(models?.map((m) => m.id)).toEqual(['dfmodel', 'lmodel'])
-    const duck = models![1]!
-    expect(duck.name).toBe('QoDuck')
-    // 窗口取档位表**最大**档，而不是 `max_input_tokens: 180000`（见 parseContextWindow）。
-    expect(duck.contextWindow).toBe(1_000_000)
-    expect(duck.supportsImage).toBe(true)
-    expect(duck.supportsThinking).toBe(true)
-    expect(duck.efforts).toEqual(['xhigh', 'high', 'low'])
-    expect(duck.defaultEffort).toBe('high')
-    expect(duck.isFree).toBe(true)
+  it('app 场景先解析上游目录，再由白名单 helper 只追加 HungerG', () => {
+    const cliParsed = parseQoderRemoteModels({ chat: [REMOTE_DFMODEL] })!
+    const appParsed = parseQoderRemoteModelsForScenes({
+      chat: [],
+      app: [REMOTE_DFMODEL, REMOTE_LMODEL, REMOTE_HUNGERG],
+    })!
+    expect(appParsed.map((model) => model.id)).toEqual(['dfmodel', 'lmodel', 'hmodel'])
+    const hungerG = appParsed[2]!
+    expect(hungerG.name).toBe('HungerG')
+    expect(hungerG.contextWindow).toBe(1_000_000)
+    expect(hungerG.isFree).toBe(true)
+    expect(hungerG.priceFactor).toBe(0)
+
+    const merged = mergeQoderAppOnlyModels(cliParsed, appParsed)
+    expect(merged.map((model) => model.id)).toEqual(['dfmodel', 'hmodel'])
+    expect(merged[1]).toMatchObject({ id: 'hmodel', isFree: true, priceFactor: 0, requiresAppIdentity: true })
+    // QoDuck and other app-only entries never switch the default CLI identity.
+    expect(mergeQoderAppOnlyModels(cliParsed, parseQoderRemoteModels({ chat: [REMOTE_LMODEL] })!).map((model) => model.id))
+      .toEqual(['dfmodel'])
   })
 
   it('⚠️ 同 id 两边都有 ⇒ 取 chat 那条（顺序即优先级），且不产生重复 id', () => {
@@ -380,7 +477,7 @@ describe('解析层：审计补记的七格', () => {
 })
 
 describe('fetchQoderRemoteModels', () => {
-  it('走 WASM 签名（COSY）+ `/api/v2/model/list?Encode=1`，明文响应也能解析', async () => {
+  it('默认目录请求继续使用 CLI tuple，WASM COSY 签名可解析标准模型', async () => {
     const fetchImpl = vi.fn(async () => new Response(
       JSON.stringify({ chat: [REMOTE_DFMODEL, REMOTE_MMODEL] }),
       { status: 200, headers: { 'content-type': 'application/json' } },
@@ -391,16 +488,46 @@ describe('fetchQoderRemoteModels', () => {
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     expect(url).toContain(QODER_MODEL_LIST_PATH)
     expect(url.startsWith(QODER.encryptedInferBase)).toBe(true)
-    // ⚠️ 必须是 WASM 生成的 COSY 签名，不是普通 Bearer <token>（后者会被拒）。
-    const headers = init.headers as Record<string, string>
-    expect(String(headers.Authorization)).toMatch(/^Bearer COSY\./)
+    const headers = new Headers(init.headers)
+    expect(headers.get('authorization')).toMatch(/^Bearer COSY\./)
+    expect(headers.get('cosy-clienttype')).toBe('5')
+    expect(headers.get('cosy-version')).toBe('1.1.107')
+  })
+
+  it('app-only 目录探测使用 numeric desktop tuple 与真实 HungerG 响应字段', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      JSON.stringify({ assistant: [REMOTE_HUNGERG], app: [REMOTE_HUNGERG] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ))
+    const models = await fetchQoderRemoteModels(cred, QODER_CN, {
+      fetcher: fetchImpl as never, metadata: QODER_CN.appClientMetadata, allowEmpty: true,
+    })
+    expect(models.map((model) => model.id)).toEqual(['hmodel'])
+    expect(models[0]).toMatchObject({ name: 'HungerG', isFree: true, priceFactor: 0 })
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
+    const headers = new Headers(init.headers)
+    expect(headers.get('cosy-clienttype')).toBe('10')
+    expect(headers.get('cosy-version')).toBe('1.1.107')
+  })
+
+  it('app-only 目录合法返回空集合时不当作主目录故障', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ app: [], assistant: [] }), { status: 200 }))
+    await expect(fetchQoderRemoteModels(cred, QODER, {
+      fetcher: fetchImpl as never, metadata: QODER.appClientMetadata, allowEmpty: true,
+    })).resolves.toEqual([])
+    await expect(fetchQoderRemoteModels(cred, QODER, {
+      fetcher: fetchImpl as never, metadata: QODER.appClientMetadata,
+    })).rejects.toThrow(/为空/)
   })
 
   it('CN 走它自己的 host（两站共用同一实现，差异只在产品配置）', async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ chat: [REMOTE_MMODEL] }), { status: 200 }))
     await fetchQoderRemoteModels(cred, QODER_CN, { fetcher: fetchImpl as never })
-    const [url] = fetchImpl.mock.calls[0] as unknown as [string]
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     expect(url.startsWith(QODER_CN.encryptedInferBase)).toBe(true)
+    const headers = init.headers as Record<string, string>
+    const gatewayClientType = Object.entries(headers).find(([key]) => key.toLowerCase() === 'cosy-clienttype')?.[1]
+    expect(gatewayClientType).toBe('5')
   })
 
   it('非 2xx 抛错并**带上响应体片段**（401/403 分不开 token 过期与签名无效）', async () => {

@@ -96,6 +96,7 @@ import {
   type ZcodeBalanceResult,
   type ZcodeClaimOutcome,
 } from './zcode-upstream.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 一次探活的结果。 */
 export interface ZcodeProbeResult {
@@ -326,7 +327,7 @@ export class ZcodeAuth extends Service {
 
   constructor(ctx: Context, options: ZcodeAuthOptions = {}) {
     const product = options.product ?? ZCODE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.fetchImpl = options.fetchImpl ?? fetch
     this.injectedPool = options.accountPool
@@ -452,7 +453,7 @@ export class ZcodeAuth extends Service {
    */
   private accountPool(): AccountPool | undefined {
     try {
-      const pool = this.ctx.get('accountPool' as never) as AccountPool | undefined
+      const pool = ownAccountPool<AccountPool>(this.ctx)
       if (pool !== undefined && pool !== null) return pool
     } catch {
       // 服务未注册 —— 正常（headless / 单测）。
@@ -1325,7 +1326,14 @@ export class ZcodeAuth extends Service {
    *   见 `model-gate.ts`），且这里只多一跳只读请求。
    */
   private async fetchAllClaimablePlans(credential: ZcodeCredential): Promise<ZcodeClaimablePlan[]> {
-    const preview = await fetchZcodeClaimablePlans(credential, this.fetchImpl)
+    let preview: readonly ZcodeClaimablePlan[]
+    try {
+      preview = await fetchZcodeClaimablePlans(credential, this.fetchImpl)
+    } catch (error) {
+      const marketing = await fetchZcodeMarketingPlans(credential, this.fetchImpl)
+      if (!marketing.length) throw error
+      return mergeZcodeClaimablePlans([], marketing)
+    }
     const marketing = await fetchZcodeMarketingPlans(credential, this.fetchImpl)
     return mergeZcodeClaimablePlans(preview, marketing)
   }

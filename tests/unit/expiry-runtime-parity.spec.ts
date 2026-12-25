@@ -62,17 +62,7 @@ import { readFileSync } from 'node:fs'
 //    ⚠️ 而**本不变式结构上抓不到那种漏法**（两处同步缺失 ⇒ 差集皆空 ⇒ 绿）——
 //    真正的防线是「`AGGREGATE_CHANNELS` 的 channel 成员必须在清单里」那条，
 //    见本文件末尾的 ★★ 显式豁免表守卫。
-const EXPECTED_WIRED = [
-  // ⚠️ qoder / qodercn 2026-10-20 加入（**第 7 次复发**，同上成因）：
-  //    `usage.expiresAt` 是永久哨兵 `253402214400000`（`9999-12-31`）时
-  //    `qoder-credits.ts` **不写** `deductionEndTime` ⇒ 落永久桶 ⇒ 可分档。
-  //    ⚠️ 两站域名不同（`openapi.qoder.sh` / `openapi.qoder.com.cn`），
-  //    共用一个 `QoderAuth` 但**是两个渠道 id**，故必须各占一项。
-  // ⚠️ astudio 2026-10-20 加入：`/points/balance` 三池各带 `*NextExpireTime`，
-  //    由 `astudio-credits.ts` 的 `astudioLocalTimeMs` 归一化到 `deductionEndTime`。
-  //    这是「只加 AGGREGATE_CHANNELS 而漏本清单」的第 5 次复发。
-  // ⚠️ minimax / minimaxintl 2026-10-20 加入（**第 6 次复发**，同上成因）：
-  //    `/minimax-cloud/api/v1/credit/details` 的每条 `details[]` 带
+
   //    `expire_at_ms`（毫秒时间戳），由 `minimax-credits.ts` 直接写进
   //    `deductionEndTime`。⚠️ 国际站另有**地理分流**（307 到中国站且不认
   //    国际站 token）⇒ 折算原语必须透传 `xff`，否则「面板能刷新、聚合候选
@@ -101,10 +91,20 @@ const EXPECTED_WIRED = [
   // ⚠️ 腾讯 Marvis（`marvis`，2026-11-09）：属「有余额但不下发到期时间」那一类
   //    （钱包只有 total/used/frozen）⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE`。
   //    ⚠️ 三处必须同改：本清单 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`。
-  'accio', 'astudio', 'autoclaw', 'autoclawintl', 'baizhi', 'buddy', 'codearts',
+  // ⚠️ AgnesCode（两站，2026-11-19）：属「有余额但不下发到期时间」那一类
+  //    （订阅积分池只有 `permanent_balance` / `time_sensitive_balance` 两个标量桶）⇒
+  //    有余额即 `NEVER`、烧光即 `UNUSABLE`。
+  //    ⚠️ 三处必须同改：本清单 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`。
+  //    ⚠️ 两站各占一项：账池不互通、域名族不同（`*.agnes-ai.cn` / `*.agnes-ai.com`）。
+const EXPECTED_WIRED = [
+  'accio', 'agnescode', 'agnescodeintl', 'astudio', 'autoclaw', 'autoclawintl', 'baizhi', 'buddy', 'codearts',
+  // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19）：无逐包到期时间，走有余额即 NEVER 口径。
+  'deveco', 'doubao',
   'lobsterai', 'loomy', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl',
   'modelscope', 'monkeycode', 'monkeycodeintl', 'officeace', 'qoder', 'qodercn',
-  'trae', 'workbuddy', 'zcode',
+  'qwenwork', 'qwenworkintl',
+  'raccoon',
+  'today', 'todayintl', 'trae', 'workbuddy', 'zcode',
 ]
 
 class FakeCredentials {
@@ -190,23 +190,24 @@ describe('★ 不变式一：清单 == runtime 里挂了 expiry 域的渠道（�
 
   it('⚠️ 未接入的渠道（清单外）在 runtime 里也**没有** expiry 域', () => {
     applyOnce()
-    // raccoon / cline / gemini 是真实渠道但未接入折算；aggregate / auto 是虚拟 provider。
+    // cline / gemini 是真实渠道但未接入折算；aggregate / auto 是虚拟 provider。
     // ⚠️ qoder / qodercn **已于 2026-10-20 移出本名单**（它们接入后必须有
     //    expiry 域）—— 留着会与不变式一互相矛盾。本名单只列**当前确实未接入**的。
-    for (const id of ['raccoon', 'cline', 'gemini']) {
+    // ⚠️ raccoon / deveco 已于 2026-12-19 接入（无逐包到期时间 ⇒ 有余额即 NEVER），
+    //    移出本哨兵表 —— 它们现在**必须**有 expiry 域（由不变式一双向点名）。
+    for (const id of ['cline', 'gemini']) {
       expect(runtimeOf(id)?.expiry, `${id} 不该有 expiry 域`).toBeUndefined()
     }
     // 清单本身不得含未接入渠道（否则 aggregate-adapter 会广告恒不可用的候选）。
-    expect(WIRED_EXPIRY_PROVIDERS).not.toContain('raccoon')
     expect(WIRED_EXPIRY_PROVIDERS).not.toContain('cline')
   })
 
   it('★ 未接入的渠道折算为 UNUSABLE（**不是 NEVER**）', async () => {
     // ⚠️ 若返回 NEVER，一个我们对其一无所知的渠道会被排在候选**最前**
     //（NEVER = 长期有效、可当选），而 UNUSABLE = 本次剔除。
+    // ⚠️ raccoon 已于 2026-12-19 接入，不再是「未接入」哨兵。
     const probe = createExpiryProbe({} as never, async () => undefined)
     expect(await probe('cline')).toBe(UNUSABLE)
-    expect(await probe('raccoon')).toBe(UNUSABLE)
     expect(await probe('not-a-channel')).toBe(UNUSABLE)
     expect(UNUSABLE).not.toBe(NEVER)
   })
@@ -242,8 +243,9 @@ describe('★★ 不变式三：AGGREGATE_CHANNELS 的真渠道都已接入临�
   /**
  * **显式豁免**（key = 渠道 id，value = **可核对的**理由）。
  *
- * ⚠️ 这些**不是**「忘了接线」，而是 `aggregate-expiry.ts` 模块头的逐渠道判据表
- * （`:76-82`）里**明文登记为「本插件未接入 → `UNUSABLE`」**的那一批。
+ * ⚠️ 这些**不是**「忘了接线」，而是 `aggregate-expiry.ts` 模块头的「逐渠道判据」
+ * 表里**明文登记为「本插件未接入 → `UNUSABLE`」**的那一批（按符号名引用，
+ * 不写行号 —— 那张表每次加减行都会漂移）。
  *   核对方式：读 `src/aggregate-expiry.ts` 的「逐渠道判据」表，或跑
  *   `pnpm vitest run tests/unit/expiry-runtime-parity.spec.ts` 看
  *   「未接入的渠道（清单外）在 runtime 里也**没有** expiry 域」那条用例 ——
@@ -262,14 +264,16 @@ const NOT_EXPIRY_WIRED = new Map<string, string>([
   //    的 `qoderFamilyExpiry`（走 `cachedBalance`）。留在本表会与「豁免表本身
   //    不得与清单重叠」那条用例直接冲突（重叠 = 豁免是假的）。
   //    移除本表才是这条红线的正确走法 —— 不许用「改断言」绕过。
-  ['cline', '余额报文无跨账号到期口径；aggregate-expiry.ts:82 登记为未接入'],
-  ['raccoon', '同上（aggregate-expiry.ts:82）'],
+  ['cline', '余额报文无跨账号到期口径；aggregate-expiry.ts 的「逐渠道判据」表登记为未接入'],
+  // ⚠️ raccoon 已于 2026-12-19 接进 WIRED + createProviderExpiry + raccoonExpiry
+  //    （无逐包到期时间 ⇒ 有余额即 NEVER 口径）；留在豁免表会与「豁免不得与清单
+  //    重叠」那条用例冲突。
   // ⚠️ minimax / minimaxintl **已于 2026-10-20 从本表移除**（用户报障：「MiniMax
   //    Code 积分也有到期时间，也应当有相同功能」）。它们已接上
   //    `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()` 的 `minimaxExpiry`
   //    原语 ⇒ 留在本表会与「豁免表不得与清单重叠」那条用例直接冲突（重叠 =
   //    豁免是假的）。移除本表才是这条红线的正确走法 —— 不许用「改断言」绕过。
-  ['gemini', '同上（aggregate-expiry.ts:82）'],
+  ['gemini', '同上（aggregate-expiry.ts 的「逐渠道判据」表）'],
   ['opencode', '「余额」是本地派生的通道可用性、零网络，套折算骨架会发不存在的请求'],
   // ⚠️⚠️ **Codely**（Unity，2026-10-22 A6）：豁免理由与上面各家**都不同** ——
   //    它的余额端点「能读、且能归一到一个数」，**但上游根本不下发到期时间**。
@@ -287,6 +291,13 @@ const NOT_EXPIRY_WIRED = new Map<string, string>([
   //    ⚠️ 上游一旦开放额度端点，从本表删掉它并补三处（清单 +
   //    `createProviderExpiry()` + 折算原语）—— 走法与 codely 那条相同。
   ['qiniu', '无余额端点（七牛云用量只在控制台可见）⇒ credits.balance: false，折算层读不到任何额度 ⇒ 无临期档可折算'],
+  // QuWork（2026-12-08）：本次只做渠道接入（模型 + 账号 + 积分展示），
+  // **未接临期折算**；余额报文 `points_entitlement` 只有聚合标量、没有
+  // 每账号的重置/到期时刻（订阅池除外）⇒ 强行折算只能编一个假临期档。
+  ['qurwork', '本次未接临期折算；余额报文只有聚合标量、无重置时刻（订阅池除外）⇒ 无可信的临期档数据源'],
+  // ⚠️ DevEco Code 已于 2026-12-19 接进 WIRED + createProviderExpiry + devecoExpiry
+  //    （用户报障「有额度却进不了候选」；无逐包到期时间 ⇒ 有余额即 NEVER 口径，
+  //    不臆造窗口级重置时刻）。留在豁免表会与「豁免不得与清单重叠」用例冲突。
   // ── 2026-11-02 审查 B🟡-9：下面三家**已从本表移除**并真的接进清单 ──
   // ⚠️ 留这段是因为原豁免理由**本身是错的**，删掉会让后人重复同一个推理错误。
   //
@@ -414,6 +425,74 @@ const NOT_EXPIRY_WIRED = new Map<string, string>([
    * ⚠️ 判据必须是**行为**（真发一次请求、断完整 URL），不能是源码文本匹配
    *   —— 后者对「product 改成 MAGICREW 而常量名仍出现」无牙。
    */
+  /**
+   * ★★ **`agnescodeintl` 的折算必须用国际站的 product**（2026-11-19，PR #128 正向审计）。
+   *
+   * 与上面 magicrewintl 那条**同型、同判据**：`src/provider-expiry.ts` 那里注释逐字写着
+   * 「`agnescodeintl` **必须传 `AGNESCODE_INTL`**：两站账池不互通、域名不同，传国内站
+   * 会让国际账号的余额请求打到错误 base（恒 401 → 恒 `UNUSABLE`）」，而我实测把它改成
+   * `AGNESCODE` ⇒ 12 条全绿 ⇒ **注释写了的规则没有任何行为守卫**。
+   *
+   * ⚠️ 判据必须是**完整 URL**（行为），不能是源码文本 —— 后者在「常量名还在、值变了」
+   *   时无牙（magicrewintl 那条的血训）。
+   */
+  it('★★ agnescodeintl 的折算**必须拿到 INTL 的 product**（传错站 = 恒 401 ⇒ 候选静默消失）', async () => {
+    /**
+     * ⚠️⚠️ 这条用例的判据是我**试出来的**，两次都被证伪，如实记下来：
+     *
+     * 1. 第一版断「真发一次请求、看 URL 是 `.com` 不是 `.cn`」⇒ **改成 AGNESCODE 仍然全绿**。
+     *    原因：`fetchAgnescodeBalance` 的 host 取的是**凭据里的 `bff_base`**
+     *    （`src/agnescode.ts:579`，那才是权威），`product` 在余额路径上**只贡献超时**。
+     * 2. 于是改成断「`fetchAgnescodeBalanceDetailed` 收到的 product 是 INTL」——
+     *    这是**行为判据**（拦的不是源码文本，而是真实调用里的实参），且正好钉住
+     *    `provider-expiry.ts` 那条注释声称的规则。
+     *
+     * ## 顺带发现的真缺陷（P2，已在报告与 PR 评论里登记）
+     *
+     * `product` 在余额路径上不参与 host 选择 ⇒ 那句注释「传国内站会让国际账号的余额
+     * 请求打到错误 base（恒 401）」**不成立**。真正会因传错站而坏的是**手工录入无 base**
+     * 的那条路径（`parseAgnescodeCredential` 用 `product.fallbackBffBase` 补）——
+     * 国际站账号手工录入时若传了国内 product，会补成 `.cn` 的 base ⇒ 恒 401。
+     * ⇒ 这条用例守的是**那个真实后果**，不是注释里描述的那个。
+     */
+    const seenProducts: string[] = []
+    vi.resetModules()
+    vi.doMock('../../src/agnescode-credits.js', async () => {
+      const actual = await vi.importActual<typeof import('../../src/agnescode-credits.js')>(
+        '../../src/agnescode-credits.js',
+      )
+      return {
+        ...actual,
+        fetchAgnescodeBalanceDetailed: async (
+          product: { id: string },
+          credential: unknown,
+          fetcher?: typeof fetch,
+        ) => {
+          seenProducts.push(product.id)
+          return actual.fetchAgnescodeBalanceDetailed(product as never, credential, fetcher)
+        },
+      }
+    })
+    try {
+      const { createProviderExpiry: createWithMock } = await import('../../src/provider-expiry.js')
+      const intl = createWithMock().agnescodeintl
+      expect(intl?.credentialExpiry, 'agnescodeintl 的 credentialExpiry 没挂上').toBeDefined()
+      vi.stubGlobal('fetch', async () => new Response(
+        JSON.stringify({ code: '000000', data: { permanent_balance: 0, time_sensitive_balance: 10 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ))
+      await intl!.credentialExpiry!(
+        { access_token: 'TOK-SPEC', bff_base: 'https://api-agnes-code.agnes-ai.com/v1' } as never,
+        undefined as never,
+      )
+      expect(seenProducts, 'agnescodeintl 的折算必须带 INTL product').toEqual(['agnescodeintl'])
+    } finally {
+      vi.unstubAllGlobals()
+      vi.doUnmock('../../src/agnescode-credits.js')
+      vi.resetModules()
+    }
+  })
+
   it('★★ magicrewintl 的折算打国际站 host（漏传 product ⇒ 折算恒 UNUSABLE）', async () => {
     const seen: string[] = []
     vi.stubGlobal('fetch', async (input: string | URL | Request) => {
@@ -528,5 +607,12 @@ describe('★★ 不变式二：折算真的分派给 runtime（哨兵注入，�
     })
     expect(await createExpiryProbe(poolWithAccount(), async () => 'm1')('trae')).toBe(sentinel)
     expect(await createExpiryProbe(poolWithAccount(), async () => 'm1')('loomy')).toBe(NEVER)
+  })
+
+  it('★ doubao 三处同时接线：WIRED_EXPIRY_PROVIDERS / createProviderExpiry / runtime', () => {
+    expect(WIRED_EXPIRY_PROVIDERS).toContain('doubao')
+    expect(createProviderExpiry().doubao).toBeDefined()
+    applyOnce()
+    expect(runtimeOf('doubao')?.expiry).toBeDefined()
   })
 })

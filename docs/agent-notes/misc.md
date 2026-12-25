@@ -176,16 +176,26 @@
    `retry_after_ms` → `retryAfterMs` → `retryAfterSeconds × 1000`
    → 兜底 `Retry-After` 响应头（纯数字当**秒**，否则 HTTP 日期）。
 
-   ⚠️ **用户定下的等待规则**（`qoderQueueDelayMs()`，**不要擅自改**）：
-   - 服务端给的排队时间 **< 10 秒 → 按它的值**（如 2s → 等 2s，重试即成功）；
-   - **≥ 10 秒 → 封顶 10 秒**（`QODER_QUEUE_MAX_DELAY_MS`）—— 避免一次阻塞
-     30 秒让 UI 长期停在「运行中」且无法区分「排队」与「卡死」；
-   - **最多 180 次**（`QODER_QUEUE_MAX_ATTEMPTS`，与 CodeArts 惯例一致）
-     → 10s × 180 = 最长 30 分钟；总时长可用 `DSH_QODER_QUEUE_TIMEOUT_MS` 覆盖。
-   - ⚠️ **超时判定必须先于次数判定**：反过来写会让「180 次空转」在绝大多数情况下
+   ⚠️ **排队等待规则（**2026-12-11 晚用户推翻旧规则**，原话「排队不能马上失败，要等」）**：
+   - **单次等待 = 上游说的值**，`qoderQueueDelayMs()` **不封顶**：60s 就等 60s。
+     旧实现封顶 **10 秒**（已删除的 `QUEUE_MAX_DELAY_MS`）⇒ 一个 60s 队列被切成
+     **6 轮重发**，而每轮重发在服务端眼里都是**重新排队** ⇒ 越等越排不上。
+   - 上游给 0（或 `Retry-After: 0`）⇒ 抬到 **1 秒**（防忙重试风暴）；
+     上游**一个延迟字段都没给** ⇒ 兜底 **10 秒**（`QUEUE_FALLBACK_DELAY_MS`）。
+   - **总预算**：`DSH_QODER_QUEUE_TIMEOUT_MS`，默认 **300 秒**（原 120 秒 /
+     更早 30 分钟）。上游 `retryAfterSeconds` 实测恒为 30/60 ⇒ 5 分钟能容纳
+     5~10 个完整周期。
+   - **换号只换一次**（第 2 次排队时），换号后仍排队 ⇒ **继续等**，直到预算耗尽
+     才是终态（旧策略「换号后立即失败」已被用户否掉 —— CN 版 `p3` 同样排队，
+     换渠道不是出路）。`canRotate=false`（聚合单候选 / 探测适配器）⇒ 只等不换号。
+   - **最多 180 次**（`QODER_QUEUE_MAX_ATTEMPTS`）只是防御性兜底：默认预算下
+     30s 周期约 10 轮就耗尽，碰不到 180。
+   - ⚠️ **预算判定必须先于次数判定**：反过来写会让「180 次空转」在绝大多数情况下
      先生效，使 `DSH_QODER_QUEUE_TIMEOUT_MS` **形同虚设**（写用例时实测到了）。
    - ⚠️ **该环境变量不能写成 `parseInt(…) || 默认值`**：`0` 是合法值（表示「不等」，
-     单测靠它验证开关），而 `0` 是 falsy 会被 `||` 静默换成 30 分钟。
+     单测靠它验证开关），而 `0` 是 falsy 会被 `||` 静默换成 300 秒。
+   - ⚠️ **最后一段预算必须花在「等」上再重发一次**：预算余额递减到 0 后仍允许
+     **一次**「最后一发」（`finalAttemptPending`），否则最后那段等待就白等了。
 
    ⚠️⚠️ **排队体验三档（2026-11-13，PR #63）**：`DSH_QODER_QUEUE_WAIT_MODE`
    = `wait`（默认，逐字节同旧行为）/ `visible`（等待切成心跳片、每片产出一帧空
@@ -241,7 +251,8 @@
      `limit <= 2` 会**完全不分散**，而 `limit = maxAttemptsFor(catalog)` 是「最长候选表的
      长度」，只登录两家的部署里它恰好就是 2 ⇒ 这是**可达**的，不是理论边界。
      ⚠️ 具名虚拟模型不走 `pickDiversified` 的理由**不是**「每家一个」（`buildVirtualModels`
-     明文保留同渠道的重复候选），而是**候选数本来就不超过 `limit`**（`slice` 一个都不截断）。
+     明文保留同渠道的重复候选），而是**候选数本来就不超过 `limit`**（**先 `interleaveByProvider`
+     交错再 `slice`**，数量没变，仍一个都不截断）。
      用例：`aggregate-qoder-queue.spec.ts`（改回 `slice` 即红）。
 >   ⚠️ **为什么不用 harness 的 `retryPolicy`**：它的 `DEFAULT_RETRYABLE_CODES` 是
    `[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT]` **不含 `QUEUE`/`AUTH`**，
@@ -723,7 +734,7 @@ native 另有 `rl = Object.freeze({ clientType: 10, businessProduct: 'app' })`�
 
 `trae` 同样**完全独立**（第五个脉系，独立一套 `src/trae*.ts`），且差异点与其他四者都不一样：认证用 **ExchangeToken 轮换 refreshToken**（不是轮询、也不是 authCode 交换）；鉴权头是 `Cloud-IDE-JWT <token>` 加十余个 `X-*` 身份头；**请求体需要从 OpenAI 格式转换为 SOLO 格式**（`function` / `config_name` / `tools.parameters` 序列化等）；**响应是 SOLO 自定义 SSE 事件**（`output` / `token_usage` / `done` / `error`），必须自行解析并转成 OpenAI chunk；凭据还必须持久化 `machine_id` 与 `device_id`（均为 **32 位 hex**，分别用作设备指纹与签到设备号，后者账号间必须互异）。**登录回调默认直接回传 token**（`auth_callback_url` 参数，老流程没有 `code`；但也并存 PKCE 新流程，两套都要认），详见下「TRAE 协议要点」。实现见 `docs/trae-integration-plan.md`。
 
-Jet Hub 设置页（`plugin-src/client/jet-hub.js`）提供多账号管理与限流自动切换；「一键领取积分」按钮（每日签到）**CodeBuddy、LobsterAI、CodeArts、Qoder、Qoder 中国版与 TRAE 六个面板提供** —— 国际版 WorkBuddy 与 Cline 不提供（两者的后端都没有签到接口）。各面板是**互不相同的协议**（见下「积分领取」）。
+Jet Hub 设置页（`plugin-src/client/jet-hub.js`）提供多账号管理与限流自动切换；「一键领取积分」按钮（每日签到）**CodeBuddy、WorkBuddy 国际版、LobsterAI、CodeArts、Qoder、Qoder 中国版与 TRAE 提供** —— Cline 不提供（其后端没有签到接口；WorkBuddy 国际版 2026-11-15 更正，见 `providers-workbuddy-intl-checkin.md`）。各面板是**互不相同的协议**（见下「积分领取」）。
 
 ⚠️ Qoder 国际版与中国版**共用同一组领取实现**（`src/qoder-credits.ts` 的函数一律
 接收 `product` 参数），RPC 侧通过 `jet-hub-rpc.ts` 的 `qoderFamily` 注册表分派。
@@ -1157,6 +1168,119 @@ console.log('0.3.0-rc.1 must be false:', s.satisfies('0.3.0-rc.1', R, { includeP
 - `resolveModel` 的 `context` 取**远端优先、兜底表次之**；采信 131072 估值会让 DSH 远未用满 1M 窗口就触发压缩
 - `inputModalities` 由远端 `supportsImage` 驱动（未声明时保守报 `text`）
 - 可选字段缺失一律留 `undefined`，**绝不填 0/false**：「远端说不支持」与「远端没说」是两回事
+
+### ⚠️ 限时免费四件套：判据全抄客户端 asar，且**声明 ≠ 生效**（2026-11-17）
+
+远端同批下发 `limitedFree` / `limitedFreeActive` / `limitedFreeStartAt` / `limitedFreeEndAt`，本仓此前**零引用**。同日实测（`GET /api/models/available`，21 条目）：**四件套全 false / false / null / null**，即「上游此刻没有活动」。
+
+判据**不是**从上字段名推的，而是逐字取自**作者侧**的官方客户端 asar
+`C:\Users\zhujieling11\AppData\Local\Programs\LobsterAI\resources\app.asar`（185,419,586 字节）。
+
+> ⚠️ **这四条偏移量在本仓无法复核**（PR #114 正向审计 P2）：本机 `whoami` 是 `Jet`，
+> 那个 `zhujieling11` 路径不存在、也没有任何 LobsterAI 安装 ⇒ 下表是**作者侧自证**，
+> 不是「已核实」。它对结论的影响面仅限「上游字段语义是否为真」这一层 —— 而那一层
+> 已被 2026-11-17 的真机目录（21/21 条目四件套全 false/null）与官方页面的行为间接
+> 支撑；**若 asar 判据本身错了，则 `x0` 归零与「限时免费」徽标会一起错**，取证方式
+> 是等上游第一次真办活动时对一次客户端截图。：
+
+| 事实 | 偏移 | 原文（节选） |
+|---|---|---|
+| 徽标何时画 | @32509033 | `!model.presetId && model.limitedFreeActive && <span className="…bg-red-500/10…text-red-600…" title={i18n("modelLimitedFreeBadge")}>`（带一个图标）⚠️ 本仓**只采纳后半个条件**：载荷里从未观测到 `presetId`，`LobsteraiRemoteModel` 也没有该字段 ⇒ 缺这条闸门**如实登记**（2026-11-18 对抗审计 P1-3），不假装实现（凭空加闸门 = 替上游发明判据） |
+| 徽标文案 | @48491027 / @48724162 | `modelLimitedFreeBadge: "限时免费"` / `"Limited-time free"` |
+| **倍率归零** | @107483653 | `const costMultiplier = model.limitedFreeActive ? 0 : readPositiveNumber(model.costMultiplier)` |
+| 显示条件 | @32506862 | `showCostMultiplier = model.costMultiplier != null && (costMultiplier > 0 \|\| !!presetId \|\| limitedFreeActive === true)` ⇒ 客户端画 **`x0.00`** |
+| 起止是**字符串** | @32483752 | `model.limitedFree ? [startAt, endAt] : []).map(v => v ? Date.parse(v) : NaN)`，取最近边界 + `setTimeout(…, Math.min(delta + 100, 2147483647))` 重拉目录 |
+
+⇒ 本仓三条落地（`src/lobsterai-adapter.ts` + `src/model-promotions.ts` 的 `lobsteraiLimitedFreeCandidate`）：
+
+1. **`limitedFreeActive` 时展示倍率按 0**（`名称 · x0`）：客户端就是 `x0.00`；不改的话模型明明免费、界面还写 `x0.05`，用户按原价估成本 —— issue #101 的同一形态。
+2. **徽标走宿主 `badge`**（`{en:'Limited-time free', zh:'限时免费'}`, tone `neutral`, `display:'activeOnly'`）。**不给颜色**：上游目录里没有任何颜色字段，客户端那个红是 Tailwind 类、不是上游声明，写死 hex 就是编造数据 ⇒ 落 neutral（`promotionTone` 对无颜色输入本来就是这个语义）。
+3. **起止走 `Date.parse` 后进调度**：`limitedFreeStartAt/EndAt` 的**真实格式至今未取证**（21/21 全 null）。解析层**只接受** `Date.parse` 能吃的字符串：**数字**按「没给」（`1794931200` 是秒还是毫秒没有依据），**非空但读不懂的串**标 `limitedFreeWindowUnreadable`（候选层据此走 `dailyUnusable`，**不是**「按没给」—— 两者后果相反：前者 fail-closed，后者会把「上游说了有窗口」当成「没活动」）。`nextPromotionEdgeAt` 接进 `src/index.ts` 的 `edgeSources`，活动到点自动重排、零网络。
+
+三条**踩过的坑**：
+
+- ⚠️ **`limitedFree` 与 `limitedFreeActive` 不是同义词**：前者「声明了活动」（客户端拿它算下一次刷新时刻），后者「此刻生效」（客户端拿它画徽标与归零倍率）。只认前者 ⇒ 活动还没开始就挂一年徽标；只认后者 ⇒ 丢掉边界排程。
+- ⚠️ **`timeDeclared` 必须按「起止解析到了数字」判，不能按「键存在」判**：上游对 21/21 条目都下发 `limitedFreeStartAt: null`，按键判 = 把「上游没办活动」读成「声明了时间且窗口为空 ⇒ 永远成立」⇒ 徽标天天挂（PR #104 正向审计 P1-1 的同一个坑）。
+- ⚠️ **数字形态刻意不接受**：`1794931200` 是秒还是毫秒没有依据，按毫秒读是把 1970 年当活动窗口；按秒读则要猜「上游为何改单位」——两种都比「没给」更糟。
+
+三条**自审边界**（本 PR 第二轮补的，全是「同一个事实两个出口」形态）：
+
+- ⚠️⚠️ **倍率与徽标必须共用同一个判据、同一次读钟**：初版「徽标看 `promotionRunningAt`（窗口）、倍率看 `limitedFreeActive`（快照）」⇒ 「声明了窗口、快照仍 false、此刻在窗口内」装配出**自相矛盾的同一行**：chip 说「限时免费」，名字却写 `x0.05`；反过来「快照 true、窗口已过」会写 `x0`（夸大优惠 = issue #101 红线方向）。修法：`toCatalogEntry` 里 `nowMs` **只读一次**、`freeNow = promotionRunningAt(...)` 一处算好，徽标与倍率都吃它；并加一条**不变量用例**（六种状态逐个断言「有徽标 ⟺ 名字以 `x0` 结尾」）。
+  方向刻意定为**窗口优先于快照**：快照会过期，窗口是此刻的纯函数；快照优先会在活动结束后的一个刷新周期里继续画「免费」。
+- ⚠️⚠️ **「上游给了起止但读不懂」≠「上游没给起止」**：初版把读不懂的字符串当「没给」⇒ 只解析到起点、终点读丢时得到一条**无上界**窗口（`promotionWithinAbsoluteWindow` 对缺失的一端不设约束）⇒ 活动结束后徽标永远挂着（腾讯 `validUntil: 'soon'` 曾挂到 2030）。修法：解析层单独标 `limitedFreeWindowUnreadable`，候选构造据此走 `dailyUnusable: true`（本模块里「声明了时间但永远不算成立」的唯一档）⇒ 徽标不画、倍率不归零、也不排边界定时器。
+- ⚠️⚠️ **单边窗口必须退回快照、不能当窗口用**（2026-11-18 对抗审计 P1-2，实测降级）：`windowed` 原写 `validFrom !== undefined || validUntil !== undefined`（一端即可），配上 `promotionWithinAbsoluteWindow`「缺失的一端不设约束」⇒ **只给起点就是一条无上界窗口**：实测在 `T0 + 400 天` 仍返回「限时免费」徽标、倍率仍 `x0`（用户按免费估成本、实际按原价计费，issue #101 红线方向）；只给终点则「活动还没开始就免费」。上游 21/21 条目的起止此刻都是 `null` ⇒「另一端漏发/被清空」是**可预期输入**，不是假想。修法：`windowed = hasFrom && hasUntil`（两端齐才算窗口），单边时**退回快照**（`limitedFreeActive` 是上游对「此刻」的直接断言，比用半条窗口推算更权威）并打一条 warn。**刻意不并进 `dailyUnusable`**：那会把「上游说现在免费」一起吞掉（少报），且与「声明≠生效」的分层冲突。「读不懂」与「单边」分档的理由 —— 前者连哪一头都不知道（可能两端都在、只是格式变了），落回快照等于替烂数据背书；单边至少确定另一端确实缺失。
+- ⚠️ **空串这一格两个函数必须同判据**：`readInstantField` 把 `''` 当「没给」（返回 undefined），而 `isUnreadableInstant` 初版把 `''` 当「读不懂」⇒ 一个空字符串就把整条活动升级成 fail-closed（永远画不出来），与解析层另一半的判断相反。现在两边都以 `undefined / null / ''` 为「没给」，且有单测钉住。
+
+**「读不懂」必须留痕**（第三轮补，同一类「症状与正常态同形」的问题）：
+
+- ⚠️ `ensureRemoteModels` 落状态时若存在 `limitedFreeWindowUnreadable`，打**一条** `console.warn`（含模型 id 列表，每次成功拉取最多一条，不按模型刷屏）。理由：该腿的症状与「上游今天没活动」**完全同形**（都是没有徽标），不留痕永远诊断不出来 —— 与 baizhi/monkeycode「目录未声明 `maxTokens` 时告警一次」同一条理由。有单测 + 变异（把 `filter` 短路 ⇒ 断言「恰好一条」当场变红）。
+- ⚠️⚠️ **`tests/e2e/**` 不在任何 tsconfig 的 include 里**（实测：`tsconfig.tests.json` 的白名单只有 `tests/unit/*`），而 e2e spec 由 vitest/esbuild 转译 ⇒ **类型层完全看不见**。本 PR 的自审就踩了：限免探针里 `lobsteraiModelsHeaders` **忘了 import**，`typecheck` / `typecheck:tests` 双绿、单测全绿，只有真跑 `DSH_LOBSTERAI_E2E=1` 才 `ReferenceError` —— 而这份 spec 正是「上游改布尔形态」的唯一报警器 ⇒ **探针长期跑不起来 = 探针不存在**。
+  修法：把 `tests/e2e/lobsterai-probe.e2e.spec.ts` 单独纳入 `tsconfig.tests.json` 的 include（不整目录纳入：其余 e2e 未做类型检查，一次性纳入会冒出无关诊断，属独立任务）。
+- ⚠️ **探针本身也要能报警**：e2e 里加了两条（都是零成本、只读）：
+  ① `drifted` —— `limitedFree` / `limitedFreeActive` 若存在且非 `null`、**非布尔**即记一条并断言为空（上游换成 `"false"` / 数字 / 对象时，解析层按「未声明」丢掉 ⇒ 徽标静默消失，与「今天没活动」同形）；
+  ② `unreadable` —— 打印 `startAt` / `endAt` 的**原文**（这是格式取证的第一手材料），并计入日志尾部「读不懂 N 个」。
+
+**守卫**：`tests/unit/lobsterai-adapter.spec.ts` 的「限时免费」**19 条**（x0 归零 / 无活动时 `badge` 键缺席 / 声明≠生效 / 窗口内照画 / 窗口结束消失（**同一适配器推进时钟**）/ 窗口未开始不画 / null 起止 / ISO 折毫秒 / 读不懂 fail-closed / 边界播报 / 无活动不排定时器 / **只给起点**（含 `T0 + 400 天` 仍不画）/ **只给终点** / **单边 + 快照说免费 ⇒ 照画**）；`tests/e2e/lobsterai-probe.e2e.spec.ts` 的「限免四件套」**只锁契约**（上游发了布尔 ⇒ 解析层不得读丢），并把原始起止字符串打日志（**上游第一次真办活动时，那段日志就是格式证据**）。
+**变异自证（4/4 有牙）**：① 关掉 x0 分支 ⇒ `expected 'Free Now · x0.05' to be 'Free Now · x0'`；② 不写 `badge` 键 ⇒ 4 条红；③ `timeDeclared` 恒 false ⇒ 2 条红（窗口现算 + 窗口结束）；④ `readInstantField` 接受数字 ⇒ `expected 1794931200 to be undefined`。
+**已登记未修（2026-11-18 对抗审计，如实登记）**：① `console.warn` 与全仓 `ctx.logger.warn` 不同源（本文件 3 处 + `src/trae-adapter.ts:903` 同型，属既有风格；改需给适配器注入日志能力，跨模块）；② `displayNameFor` 非幂等（上游名字本身以 ` · x0` 结尾时会拼出两个倍率段 —— `priceFactorFromName` 取末尾那段仍正确，只影响观感）；③ e2e 漂移探针默认 `describe.skip`，不是常规 CI 守卫（需要真实凭据）。
+
+### ⚠️ 订阅闸门三件套：`accessible` / `subscriptionPriority` / `restrictionHint`（2026-11-17）
+
+远端同批下发这三个键（**作者侧实测快照：21/21 条目都有**；本机没有 LobsterAI 账号 ⇒ 仓内**离线不可复核**，`tests/e2e/lobsterai-probe.e2e.spec.ts` 默认 `describe.skip`、只有 `DSH_LOBSTERAI_E2E=1` 才真打上游），而本仓此前**一个都没读** ⇒ 选择器里「订阅专享」的模型看起来和普通模型一模一样，选了才知道不能用。
+
+实测（未订阅账号，`GET /api/models/available`）：
+
+| id | accessible | subscriptionPriority | restrictionHint |
+|---|---|---|---|
+| `qwen4-max` | `false` | `true` | 该模型仅限有效订阅用户使用 |
+| `kimi-k3.1-pro-highspeed` | `false` | `true` | 该模型仅限有效订阅用户使用 |
+| 其余 19 条 | `true` | `false` | `null` |
+
+三条判据（每条都对应一个已经踩得到的岔路）：
+
+1. **`accessible` 是账号级事实，不得据此隐藏模型**：官方客户端对**已订阅**账号照常显示 `Qwen4-Max`、也不画任何标记（用户 2026-11-17 截图佐证：同一模型、同一份目录、不同账号）⇒ 把不可用条目从目录里删掉，等于让「订阅后能多用什么」不可见，恰是促订阅的反面。
+2. **短标签进 `name`，原因整句进 `description`**：composer 的模型切换菜单**只渲染 `name`**（与倍率的既有约定同因）⇒ 不可用时 `name` 追加 `· 需订阅`（`subscriptionPriority:true`）或 `· 不可用`（其余），顺序固定 `名称 · 限制 · x倍率`（**倍率必须在末尾** —— 理由见下面「合并 #113/#114 的四条硬约束」第 1 条）；`restrictionHint` 则**追加**到 `description` 末行（**不改写上游原文** —— 那句原文是取证材料）。
+3. **判据只认 `accessible === false` 这一格，不解析 `restrictionHint` 的中文文案**：营销文案改一个字判据就失效；`需订阅` / `不可用` 的挑选用布尔 `subscriptionPriority`。另：布尔走 `readBooleanTriState` **三态**读（`true` / `false` / `undefined`），只认 `true|false|1|0|"true"|"false"`，其余留空 —— `typeof === 'boolean'` 一票否决会让上游改发 `"false"` 时静默变成「未声明」（受限模型看起来完全可用），而 `!!'false'` 更糟（把不可用读成可用），两条错路都堵住了。
+
+**守卫**：`tests/unit/lobsterai-adapter.spec.ts` 的「订阅闸门」四条（不隐藏 / 短标签 / 已订阅不画标签 / description 追加），`tests/e2e/lobsterai-probe.e2e.spec.ts` 的「accessible 必须是布尔」（**只锁契约、不锁数量** —— 不可用条目数随账号订阅状态变，锁死等于把测试绑在某个账号上）。
+**变异自证**：① `displayNameFor` 不追加短标签 ⇒ 标签用例精确变红；② 解析层不读 `accessible` ⇒ **单测**（脏布尔三态 / 不隐藏两组）变红；e2e 那一组只在 `DSH_LOBSTERAI_E2E=1` 时才跑，不能当成常规 CI 守卫。
+
+### ⚠️⚠️ 合并 PR #113 / PR #114 的四条硬约束（2026-11-17）
+
+本节的四条各自都有**行为级**用例钉在 `tests/unit/lobsterai-adapter.spec.ts` 的「跨 PR 契约」一组（3 条：聚合价格解析拿得到倍数 / 脏串净化 / hint 纯空白不追加空行），变异 **7/7 全红**（倍率顺序 / 三态布尔 / 控制符换空格 / 限长截断 / 空名回落 id / hint trim / `edgeSources` 第 6 家）。
+
+两个 PR 都改同一个 `displayNameFor`，合并时踩到四条**互相独立**的约束，逐条都有实测：
+
+1. **倍率必须留在展示名末尾**。`src/aggregate-core.ts` 的 `priceFactorFromName` 用**末尾锚定**
+   正则（`/·\s*[×x]?\s*(\d+(?:\.\d+)?)(?:\s*[→>]…)?\s*$/i`）取聚合排序用的价格。
+   按 #113 原来的 `名称 · x倍率 · 限制` 拼，实测 `'Qwen4-Max · x0.05 · 需订阅'` ⇒ **`Infinity`**
+   （= 最贵 ⇒ 聚合排序垫底）；更要命的是限免时 `'… · x0 · 需订阅'` 也变 `Infinity` ⇒
+   **限免模型的 0 倍率被丢掉、被当成最贵弃用**（#113 对抗审计 P1-2）。
+   ⇒ 顺序定为 `名称 · 限制 · x倍率`，并且**不去改共享函数** `priceFactorFromName`
+   （那会同时影响 buddy / loomy / trae 等家的解析口径）。
+2. **布尔三态**（见 §订阅闸门第 3 条）：`accessible` / `subscriptionPriority` /
+   `limitedFree` / `limitedFreeActive` 四处统一走 `readBooleanTriState`。
+3. **展示名前必须消毒**（`sanitizeDisplayName`，#113 对抗审计 P2-3）：剥 `Cc` 控制字符、
+   `U+200B–U+200F` 零宽、`U+202A–U+202E` 双向控制符、`U+2066–U+2069` 隔离符、BOM；
+   折叠空白；限长 80（超出截 79 + `…`）。理由：`name` 是我们**自己拼**的
+   （`名称 · 限制 · x倍率`），上游名字里只要出现 `· 需订阅` 用户就无法分辨那是模型名
+   还是我们的标签（伪造面）；10 KB 的名字会撑爆选择器；RTL override 能把整行读反。
+   **只动展示**：`id` / `bareName` 仍走原值。
+4. **`description` 与 `restrictionHint` 都要先 `trim()` 再判空**（#113 正向审计 P3-2/P3-3）：
+   上游 `description` 以换行结尾是常态，直接拼接会在弹窗里多一条空行；纯空白的
+   hint 不是「有原因」。
+
+另记两条**如实登记的残余**：
+
+- ⚠️ `subscriptionPriority === true ⇒ '需订阅'` 是**共现观察、不是独立取证**（#113 对抗审计
+  P1-1）：样本只有 21 条，2 条受限模型恰好同时 `subscriptionPriority:true`，而 asar 里
+  没有这条映射。若该字段真实语义是「优先展示」，这句标签整体错。取证方式：拿**已订阅**
+  账号的同一份目录对比同一模型的两个字段。
+- ⚠️ `accessible === false` 的条目**仍在聚合 `auto` 的候选池里**（`rankCandidates` 没有这道
+  闸门，属**范围外/既有**缺口，非本 PR 引入）。修好倍率后它不再被 `Infinity` 偶然压到
+  最后 ⇒ 这个缺口会**变得可见**（#113 对抗审计 P2-2 联动）。当前不做，理由：可见性是
+  产品决策（作者明确要求「不得据 `accessible` 隐藏模型」），而「进了候选池」需要跨模块
+  改动 `aggregate-catalog`，会同时影响另外 20 余家渠道。已登记。
 
 ### 思考档位的 wire 值是 `openclawLevel`，不是 `level`
 
@@ -1599,3 +1723,103 @@ model not available in your region         ← 换区就好
   写在前面会让它误取到新块、跳过基础规则（表现为「可收缩」断言假失败）。
 
 ---
+
+## ⚠️⚠️ OpenAI 兼容渠道的 `system` **不能放请求体顶层**（GitHub #97，2026-11-17）
+
+这批渠道的网关**只从 `messages[]` 读系统提示词**，顶层的 `system` 字段被**静默忽略**：
+HTTP 200、正文正常、上游零报错，只是模型完全不知道 system 存在。
+
+### 判据必须是「模型有没有收到」，不是 HTTP 码
+
+真机探针：system 里写 `Reply with exactly SYS-MARK-4192 and nothing else.`，
+然后看回复里**有没有这个字面量**。只看状态码会得到完全相反的结论（两种形态都是 200）。
+
+| 渠道 | 顶层 `system` | `messages[]`-system | 判定 |
+|---|---|---|---|
+| marvis | 200 但**没收到指令** | 200 且收到 | **受影响** |
+| modelscope | 200 但**没收到指令**（回复「Hi! How can I help you today?」） | 200 且收到 | **受影响** |
+| baizhi | 200 **且收到** | 200 且收到 | **不受影响 = 报告误报** |
+| qiniu | 无凭据，未实测 | 未实测 | 按同源协议风险一并处理 |
+
+⚠️⚠️ **`baizhi` 必须排除，别「统一」进来**：它构造的是 **Anthropic Messages**
+（`max_tokens` 必填、`stop_sequences`、`tools[].input_schema`），Anthropic 协议里
+`system` **本来就是顶层参数** —— 挪进 `messages[]` 反而造出**非法角色**。
+`minimax-messages.ts` / `monkeycode-messages.ts` 同属这一类（同样是 Anthropic 形状）。
+
+⚠️ **一个假阴性陷阱**：baizhi 顶层 system 用 `max_tokens: 32` 时回 `200 + 空串`，
+看起来像「没收到」，实际是预算被思考/格式吃掉 —— 加到 200 才拿到标记。
+**空串既可能没收到、也可能被预算吃掉 ⇒ 判据只能是「输出里出现我要求的字面量」。**
+
+### 影响面（为什么这是 P1 不是 cosmetic）
+
+需要 system 的**辅助请求**（auto-review 风险评审、session-title）拿不到策略 ⇒
+模型收不到「按要求输出 JSON」这类指令 ⇒ 输出散文 ⇒ 上层 `JSON.parse` 失败 ⇒
+评审 fail-closed 拒绝 ⇒ Auto 预设下**所有工具调用无法执行**；而且想关掉 auto-review
+也要过同一条评审（**死锁**）。
+
+### 修法：一个共享函数，改在 **builder** 而不是 adapter
+
+`src/system-prompt-fold.ts` 的 `foldSystemIntoMessages(messages, system)`：
+`system` 非空时作为**第一条** `messages[]` 成员返回，否则原样返回入参（纯函数，
+不改入参、不去重、不合并 —— `options.system` 与历史里的 system 是两件事）。
+
+⚠️ 必须写在 `build*Payload` 里：builder 才是把 `system` 写成 wire 字段的那一处。
+三个 builder 各自内联一份就是这次缺陷的成因（加一处忘两处），仓库红线也是
+「同一判据只留一份实现」。
+
+⚠️⚠️ **marvis 那条腿还叠了一层**：它的 system 必须先过 `rewriteMarvisSystemText`
+（腾讯系风控指纹 + 身份句改写），否则会在修静默失败的同时引入**显式 403 /
+`4100406`**（2026-11-16 刚修好，见 IKVRNK）。
+
+⚠️ 真正的不变式**不是**「顺序不能反」，而是「**改写必须覆盖到折叠之后的那条**」。
+对抗审计实测（M16）：把折叠挪到改写**之前**，全量 0 files / 0 tests failed ——
+因为 `src/marvis-adapter.ts:426` 的 `.map(rewriteMarvisSystemMessage)` 会改写
+`messages[]` 里**所有** system 角色，折叠出来的那条同样被改写 ⇒ 两种顺序产出
+**逐字节相同**的 wire。所以「先改写再折」只是当前两条腿的**自然写法**，
+写成「先折再改写」也不破；会破的是「折叠之后**没有**改写覆盖」那一版。
+
+⚠️ **未验证（登记，不猜）**：折进去之后，每个需要 system 的辅助请求（auto-review /
+session-title）发出去的是 `[本次策略, harness 系统提示词, …历史]` —— **两条 system**。
+同仓有先例长期这么发（`src/llm-adapter.ts:2260` unshift 本次策略 + `:2285` splice
+DSML 提示词；`src/autoclaw.ts:808/819` 恒带两条），未见「多条 system 被拒」的报障
+⇒ **接受性：强（代码先例）/ 上游文档：未取证**。但**合并优先级零证据**：若上游按
+「后者优先」，排在后面的 harness 提示词会压过本次策略 —— 那正是 #97 的镜像形态
+（策略又被淹掉）。证据强度：结构**强**、语义**零**。
+
+### ⚠️⚠️ 核对方法：别把「adapter 传 option bag」当成「写 wire 字段」
+
+这条是本 PR 自己踩过的坑，留给下一次。我最初用
+`grep -rn "system: options.system" src/` 得出「还有 5 家没修」，**其中 3 家是错的** ——
+命中的是**把 `system` 作为参数传给 builder**，而不是往请求体里写 `system` 键：
+
+| 文件:行 | 实际是什么 |
+|---|---|
+| `src/astudio-adapter.ts:503` | `buildAstudioChatRequest({ … system: options.system … })` ← 传参 |
+| `src/gemini-adapter.ts:684` | `translateGeminiRequest({ … system: options.system … })` ← 传参 |
+| `src/opencode-adapter.ts:645` | `buildOpencodeRequest({ … system: options.system … })` ← 传参 |
+
+而这三个 builder **本来就已经折叠**（而且是本仓早有的正确实现）：
+
+- `src/astudio.ts` 的 `buildAstudioChatRequest`：`messages.push({ role: 'system', content: input.system })`，
+  注释逐字写「`system` 折成第一条 `role:'system'` 消息**而不是**顶层字段」；
+- `src/opencode-messages.ts` 的 `buildOpencodeRequest`：`messages: [{ role:'system', … }, ...input.messages]`，
+  注释写「chat 协议没有顶层 system；**恒发**一条 system，且第一条必须是它」；
+- `src/gemini-messages.ts` 的 `translateGeminiRequest`：`request.systemInstruction = { role:'system', parts:[{ text }] }`
+  —— Gemini 原生信封，`system` 本来就**不在** `messages[]` 里（这类「同族只共享信封骨架」的差异见
+  `providers-accio.md` 的同一条教训）。
+
+⇒ **全仓现在写顶层 `system` 的只剩三家 Anthropic Messages**：
+`src/baizhi-messages.ts` / `src/minimax-messages.ts` / `src/monkeycode-messages.ts`
+（`max_tokens` 恒带 + `stop_sequences` + `tools[].input_schema`），**那是对的位置，不许动**。
+
+**正确判据**：找「写 wire 字段」而不是「传参」——
+`grep -rn "payload\.system =\|body\.system =\|system: input\.system" src/`，
+再看命中处构造的是 OpenAI Chat 还是 Anthropic Messages / Gemini 信封。
+
+### 守卫
+
+`tests/unit/system-prompt-fold.spec.ts`（15 条）：纯函数 5 条 + 三个 builder 的
+wire 形状 9 条（顶层不许有 system 键 / 必须折成第一条 / 空值原样）+ baizhi
+「顶层必须保留」的反向守卫 1 条。变异 8/8 全红。
+⚠️ `tests/unit/baizhi.spec.ts` 那类「替身宽松字面量」文件**不在** typecheck 白名单里，
+新 spec 里 `RequestMessage.content` 必须写**块数组**（写字符串只有它编译不过时才暴露）。

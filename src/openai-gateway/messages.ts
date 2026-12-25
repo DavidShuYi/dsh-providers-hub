@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   DEFAULT_IMAGE_LIMITS,
@@ -52,32 +52,12 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-/**
- * 造一个网关自用的**工具结果包裹块**。
- *
- * ⚠️⚠️ `'tool-result'` 是 ≤0.1.6 的历史块形状，**0.2.0 的 `ContentBlockMap`
- * 已把它删除**（工具结果改为一等 `role:'tool'` 消息）。但网关**刻意继续产出
- * 这个包裹形状**，因为它正是本插件内部的规范形状：`message-shape.ts` 的
- * `normalizeHarnessMessages` 会把一等 `tool` 消息**降级**成它，五个适配器
- * （`llm-adapter` / `openai-compat` / `buddy` / `lobsterai` / `trae`）都按
- * `type === 'tool-result'` 识别工具结果。网关按同一形状产出，归一化因此是
- * **零成本透传**；而包裹块的 `content` 正是工具结果内嵌图片的挂载点
- * （`collectImages` / `userContentParts`）。
- *
- * ⇒ 升级前后**行为完全一致**，变的只是类型可见性（该块不再在全局块表里）。
- * 故把断言集中在**这一处**并写明理由，而不是把全局 `ContentBlockMap` 改回去
- * —— 那会让所有生产者（含 `stream()` 的 chunk）都能产出它，并顺手掩盖
- * `gemini-messages.ts` / `minimax-messages.ts` 里真实的类型收窄。
- *
- * @param toolCallId - 该结果回答的工具调用 id。
- * @param content - 结果的内层块（可含图片）。
- * @returns 可按 `ContentBlock` 使用的包裹块。
- */
-export function gatewayToolResultBlock(
+/** 由宿主构造其版本支持的工具结果消息，并保留文本和图片块。 */
+export function createGatewayToolResultMessage(
   toolCallId: string,
   content: readonly ContentBlock[],
-): ContentBlock {
-  return { type: 'tool-result', toolCallId, content } as unknown as ContentBlock
+): Message {
+  return createToolResultMessage({ callId: ToolCallId(toolCallId), content, isError: false })
 }
 
 export interface OpenAiChatMessage {
@@ -219,7 +199,7 @@ export function normalizeReasoningEffort(
   // 模型未声明档位（declared 为空）：明确**不下发**，而不是原样透传。
   // modelInfo 为 undefined 也走这里 —— 那不是「没有限制」，是「不知道」。
   if (declared.length === 0) return null
-  const result = translateReasoningEffort(value, declared)
+  const result = translateReasoningEffort(value, declared, provider)
   if (result.kind === 'exact') return result.effort
   if (result.kind === 'mapped') {
     onNotice?.({ requested: value, outcome: 'translated', applied: result.effort })
@@ -354,8 +334,7 @@ export function createGatewayMessage(
 ): Message {
   // ⚠️ 这里必须断言：`Message` 是 system/user/assistant/tool/developer 的**联合**，
   // 而本函数按收窄后的 `role` 构造 —— 联合的每个成员都要求 `role` 是单一字面量，
-  // 故 TS 无法从「三选一的 role」推出某一个成员。网关只产出这三种角色
-  // （tool 走包裹块、developer 由归一化层丢弃），故收窄是**如实**的。
+  // 故 TS 无法从「三选一的 role」推出某一个成员。工具结果由宿主单独构造。
   return { id: randomUUID() as Message['id'], role, content, source } as Message
 }
 
@@ -552,12 +531,8 @@ async function convertMessage(
     // 早先这里走 `textFromContent`，而它对 `image_url` 一律抛错 ⇒
     // 「读图类工具」（Codex 的 `view_image`、DSH 的 `read_image`）的结果
     // 让整轮对话 400（用户看到「tool 消息的内容不能包含图片」）。
-    // 图片走与 user 消息**同一份**入站实现（附件服务落盘），故这里复用
-    // `partsFromContent`；各适配器本就递归消费 `tool-result` 的内嵌图片
-    // （见 `trae-adapter.ts` 的 `collectImages` / `userContentParts`）。
-    return createGatewayMessage('user', [
-      gatewayToolResultBlock(value.tool_call_id, await partsFromContent(value.content, bridge, limits)),
-    ], { kind: 'tool', callId: value.tool_call_id as never })
+    // 图片走与 user 消息同一份入站实现（附件服务落盘）。
+    return createGatewayToolResultMessage(value.tool_call_id, await partsFromContent(value.content, bridge, limits))
   }
   throw new OpenAiGatewayError(`unsupported message role: ${String(role)}`)
 }
@@ -667,13 +642,74 @@ export async function toGenerateOptions(
   // 排在其后，逐条转换时已无从知道该剔除谁（见 `collectCallAvailability`）。
   // ⚠️ 必须同时拿到 `dropped` **与** `kept` 两个集合（见该函数的注释）。
   const callIds = collectCallAvailability(body.messages)
+  // ⚠️⚠️ **system 不得插在「未配对的 tool-call」与它的结果之间**（Issue IKLRTX）。
+  //
+  // 与 `responses.ts` 的 `toMessages` **同一判据、同一修法**：Chat 路径实测同样能
+  // 产出被上游拒绝的 wire 形态 —— `[user, assistant(tool_calls c1), system S1,
+  // tool c1]` 会原样转成 `user → assistant(tool_calls) → system → tool`（上游对这种
+  // 「未配对的 tool-call 之后紧跟 system」的形态直接 400/11148）。Chat 路径虽没有
+  // `developer` 角色（未支持，仍抛 unsupported role），`system` 一样能夹在调用与
+  // 结果之间。
+  //
+  // ⇒ system 消息先暂存，等**没有未配对的 tool-call** 时才插入；内容/角色/顺序
+  // （多条暂存的 system 保持 FIFO）都不改，只推迟位置。已配对的历史逐字节不变：
+  // 开头没有 pending 的 system 仍立即插在它原本的位置。
+  const pendingSystemMessages: Message[] = []
+  /**
+   * 已经发出、但尚未拿到结果的 tool-call id → 尚未配对的同名调用数。
+   *
+   * ⚠️ **必须计数，不能用 Set**：同 id 的两个调用只有一个结果时，Set 一次 delete
+   * 就清空 ⇒ system 会在第二个调用仍未配对时提前插入。只登记**保留**的调用
+   * （`convertToolCalls` 已剔除名字不可用的坏调用），与配对口径一致。
+   */
+  const pendingToolCallIds = new Map<string, number>()
+  const addPendingToolCall = (callId: string): void => {
+    pendingToolCallIds.set(callId, (pendingToolCallIds.get(callId) ?? 0) + 1)
+  }
+  const releasePendingToolCall = (callId: string): void => {
+    const remaining = (pendingToolCallIds.get(callId) ?? 0) - 1
+    if (remaining > 0) pendingToolCallIds.set(callId, remaining)
+    else pendingToolCallIds.delete(callId)
+  }
+  const flushPendingSystemMessages = (): void => {
+    if (pendingSystemMessages.length === 0) return
+    if (pendingToolCallIds.size > 0) return
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
+  }
   // ⚠️ **串行**而非 Promise.all：多张图会并发打附件服务，串行既让限额累计
   // 判定准确（`used` 是逐张累加的），也避免一次性压垮附件服务的并发额度。
   const messages: Message[] = []
   for (const message of body.messages) {
     const converted = await convertMessage(message, provider, model, images.bridge, limits, callIds)
     // 整条剔除（配对的 tool_call 名字不可用）—— 绝不 push 一条空消息充数。
-    if (converted !== undefined) messages.push(converted)
+    // ⚠️ 被剔除的 tool 结果**不得**释放 pending（它从未被登记）；下面直接 continue。
+    if (converted === undefined) continue
+    if (converted.role === 'system') {
+      // 先暂存再尝试 flush：没有未配对的调用时立刻回到原位（开头 system 不被挪动）。
+      pendingSystemMessages.push(converted)
+      flushPendingSystemMessages()
+      continue
+    }
+    messages.push(converted)
+    if (converted.role === 'assistant') {
+      // ⚠️ 只登记**转换后保留下来**的 tool-call（坏名字的调用在
+      // `convertToolCalls` 里已剔除，不会出现在 `content` 里）—— 否则被 drop 的
+      // 调用会永久占着 pending，把后面的 system 拖到末尾。
+      for (const block of converted.content) {
+        if (block.type === 'tool-call') addPendingToolCall(String(block.id))
+      }
+      continue
+    }
+    if (converted.role === 'tool') {
+      releasePendingToolCall(String(converted.toolCallId))
+      flushPendingSystemMessages()
+    }
+  }
+  // ⚠️ 收尾：历史被截断时（调用始终没有结果），暂存的 system 不能丢 ⇒ 落到末尾。
+  if (pendingSystemMessages.length > 0) {
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
   }
   return {
     provider,

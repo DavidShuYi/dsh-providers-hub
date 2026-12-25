@@ -30,6 +30,7 @@ import { readFileSync } from 'node:fs'
 import { Context } from '@deepseek-ai/cordis'
 
 import { apply } from '../../src/index.js'
+import { TodayAdapter } from '../../src/today-adapter.js'
 import { JET_HUB_API_PATH } from '../../src/jet-hub-rpc.js'
 import { descriptorOf, PROVIDER_REGISTRY } from '../../src/provider-registry.js'
 import {
@@ -168,6 +169,7 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
     //    应可续期」三张守卫一起点燃，在推理与续期落地前那才是真要假桩的地方。
     // ⚠️ 2026-10-22（A6）：codely **已翻 `channel: true`** ⇒ 它由 `channelIds` 覆盖，
     //    不得再留在例外名单里（下面的反向断言会直接变红）。
+    // doubao（豆包）已翻 channel: true，现由 channelIds 覆盖，不再作为额外例外。
     const EXTRA_KEYS = ['aggregate']
     const expected = [...channelIds, ...EXTRA_KEYS].sort()
     expect(
@@ -211,7 +213,7 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
    * ⚠️ 本用例**刻意不**断言具体目录条数：那是各家上游的快照，会随目录更新腐坏
    * （本仓库已有多次「注释里的条数腐坏」教训）。这里只断言**非空**。
    */
-  it('⑧ 真跑 `apply()` 后，registry 的每个 channel 都能从 `provider.status` 取到目录', async () => {
+  it('⑧ 真跑 `apply()` 后，registry 的每个 channel 都能从 `provider.status` 取到目录', async ({ onTestFinished }) => {
     clearProviderRuntimes()
     const ctx = new Context()
     ctx.provide('credentials', {
@@ -249,6 +251,8 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
     expect(handler, 'jet-hub RPC 端点未注册').toBeDefined()
 
     const channelIds = PROVIDER_REGISTRY.filter((d) => d.channel).map((d) => d.id).sort()
+    const catalogReads = vi.spyOn(TodayAdapter.prototype, 'listAllModels')
+    onTestFinished(() => { catalogReads.mockRestore() })
     const res = await handler!(new Request('http://localhost/api/jet-hub', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -264,7 +268,39 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
     }
 
     expect(body.result.ok, `provider.status 失败：${JSON.stringify(body.result)}`).toBe(true)
-    const missing = channelIds.filter((id) => (body.result.value.statuses[id]?.models.total ?? 0) === 0)
+    /**
+     * ⚠️ **目录完全按账号下发的两家**（AgnesCode 两站，2026-11-19）不计入本判据。
+     *
+     * 这条守的是「关掉整个 provider 时拿不到全量目录 ⇒ 显示未关闭、模型仍可选」。
+     * 而 AgnesCode 的 `GET {apiRoot}/v2/models` 是**账号级**端点（没有账号就
+     * 403；目录里也没有任何东西可关），且本仓红线禁止编静态兜底表
+     *（「静态兜底表必然腐坏」，本家的目录/价格都是每账号下发的）
+     * ⇒ 本用例在**没有账号**的桩环境里必然读到 `total = 0`，而那个 0 是**事实**：
+     * 此刻它确实一个模型都没有，不存在「可选却关不掉」的模型。
+     *
+     * ⚠️ 已知代价（如实登记）：**已登录**账号在首轮 `apply()` 之后、后台目录预热
+     *    完成之前的极短窗口里，`provider.status` 也可能读到 0。那是「预热还没回来」，
+     *    不是「目录为空」；根因是 `listAllModels()` 必须同步（minimax 的已知约束），
+     *    而本家没有静态表可回落。根治需要宿主提供「目录预热完成」事件 —— 属接口
+     *    扩张，不在本 PR 范围。
+     */
+    /**
+     * ⚠️⚠️ **2026-11-22 加入 `codearts`**：用户要求「直接走远端，不用本地兜底列表」
+     * ⇒ `syncCatalogEntries()`（`provider.status` 的 `total` 来源）在三级全空时返回 `[]`
+     *（三级 = `remoteModels` / `lastRemoteSnapshot` / `diskCatalogSnapshot`，**全是真实远端数据**）。
+     * ⇒ 冷缓存下 `total = 0` 是**如实**的（确实不知道有什么模型），不是「漏接线」。
+     * 与 `agnescode` 同一形态。
+     */
+    const todayChannels = ['today', 'todayintl']
+    const readProviders = catalogReads.mock.contexts.map((adapter) => (adapter as TodayAdapter).providerInfo('').id)
+    for (const id of todayChannels) {
+      expect(readProviders).toContain(id)
+      expect(body.result.value.statuses[id]?.models.total).toBe(0)
+    }
+    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', ...todayChannels])
+    const missing = channelIds
+      .filter((id) => !NO_ACCOUNT_SCOPED_CATALOG.has(id))
+      .filter((id) => (body.result.value.statuses[id]?.models.total ?? 0) === 0)
     expect(
       missing,
       '`modelAdapters` 漏了这些 channel 的键（它们的目录取不到 ⇒ provider.status 报 total=0 '

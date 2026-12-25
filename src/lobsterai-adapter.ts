@@ -21,14 +21,16 @@
  * 它们处理的是 **OpenAI 协议层的通用陷阱**，与具体厂商无关。
  */
 
+import { lobsteraiSafeMessage, lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import {
-  LlmAdapter, LlmError,
-  ReasoningEffortId,
+  LlmAdapter, ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { LobsteraiModelAccess } from './lobsterai-model-access.js'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
@@ -48,6 +50,13 @@ import {
 import { LOBSTERAI, type LobsteraiFallbackModel, type LobsteraiProduct } from './lobsterai-product.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import {
+  lobsteraiLimitedFreeCandidate,
+  nextPromotionEdgeMs,
+  promotionBadgeFor,
+  promotionRunningAt,
+  type ModelPromotion,
+} from './model-promotions.js'
+import {
   classifyLobsteraiError,
   classifyLobsteraiStreamError,
   recordsLobsteraiRateLimit,
@@ -63,7 +72,12 @@ import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import {
+  carriesOffloadedImage,
+  OFFLOADED_IMAGE_TEXT,
+  TOOL_RESULT_IMAGE_TEXT,
+} from './openai-compat.js'
+import { readCacheTokenCount } from './cache-token-count.js'
 
 /** 本适配器注册的 provider 路由名（历史常量，等价于 `LOBSTERAI.id`）。 */
 export const PROVIDER = 'lobsterai'
@@ -166,6 +180,61 @@ export interface LobsteraiRemoteModel {
    * 而 buddy 是字符串 `"x0.05"`。不要共用解析函数。
    */
   costMultiplier?: number
+  /**
+   * 限免活动**已声明**（`data.limitedFree`，不论此刻开不开）。
+   *
+   * ⚠️ 与 {@link limitedFreeActive} **不是同义词**（官方客户端 asar @32509033 /
+   * @32483752 分得很清）：本字段只决定「这条模型有活动」，客户端拿它配起止算
+   * 「下一次刷新时刻」；徽标画不画看的是 `limitedFreeActive`。
+   */
+  limitedFree?: boolean
+  /** 限免**此刻生效**（`data.limitedFreeActive`，取目录那一刻的快照）。 */
+  limitedFreeActive?: boolean
+  /**
+   * 限免起点（`data.limitedFreeStartAt` → epoch 毫秒）。
+   *
+   * ⚠️ 上游是**字符串**（客户端直接 `Date.parse` 它，@32483752）；本层折成毫秒，
+   * 下游不再二次解析。实测 2026-11-17 是 `null`（21/21 无活动），真实格式
+   * **尚未取证** ⇒ 只接受 `Date.parse` 能吃的字符串，数字/对象一律按「没给」。
+   */
+  limitedFreeStartMs?: number
+  /** 限免终点（`data.limitedFreeEndAt` → epoch 毫秒；同上，格式未取证）。 */
+  limitedFreeEndMs?: number
+  /**
+   * 上游**下发了**起止，但至少有一个读不懂（非空字符串以外的一切、或 `Date.parse`
+   * 出 NaN）。
+   *
+   * ⚠️ 必须与「没有起止」分开记：前者是「上游说了有窗口，我们不知道是几点」，
+   * 后者是「上游只说此刻免费」。合并的后果是**只解析到起点、终点读丢时窗口变成
+   * 无上界** —— 活动结束后徽标永远挂着，正是 issue #101 的红线方向
+   * （PR #104 的 fail-closed 判据也是为这一格立的）。
+   */
+  limitedFreeWindowUnreadable?: true
+  /**
+   * **当前账号能否用这个模型**（`data.accessible`）。
+   *
+   * ⚠️ 这是**账号级**的事实，不是目录级：实测同一份目录里
+   * `qwen4-max` 对未订阅账号是 `false`，而官方客户端（已订阅账号）照常显示它、
+   * 也不画任何标记（用户截图 2026-11-17 佐证）⇒ **不得**据它把模型从目录里
+   * 隐藏（那会让「订阅后能多用什么」变成不可见，恰恰是促订阅的反面）。
+   */
+  accessible?: boolean
+  /**
+   * 订阅专属标记（`data.subscriptionPriority`）。
+   *
+   * 与 {@link accessible} 同批下发，实测两者在 `subscriptionPriority:true` 的
+   * 条目上同时为 `accessible:false`（`qwen4-max` / `kimi-k3.1-pro-highspeed`）。
+   * 单独用它**不足以**判定不可用（订阅账号拿到的可能是 `accessible:true`
+   * + `subscriptionPriority:true`），故只用于给 `accessible:false` 挑原因文案。
+   */
+  subscriptionPriority?: boolean
+  /**
+   * 不可用的原因原文（`data.restrictionHint`，如「该模型仅限有效订阅用户使用」）。
+   *
+   * ⚠️ 这是**整句营销文案**，直接塞进展示名会撑爆模型选择器 ⇒ 展示名只取
+   * 短标签（见 {@link restrictionLabelFor}），整句进 `description`。
+   */
+  restrictionHint?: string
   /** 是否接受图片输入。 */
   supportsImage?: boolean
   /** 是否支持思考（无 `thinkingConfig` 时无可选档位，仅作展示参考）。 */
@@ -257,6 +326,68 @@ export function readLobsteraiModelArray(body: unknown): readonly unknown[] {
 }
 
 /**
+ * 读「时刻」字段（`limitedFreeStartAt` / `limitedFreeEndAt`）。
+ *
+ * 上游给的是**字符串**：官方客户端对同一份数据直接 `Date.parse(value22)`
+ * （asar @32483752），所以 ISO 形态是唯一有证据的形态。本层折成 epoch 毫秒，
+ * 下游（`model-promotions.ts`）只收数字 —— 两处各 `Date.parse` 一次就是
+ * 「一文件两套同义判据」的复发形态。
+ *
+ * ⚠️ 数字形态**刻意不接受**：`1794931200` 是秒还是毫秒在上游没有依据，
+ * 按毫秒读会把 1970 年当成活动窗口，比「没给」更糟（fail-closed）。
+ */
+function readInstantField(record: Record<string, unknown>, key: string): number | undefined {
+  const value = record[key]
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+/**
+ * 布尔字段的**三态**解析：`true` / `false` / `undefined`（未声明或读不懂）。
+ *
+ * 为什么不用 `typeof value === 'boolean'` 一票否决（PR #113 对抗审计 P2-1）：
+ * 远端哪天把布尔发成字符串 `"false"` 或数字 `0`，那种写法会一律落到「未声明」
+ * ⇒ `accessible` 变 `undefined` ⇒ {@link restrictionLabelFor} 返回 undefined
+ * ⇒ **受限模型在选择器里看起来完全可用**，用户点下去才失败、而失败原因在别处。
+ * 这是 fail-open 方向，而本字段的用途（标出「需订阅」）要求 fail-closed。
+ *
+ * 反向红线仍然是硬的：**读不懂的一律 `undefined`，绝不 `!!value`** ——
+ * `!!'false'` 是 `true`，那会把「不可用」读成「可用」，比 fail-open 更糟。
+ * 所以这里只认**确定**的六种写法，其余（`{}` / `[]` / `"no"` / `2` / `-1`）留空，
+ * 由 e2e 的 `drifted` 探针把「上游改了布尔形态」喊出来。
+ */
+function readBooleanTriState(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') {
+    if (value === 1) return true
+    if (value === 0) return false
+    return undefined
+  }
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase()
+    if (text === 'true' || text === '1') return true
+    if (text === 'false' || text === '0') return false
+  }
+  return undefined
+}
+
+/**
+ * 该字段是「上游给了值，但我们读不懂」吗（`null` / 缺失 / **空串** = 没给）。
+ *
+ * ⚠️ 与 {@link readInstantField} **必须同判据**（空串这一格最容易分叉：那边把 `''`
+ * 当「没给」返回 undefined，这边若把它当「读不懂」就会把一个空字符串升级成
+ * fail-closed，整条活动再也画不出来）。两个函数对「什么叫能解析」的答案一旦分叉，
+ * 就会出现「值被当没给、却又被标成读不懂」的缝（腾讯 `validUntil: 'soon'`
+ * 曾这么挂到 2030）。
+ */
+function isUnreadableInstant(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return false
+  if (typeof value !== 'string') return true
+  return !Number.isFinite(Date.parse(value))
+}
+
+/**
  * 解析 `GET /api/models/available` 的响应。
  *
  * 取 `modelId`/`modelName` 与模型参数（见 {@link LobsteraiRemoteModel}）。
@@ -295,6 +426,40 @@ export function parseLobsteraiModels(body: unknown): LobsteraiRemoteModel[] {
     // `"x0.05"` 形态不同，故各自解析。只在为正数时带上（0 在业务上无意义）。
     const costMultiplier = readNumberField(record, 'costMultiplier')
     if (costMultiplier !== undefined && costMultiplier > 0) model.costMultiplier = costMultiplier
+    // 限免四件套（2026-11-17 客户端 asar 取证；同日实测 21/21 条目**全未生效**）。
+    // ⚠️ 布尔走 {@link readBooleanTriState}（三态）：`typeof === 'boolean'` 一票否决
+    // 会把上游某天改发 `"false"` / `0` 的脏值当成「未声明」⇒ 徽标静默消失、
+    // 与「今天没活动」同形；e2e 的 `drifted` 探针负责把形态漂移喊出来。
+    const limitedFree = readBooleanTriState(record.limitedFree)
+    if (limitedFree !== undefined) model.limitedFree = limitedFree
+    const limitedFreeActive = readBooleanTriState(record.limitedFreeActive)
+    if (limitedFreeActive !== undefined) model.limitedFreeActive = limitedFreeActive
+    const limitedFreeStartMs = readInstantField(record, 'limitedFreeStartAt')
+    if (limitedFreeStartMs !== undefined) model.limitedFreeStartMs = limitedFreeStartMs
+    const limitedFreeEndMs = readInstantField(record, 'limitedFreeEndAt')
+    if (limitedFreeEndMs !== undefined) model.limitedFreeEndMs = limitedFreeEndMs
+    // ⚠️ 「下发了但读不懂」必须单独记：只解析到起点而把终点读丢，会得到一条
+    // **无上界**的窗口 ⇒ 活动结束后徽标永不消失（`promotionWithinAbsoluteWindow`
+    // 对缺失的一端不做约束）。判断与 `readInstantField` 共用同一份判据，
+    // 不在这里另写一个「什么叫能解析」。
+    if (isUnreadableInstant(record.limitedFreeStartAt) || isUnreadableInstant(record.limitedFreeEndAt)) {
+      model.limitedFreeWindowUnreadable = true
+    }
+    // 订阅闸门三件套（2026-11-17 实测下发，此前**全被读丢**）。
+    // ⚠️ 布尔走 {@link readBooleanTriState}（三态）。为什么不写成
+    // `typeof === 'boolean'`（PR #113 对抗审计 P2-1）：那样上游改发字符串
+    // `"false"` 时会落到「未声明」⇒ `restrictionLabelFor` 返回 undefined ⇒
+    // **受限模型在选择器里看起来完全可用**，用户点下去才失败、失败原因还在别处。
+    // 而 `!!record.accessible` 更糟（`!!'false' === true`，把不可用读成可用）——
+    // 两条错路都堵住了才用这个函数：只认 `true/false/1/0/"true"/"false"`。
+    const accessible = readBooleanTriState(record.accessible)
+    if (accessible !== undefined) model.accessible = accessible
+    const subscriptionPriority = readBooleanTriState(record.subscriptionPriority)
+    if (subscriptionPriority !== undefined) model.subscriptionPriority = subscriptionPriority
+    // ⚠️ 先 `trim()` 再判非空（PR #113 正向审计 P3-3）：纯空白的 hint 不是「有原因」，
+    // 否则展示名会多出一个空标签、`description` 会多一条空行。
+    const restrictionHint = readStringField(record, 'restrictionHint').trim()
+    if (restrictionHint.length > 0) model.restrictionHint = restrictionHint
 
     models.push(model)
   }
@@ -325,11 +490,12 @@ export function buildLobsteraiModelsQuery(
 export interface LobsteraiAdapterOptions {
   credentialRef: CredentialRef
   /** 从凭据存储解析凭据。 */
-  resolveCredential: (modelId?: string, sessionId?: string) => Promise<LobsteraiCredential | undefined>
+  resolveCredential: (modelId?: string, sessionId?: string, selection?: { accountId?: string }) => Promise<LobsteraiCredential | undefined>
   /** 静默续期凭据。 */
-  refresh: () => Promise<void>
+  refresh: (id: string, previous: LobsteraiCredential) => Promise<LobsteraiCredential | void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<LobsteraiRemoteModel[]>
+  modelAccess?: LobsteraiModelAccess
   /** 解析当前客户端版本号（chat 与模型列表都要带）。 */
   resolveClientVersion?: () => Promise<string>
   fetchImpl?: typeof fetch
@@ -360,10 +526,13 @@ export interface LobsteraiAdapterOptions {
   /**
    * 时钟（注入以便单测推进目录 TTL；缺省 `Date.now`）。
    *
-   * ⚠️ 只用于**目录新鲜度**（`ensureRemoteModels` 的 `isCatalogFresh`），
-   *    不用于超时/退避计时 —— 那些仍走真实时钟。
-   *    ⚠️ **buddy 是例外**：它的 `catalogGate` 也吃这个时钟（冷却与
-   *    「距上次尝试 ≥10 秒」判定都走它），所以别把本行当成全仓库通用口径。
+   * 三个消费点（**同一个钟**，别只改一处）：① 目录新鲜度
+   * （`ensureRemoteModels` 的 `isCatalogFreshFor`）；② 限免徽标的「此刻」
+   * （`toCatalogEntry` 每条目读一次）；③ `nextPromotionEdgeAt` 的起算时刻。
+   *
+   * ⚠️ **不用于超时/退避计时** —— 那些仍走真实时钟（与 buddy 不同：它的
+   * `catalogGate` 也吃这个时钟，冷却与「距上次尝试 ≥10 秒」都算它）。
+   * ⚠️ ②③ 必须同源：两处各读真实时钟，单测里会给出两个「现在」。
    */
   now?: () => number
   /**
@@ -422,6 +591,14 @@ function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -453,6 +630,11 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -474,7 +656,7 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
  * undefined —— 那会让「图片存在但字节读取失败」的 `[image unavailable]`
  * 占位符也被跳过，图片静默消失。
  */
-function serializeMessages(
+export function serializeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls?: ReadonlyMap<string, string>,
 ): Array<Record<string, unknown>> {
@@ -585,7 +767,13 @@ function serializeMessages(
     // 工具结果之外的常规内容（含顶层图片）。
     const regular = content.filter((block) =>
       !(typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool-result'))
-    const parts = imageUrls === undefined ? undefined : userContentParts(regular, imageUrls)
+    // ⚠️⚠️ **`carriesOffloadedImage` 这个条件不是等效冗余**（P2-2，独立对抗审计）：
+    // 「全部图都被折叠」时 `collectImages` 收不到任何 ref ⇒ `imageUrls` 是
+    // `undefined` ⇒ 只看前一个条件就会走纯文本路径，而「折叠图 ⇒ 占位文本」的
+    // 分支永远执行不到 ⇒ 图被**无痕丢弃**。判据见 `openai-compat.ts`。
+    const parts = imageUrls === undefined && !carriesOffloadedImage(regular)
+      ? undefined
+      : userContentParts(regular, imageUrls ?? new Map())
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点，与 buddy 适配器同型）：
     //
     // | 本条形态               | 处置                                                |
@@ -622,8 +810,23 @@ function serializeMessages(
       if (!keepResultIds.has(String(result.toolCallId))) continue
       // 内嵌图片挂起到其后的 user 消息；文本留在 tool 消息里。
       let resultText = '(no output)'
-      if (imageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, imageUrls)
+      if (
+        (imageUrls !== undefined
+          || (Array.isArray(result.content) && carriesOffloadedImage(result.content)))
+        && Array.isArray(result.content)
+      ) {
+        /**
+         * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+         *
+         * 修前判据只有 `imageUrls !== undefined`；而 `collectImages` 刻意跳过折叠图
+         * ⇒ 工具结果里的图**全部**折叠时 `imageUrls` 是 `undefined` ⇒ 内层那条
+         * 「折叠 ⇒ 占位文本」的分支（`userContentParts` 的递归）永远执行不到
+         * ⇒ 模型收到 `(no output)`（「工具没有输出」），真相是「输出里有一张图被省略」。
+         *
+         * 与共享实现（`openai-compat.ts` 的 `serializeMessages`）**同口径**：
+         * 判据补「内层出现折叠图」，映射表缺省时传空 Map（只有折叠图会用到它）。
+         */
+        const resultParts = userContentParts(result.content, imageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
@@ -658,12 +861,6 @@ function serializeMessages(
   flushToolImages(pendingOwnParts)
   pendingOwnParts = undefined
   return wire
-}
-
-/** 安全读取 Error.message。 */
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try { return String(error) } catch { return 'unknown error' }
 }
 
 /**
@@ -716,7 +913,8 @@ interface LobsteraiFailureInput {
  */
 function buildLobsteraiFailure(input: LobsteraiFailureInput): LlmError {
   const { kind, status, text, model, fromStream, exhausted } = input
-  const detail = fromStream ? text : errorDetail(text)
+  const detail = lobsteraiSafeMessage(text, kind === 'soft-rate' ? '频率限制'
+    : kind === 'hard-credit' ? '积分不足' : fromStream ? '上游流式响应错误' : `上游请求失败（HTTP ${status}）`)
 
   // 额度耗尽是最主要的失败模式，必须用可读文案明确告知（而非泛泛的 HTTP 错误）。
   if (kind === 'hard-credit') {
@@ -735,25 +933,6 @@ function buildLobsteraiFailure(input: LobsteraiFailureInput): LlmError {
   }
 
   return new LlmError(`lobsterai: ${detail}`, fromStream ? 'SERVER' : httpErrorCode(status), { status })
-}
-
-/** 从错误体提取可读 detail 文本。 */
-function errorDetail(body: string): string {
-  try {
-    const data = JSON.parse(body) as Record<string, unknown>
-    const parts = [
-      typeof data.code === 'number' || typeof data.code === 'string' ? `code=${String(data.code)}` : undefined,
-      typeof data.message === 'string' ? data.message : undefined,
-      typeof data.msg === 'string' ? data.msg : undefined,
-      // ⚠️ 上游代理的 `{"error":"…","detail":"<真实原因>"}` 形态（IKLBSH A1）。
-      // 判据只留一份实现（`openai-compat.ts` 的 `detailFieldText`）；必须是最后一条腿。
-      detailFieldText(data),
-    ].filter((value): value is string => value !== undefined)
-    if (parts.length > 0) return parts.join(' ')
-  } catch {
-    // 非 JSON 错误体
-  }
-  return body
 }
 
 /** 将 HTTP 状态码映射为 harness 错误码。 */
@@ -825,6 +1004,14 @@ export class LobsteraiAdapter extends LlmAdapter {
   private remoteMeta: ReadonlyMap<string, LobsteraiRemoteModel> = new Map()
   /** 产品级兜底模型索引（`product.fallbackModels` 的 id → 条目）。 */
   private readonly fallbackIndex: ReadonlyMap<string, LobsteraiFallbackModel>
+  /**
+   * 限免活动候选表（id → 未决候选）。
+   *
+   * ⚠️ 存的是**未决候选**而不是「此刻的徽标」：徽标必须在 `toCatalogEntry`
+   * **现算**（issue #101 的装配时刻判据），否则宿主缓存一次目录读取之后，
+   * 活动结束的徽标会挂到进程退出为止。见 docs/agent-notes/promo-badge-issue-101.md。
+   */
+  private promotionIndex: ReadonlyMap<string, ModelPromotion> = new Map()
 
   constructor(private readonly options: LobsteraiAdapterOptions) {
     super()
@@ -890,16 +1077,74 @@ export class LobsteraiAdapter extends LlmAdapter {
     // ⚠️ **入口用 `isCatalogFreshFor`**：用户在 Jet Hub 改开关后要**立即**重拉
     //    （规格 §6 的正确性要求，见 `invalidateCatalogCache`）。本方法只有这一处
     //    判据，且它在 gate **之前**（拉不到就用旧值），故整条路径都安全。
-    if (this.remoteModels !== undefined
-      && isCatalogFreshFor(this.product.id, this.catalogAt, this.options.now?.() ?? Date.now())) {
+    const access = this.options.modelAccess
+    const nowMs = this.options.now?.() ?? Date.now()
+    if (this.remoteModels !== undefined && !access?.needsRefresh()
+      && isCatalogFreshFor(this.product.id, this.catalogAt, nowMs)) {
       return
     }
+    // ⚠️ 冷启动全部账号失败时 `merged` 为空 ⇒ `remoteModels` 仍是 undefined，
+    //    上面那条早退被短路。若直接交给 catalogGate，重查节奏会落回 gate 的 30s 冷却，
+    //    而不是 `access.retryAt` 的 60s 退避（或 40302 的 until）——gate 并不认识
+    //    `access.needsRefresh()`。⇒ 这里让 access 的退避同样作用于「尚未有目录」的状态。
+    //    ⚠️ 只在池里有账号时约束：账号池为空时接线回落到单凭据 `fetchModels(pool)`，
+    //    那条路不归 modelAccess 管（`hasPoolAccounts()` 为 false ⇒ 照常放行）。
+    if (this.remoteModels === undefined && access?.hasPoolAccounts() && !access.needsRefresh()) return
     // 闸门：并发去重 + 失败/空结果冷却（依据见 src/remote-catalog-gate.ts）。
     await this.catalogGate.run(async () => {
       const models = await fetchRemote()
       if (models.length === 0) return false
+      // ★ 限免候选表与远端目录**同源同换**（**只收有活动的条目**，不制造空候选）。
+      // ⚠️ 先算完候选、再一次性落三个字段：中途抛错会让「目录换了、候选还是上
+      // 一份」——那时 `toCatalogEntry` 会用旧候选给新条目挂徽标（谁都不会报错）。
+      const promotions = new Map<string, ModelPromotion>()
+      // ⚠️ 单边窗口（只给起点、或只给终点）必须留一条日志：它的症状与「上游没办活动」
+      // 完全同形（都是没有徽标），不留痕就永远诊断不出来。每次成功拉取最多一条，
+      // 不按模型刷屏（与下面「起止读不懂」那条同一个闸门）。
+      let warnedOneSided = false
+      const warnOneSided = (message: string): void => {
+        if (warnedOneSided) return
+        warnedOneSided = true
+        console.warn('[lobsterai] ' + message)
+      }
+      for (const model of models) {
+        const promotion = lobsteraiLimitedFreeCandidate(
+          {
+            limitedFree: model.limitedFree,
+            limitedFreeActive: model.limitedFreeActive,
+            validFrom: model.limitedFreeStartMs,
+            validUntil: model.limitedFreeEndMs,
+            windowUnreadable: model.limitedFreeWindowUnreadable,
+          },
+          model.id,
+          warnOneSided,
+        )
+        if (promotion !== undefined) promotions.set(model.id, promotion)
+      }
       this.remoteModels = models
       this.remoteMeta = new Map(models.map((model) => [model.id, model]))
+              /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+         *
+         * ⚠️ 本家**只有一个目录来源** ⇒ 「拿到非空目录」即 `complete`
+         *（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致：`complete = got`）。
+         * 故不需要额外的完整性判据。
+         *
+         * ⚠️ 只写**非空**目录：空目录若覆盖磁盘上更好的旧缓存，下次启动会更差。
+         * 那一层由 `writeCatalogCache` 自己挡（`entries.length === 0` 直接返回 false）。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
+      this.promotionIndex = promotions
+      // ⚠️ 读不懂的起止**必须留一条日志**：这条腿的症状与「上游没办活动」完全同形
+      // （都是没有徽标），不留痕就永远诊断不出来（与「目录未声明 maxTokens 时告警一次」
+      // 同一条理由）。每次成功拉取最多打一条，不按模型刷屏。
+      const unreadable = models.filter((model) => model.limitedFreeWindowUnreadable === true)
+      if (unreadable.length > 0) {
+        console.warn(
+          '[lobsterai] 限免起止无法解析的模型 ' + String(unreadable.length) + ' 个'
+          + '（按不动处理，不画徽标、倍率不归零）: ' + unreadable.map((model) => model.id).join(','),
+        )
+      }
       // ⚠️ **只在成功赋值后**记时刻：失败/空结果不写，否则一次抖动会把上界
       //    刷新掉、下轮还要等满 20 分钟才发现上游没恢复。
       this.catalogAt = this.options.now?.() ?? Date.now()
@@ -1007,12 +1252,39 @@ export class LobsteraiAdapter extends LlmAdapter {
    *    ⚠️ 与 `options.refresh`（HTTP 401 后的**凭据**重取）**不是同一件事**，
    *    两者同名纯属巧合，**不得合并**。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 冷却只能在**这里**解除：`RemoteCatalogGate.retryAt` 的 30 秒失败冷却
+   * 仍必须保护后台 20 分钟刷新器与普通读取路径，不得把 `reset()` 塞进 `refresh()`。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）。
+   * 失败时渠道可能退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await this.refresh()
+    return this.catalogAt !== 0
+  }
+
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
-    return this.catalog.listAllModels()
+  listAllModels() {
+    const blocked = this.options.modelAccess?.blockedLabel()
+    return this.catalog.listAllModels().map(model => {
+      const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
+      if (!accountRestrictions?.length) return model
+      const remote = this.remoteMeta.get(model.id)
+      const upstream = remote && descriptionWithHint(remote)
+      // ⚠️ 不改 `name`：倍率/短标签由 displayNameFor 拼好，聚合按**末尾锚定**解析倍率
+      //    （` · x倍率` 被挤出末尾会让倍率变成 Infinity）。全号受限是账号级信息，
+      //    整句放 `description`（`model.list` 透传），只**追加**、不覆盖上游原文。
+      const reason = blocked === undefined ? '' : `${blocked}，请在官方客户端核实状态，避免连续重试。`
+      const description = [upstream, reason].filter((part): part is string => part !== undefined && part.length > 0).join('\n')
+      return { ...model, accountRestrictions, ...(description ? { description } : {}) }
+    })
   }
 
   /**
@@ -1028,11 +1300,27 @@ export class LobsteraiAdapter extends LlmAdapter {
     const contextWindow = this.contextWindowFor(model.id)
     const maxTokens = this.remoteMeta.get(model.id)?.maxTokens
     const reasoning = this.reasoningFor(model.id)
+    const description = descriptionWithHint(model)
+    // ★ 徽标在**装配时刻**现算（issue #101）：候选表里存的是未决活动，
+    // 「此刻画不画」是 now 的纯函数。`undefined` ⇒ 整个 `badge` 键缺席
+    // （写 `badge: undefined` 会让「没有活动」与「有活动但此刻不在窗口」同形）。
+    //
+    // ⚠️⚠️ **倍率与徽标必须共用同一个判据、同一次时钟读数**（本 PR 的自审缺陷）：
+    // 原实现「徽标看 `promotionRunningAt`、倍率看 `limitedFreeActive` 快照」，
+    // 于是「声明了窗口、快照说没开、此刻在窗口内」会装配出一行自相矛盾的东西 ——
+    // chip 说「限时免费」，名字却写着 `x0.05`。这正是本仓反复复发的
+    // 「一文件两套同义判据」形态：同一个事实（此刻免不免费）有两个出口。
+    // 单次读时钟还挡掉边界那一毫秒的另一个分叉：两次 `Date.now()` 可能落在窗口
+    // 两侧，徽标按前一个「此刻」、名字按后一个。
+    const nowMs = this.options.now?.() ?? Date.now()
+    const promotion = this.promotionIndex.get(model.id)
+    const freeNow = promotion !== undefined && promotionRunningAt(promotion, nowMs)
+    const badge = promotion === undefined ? undefined : promotionBadgeFor([promotion], nowMs)
     return {
       id: model.id,
-      // 倍率写进 name（**不是** description）：composer 的模型切换菜单只渲染
+      // 倍率与限制标签写进 name（**不是** description）：composer 的模型切换菜单只渲染
       // `name`，description 仅用于 /model 弹窗。见 displayNameFor 的说明。
-      name: displayNameFor(model),
+      name: displayNameFor(model, freeNow),
       // ⚠️ `resolveModel` 用**元数据里的 name**（不带倍率）⇒ 显式提供 `bareName`。
       bareName: this.remoteMeta.get(model.id)?.name
         ?? this.fallbackIndex.get(model.id)?.name
@@ -1040,11 +1328,28 @@ export class LobsteraiAdapter extends LlmAdapter {
       // ⚠️ 远端 `supportsImage` 权威；未声明时**保守报 `['text']`**（不是省略）
       // —— 见 `inputModalitiesFor`：宁可少报能力，也不要报一个服务端不认的模态。
       inputModalities: this.inputModalitiesFor(model.id),
-      ...model.description !== undefined ? { description: model.description } : {},
+      ...description !== undefined ? { description } : {},
       ...contextWindow !== undefined ? { contextWindow } : {},
       ...maxTokens !== undefined ? { maxTokens } : {},
       ...reasoning !== undefined ? { reasoning } : {},
+      ...badge !== undefined ? { badge } : {},
     }
+  }
+
+  /**
+   * 候选表里下一个会改变徽标的时刻（epoch 毫秒），没有则 undefined。
+   *
+   * 供全局活动边界播报器排程（`src/index.ts` 的 `edgeSources`）。限免的起止是
+   * **绝对时刻**（上游给 ISO 字符串），客户端的做法正是「算最近边界 + `setTimeout`
+   * 重拉一次」（asar @32483752）。没有这条，活动一结束徽标最多再挂一个后台刷新
+   * 周期（20 分钟）—— 那是 issue #101 点名的「活动过期而用户仍按优惠期选择」。
+   *
+   * ⚠️ 时钟与 `toCatalogEntry` **同源**（同一个 `options.now`），否则单测里会出现
+   * 两个「现在」。⚠️ **零网络**：只读内存里的候选表。
+   */
+  nextPromotionEdgeAt(nowMs: number = this.options.now?.() ?? Date.now()): number | undefined {
+    if (this.promotionIndex.size === 0) return undefined
+    return nextPromotionEdgeMs([...this.promotionIndex.values()], nowMs)
   }
 
   private async loadCatalogEntries(): Promise<readonly CatalogEntry[]> {
@@ -1065,7 +1370,9 @@ export class LobsteraiAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog.listModels(_provider)
+    const models = await this.catalog.listModels(_provider)
+    const access = this.options.modelAccess
+    return access ? models.filter(m => access.permitted(m.id)) : models
   }
 
   /**
@@ -1117,6 +1424,14 @@ export class LobsteraiAdapter extends LlmAdapter {
     //
     // 注意这里**不能**放宽成「总是接受」：DSH 在 LlmRuntime 里按适配器播报的
     // `inputModalities` 决定要不要把图片投影成文本占位符，声明支持就必须真支持。
+    const access = this.options.modelAccess
+    if (access && !access.permitted(options.model)) {
+      const blocked = access.blockedLabel()
+      if (blocked) throw new LlmError('lobsterai: ' + blocked + '，请在官方客户端核实状态，避免连续重试。', 'PERMISSION')
+      const rules = access.restrictions(options.model)
+      const reason = rules.some(r => r.reason === 'membership') ? '该模型需要有效订阅' : '当前账号不可用'
+      throw new LlmError(`lobsterai: ${options.model} ${reason}`, 'PERMISSION')
+    }
     const imageRefs = new Map<string, unknown>()
     for (const message of options.messages) {
       if (Array.isArray(message.content)) collectImages(message.content, imageRefs)
@@ -1149,35 +1464,27 @@ export class LobsteraiAdapter extends LlmAdapter {
       }
     }
 
-    // 1. 获取凭据（过期则先静默续期）
-    let credential = await this.options.resolveCredential(options.model, options.sessionId)
-    if (credential === undefined || isLobsteraiExpired(credential)) {
-      await this.options.refresh()
-      credential = await this.options.resolveCredential(options.model, options.sessionId)
-    }
-    if (credential === undefined || credential.access_token.length === 0) {
+    const selection: { accountId?: string } = {}
+    let credential = await this.options.resolveCredential(options.model, options.sessionId, selection)
+    if (!credential?.access_token) {
       throw new LlmError('lobsterai: no usable credential; log in first', 'MISSING_CREDENTIAL')
     }
-
-    // 2. 记录当前账号（限流时可切换）
-    let currentAccountId = ''
-    if (this.options.accountPool) {
-      try {
-        currentAccountId = await this.options.accountPool.findAccountIdByCredential(
-          this.product.id,
-          credential.access_token,
-        )
-        if (currentAccountId === '') {
-          // 账号池里没有匹配该凭据的账号（例如用的是回退的单凭据），
-          // 此时限流无法归属到具体账号，UI 上也显示不出标记。
-          console.warn('[lobsterai] 当前凭据未匹配到账号池条目，限流记录将被跳过')
-        }
-        // Token 账本（第 2 期）：回报「本笔请求解析出的账号」（空串不回报）。
-        if (currentAccountId !== '') reportLedgerAccount(this.product.id, currentAccountId)
-      } catch (error) {
-        console.warn('[lobsterai] 账号匹配失败（不影响本次请求）:', error)
-      }
+    const pool = this.options.accountPool
+    let currentAccountId = selection.accountId ?? ''
+    if (!currentAccountId && pool) {
+      currentAccountId = await pool.findAccountIdByCredential(this.product.id, credential.access_token)
     }
+    if (currentAccountId) reportLedgerAccount(this.product.id, currentAccountId)
+    const renew = async (previous: LobsteraiCredential) => {
+      if (lobsteraiPaused(pool, currentAccountId)) {
+        throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停访问，请通过官方客户端或官网核实。')
+      }
+      const next = await this.options.refresh(currentAccountId, previous)
+        ?? (currentAccountId ? undefined : await this.options.resolveCredential(options.model, options.sessionId))
+      if (!next?.access_token) throw new LlmError('lobsterai: 凭据已失效，请重新登录', 'AUTH')
+      return next
+    }
+    if (isLobsteraiExpired(credential)) credential = await renew(credential)
 
     // 3. 构造请求体
     const messages = serializeMessages(options.messages, imageUrls)
@@ -1235,16 +1542,28 @@ export class LobsteraiAdapter extends LlmAdapter {
     // **不发 prompt_cache_key**：那是腾讯后端的前缀缓存机制，此处未实测支持。
     const body = JSON.stringify(bodyObj)
 
-    // 4. 发送请求（401/403 时刷新一次凭据后重试）
-    let response = await this.send(credential, body, options)
-    if (!response.ok && (response.status === 401 || response.status === 403)) {
-      await this.options.refresh()
-      const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
-      if (refreshed === undefined || refreshed.access_token.length === 0) {
-        throw new LlmError('lobsterai: credential expired and refresh failed', 'AUTH', { status: response.status })
+    const sendChecked = async (current: LobsteraiCredential): Promise<Response> => {
+      if (lobsteraiPaused(pool, currentAccountId)) {
+        throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停访问，请通过官方客户端或官网核实。')
       }
-      credential = refreshed
-      response = await this.send(credential, body, options)
+      const result = await this.send(current, body, options)
+      if (!result.ok || result.headers.get('content-type')?.includes('application/json')) {
+        const raw = await result.clone().text()
+        let payload: unknown
+        try { payload = JSON.parse(raw) } catch { payload = { message: raw } }
+        const reason = lobsteraiRestriction(payload)
+        if (reason) await stopLobsterai(pool, currentAccountId, reason)
+        // ⚠️ **只有 `lobsteraiRestriction` 命中才「停用 + 不换号」**。
+        // 普通 403 / `subscription_required` 是单账号 / 单模型权限（池里别的号
+        // 可能有会员）或 WAF/CDN 抖动 —— 恢复旧路径：401/403 先续期一次重试，
+        // 仍失败再按 classifyLobsteraiError / shouldRotateLobsteraiAccount 换号。
+      }
+      return result
+    }
+    let response = await sendChecked(credential)
+    if (!response.ok && (response.status === 401 || response.status === 403)) {
+      credential = await renew(credential)
+      response = await sendChecked(credential)
     }
 
     // 5. 统一的重试循环：**HTTP 非 2xx 与流内错误帧都参与换号**。
@@ -1258,7 +1577,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     //
     // 现在两种失败模式共用同一个循环与同一套成组状态（status / kind / text
     // 必须同源），换号、记徽章、上限与错误构造都只有一份实现。
-    const tried = new Set<string>()
+    const tried = new Set<string>(access?.excluded(options.model))
     if (currentAccountId) tried.add(currentAccountId)
 
     // 当前这次失败的**成组**状态（三者必须同源，见下方说明）。
@@ -1280,6 +1599,9 @@ export class LobsteraiAdapter extends LlmAdapter {
           return
         } catch (error) {
           // 传输/超时错误：如实抛出，由 harness 决定是否重试整个回合（不在这里换号）。
+          if (error instanceof LobsteraiRestrictionError) {
+            await stopLobsterai(this.options.accountPool, currentAccountId, error.message)
+          }
           if (!(error instanceof LobsteraiStreamError)) throw error
 
           // ⚠️ **已产出内容后绝不能换号**（真实缺陷，2026-09-23 修复）。
@@ -1298,7 +1620,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           //
           // 此时如实抛出即可：harness 会重试整个回合，而在那次请求里
           // 本账号的失败通常发生在**首帧**（尚未产出内容），可干净换号。
-          if (emitted) throw error
+          if (emitted) throw new LlmError(error.message, error.kind === 'hard-credit' ? 'QUOTA_EXCEEDED' : 'SERVER')
 
           // 流内业务错误（如额度耗尽）且**尚未产出任何内容**：换号重试。
           // 这正是用户报障「一个账号用完出错但没有切换」的修复点 ——
@@ -1319,6 +1641,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       // 用**本轮**的 kind 判断是否该记徽章：只有 Go 里真正 `Cooldown(...)`
       // 的三类才记（见 `recordsLobsteraiRateLimit` 的说明），且必须记在
       // **真正失败的那个账号**上 —— currentAccountId 在下面会被推进到下一个账号。
+      if (lastStatus === 401) throw new LlmError('LobsterAI 登录已失效，请重新登录', 'AUTH', { status: 401 })
       if (currentAccountId && recordsLobsteraiRateLimit(lastKind)) {
         // 两层取值：优先 `parseRateLimitError` 从错误体里抠出**服务端声明的**
         // 重置时刻；抠不到则用本地兜底。两者都要能落地 ——
@@ -1364,6 +1687,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       // （它们不是限流，不该留徽章），刚失败的账号仍是池里排序第一，
       // 不排除就会拿回同一个账号、命中下面的 `tried.has` 而**立即 break**
       // —— 换号形同虚设。对齐 Go 的 `PickExcluding(tried)`（`pool.go:131`）。
+      for (const id of access?.excluded(options.model) ?? []) tried.add(id)
       const next = await this.options.accountPool.getAvailableAccount<LobsteraiCredential>(
         this.product.id, options.model, tried,
       )
@@ -1376,7 +1700,12 @@ export class LobsteraiAdapter extends LlmAdapter {
       tried.add(next.entry.id)
       credential = next.credential
       currentAccountId = next.entry.id
-      response = await this.send(credential, body, options)
+      if (isLobsteraiExpired(credential)) credential = await renew(credential)
+      response = await sendChecked(credential)
+      if (response.status === 401) {
+        credential = await renew(credential)
+        response = await sendChecked(credential)
+      }
     }
   }
 
@@ -1398,7 +1727,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     } catch (error) {
       if (options.signal?.aborted) throw error
       if (isTransportError(error)) {
-        throw new LlmError(`lobsterai: transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+        throw new LlmError('lobsterai: transport error', 'TRANSPORT')
       }
       throw error
     }
@@ -1503,7 +1832,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           if (options.signal?.aborted) throw error
           if (error instanceof LlmError) throw error
           if (isTransportError(error)) {
-            throw new LlmError(`lobsterai: sse transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+            throw new LlmError('lobsterai: sse transport error', 'TRANSPORT')
           }
           throw error
         }
@@ -1539,7 +1868,10 @@ export class LobsteraiAdapter extends LlmAdapter {
             usage?: {
               prompt_tokens?: number
               completion_tokens?: number
-              prompt_tokens_details?: { cached_tokens?: number }
+              prompt_tokens_details?: {
+                cached_tokens?: number
+                cache_write_tokens?: number
+              }
               completion_tokens_details?: { reasoning_tokens?: number }
               prompt_cache_hit_tokens?: number
             }
@@ -1549,15 +1881,17 @@ export class LobsteraiAdapter extends LlmAdapter {
           } catch {
             continue
           }
+          const restriction = lobsteraiRestriction(data)
+          if (restriction) throw new LobsteraiRestrictionError(restriction)
           if (data.error !== undefined) {
             // ⚠️ 必须抛**可分类的** `LobsteraiStreamError`：额度耗尽正是以
             // 这个形态下发的（HTTP 200 + `{error:{message:'免费额度已用完，请升级套餐'}}`），
             // 而早期这里抛的是裸 `LlmError`（固定 SERVER），换号循环
             // 既看不到它、也无法判断该不该换号 —— 用户报障
             // 「一个账号用完出错但没有切换」的直接原因。
-            const detail = data.error.message ?? 'unknown error'
+            const detail = typeof data.error?.message === 'string' ? data.error.message : ''
             throw new LobsteraiStreamError(
-              `lobsterai: ${detail}`,
+              'lobsterai: ' + lobsteraiSafeMessage(detail, '上游流式响应错误'),
               classifyLobsteraiStreamError(detail),
               detail,
             )
@@ -1689,18 +2023,24 @@ export class LobsteraiAdapter extends LlmAdapter {
           if (data.usage) {
             const promptTokens = data.usage.prompt_tokens ?? 0
             // 缓存命中字段有多处来源，取首个有值的（与 buddy 侧同口径）。
-            const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
-              ?? data.usage.prompt_cache_hit_tokens
-              ?? 0
+            const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
+              ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens)
+            const cacheWriteTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cache_write_tokens)
             const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens
+            // 上游 prompt_tokens 含 cache write，必须从 input 扣除（prompt_tokens_details 是 prompt 的 breakdown）。
+            const inputTokens = Math.max(0, promptTokens - (cachedTokens ?? 0) - (cacheWriteTokens ?? 0))
+            const outputTokens = data.usage.completion_tokens ?? 0
             yield {
               type: 'usage',
               usage: {
                 // inputTokens 只计**未命中缓存**的部分，命中部分单列
                 // cacheReadTokens，否则缓存命中率显示会偏大。
-                inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
-                outputTokens: data.usage.completion_tokens ?? 0,
-                ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+                inputTokens,
+                outputTokens,
+                // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+                totalTokens: inputTokens + outputTokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
+                ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
+                ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
               },
             }
@@ -1946,9 +2286,91 @@ export class LobsteraiAdapter extends LlmAdapter {
  * 形态差异：本 provider 的 `costMultiplier` 是**裸数字**（`0.05`），
  * 展示时补 `x` 前缀（buddy 系远端给的字符串本身已带 `x`）。
  */
-function displayNameFor(model: LobsteraiRemoteModel): string {
-  if (model.costMultiplier === undefined) return model.name
-  return `${model.name} · x${model.costMultiplier}`
+function displayNameFor(model: LobsteraiRemoteModel, freeNow: boolean): string {
+  // 空名字（上游整串都是控制符/空白）不许出现在展示串里 ⇒ 回落 id，否则会拼出
+  // `' · 需订阅 · x0.71'` 这种前导分隔符。
+  const base = sanitizeDisplayName(model.name)
+  const parts: string[] = [base.length > 0 ? base : model.id]
+  const restriction = restrictionLabelFor(model)
+  if (restriction !== undefined) parts.push(restriction)
+  // 限免生效时倍率**按 0 展示**，判据逐字来自官方客户端：
+  // `const costMultiplier = model.limitedFreeActive ? 0 : readPositiveNumber(...)`
+  // （asar @107483653），客户端画的是 `x0.00`。不改的话模型明明免费、界面还写
+  // `x0.05` —— 用户按原价估算成本，正是 issue #101 的同一形态。
+  //
+  // ⚠️⚠️ `freeNow` 由**调用方**按 `promotionRunningAt` 算好传进来，**不在这里**
+  // 再读一次 `limitedFreeActive`：那样徽标（窗口判据）与倍率（快照判据）会分叉，
+  // 窗口内、快照却仍为 false 时装配出「限时免费 + x0.05」的矛盾行；反过来
+  // 「快照 true、窗口已过」会继续写 `x0`（夸大上游优惠 = issue #101 红线方向）。
+  // 方向刻意定为**窗口优先于快照**：快照会过期，窗口是此刻的纯函数。
+  if (freeNow) parts.push('x0')
+  else if (model.costMultiplier !== undefined) parts.push(`x${model.costMultiplier}`)
+  return parts.join(' · ')
+}
+
+/**
+ * 展示用名字的**消毒**：剥控制字符与双向控制符、折叠空白、限长 80。
+ *
+ * 为什么必须做（PR #113 对抗审计 P2-3）：`name` 是上游字符串，而我们把它与
+ * 「· x倍率」「· 需订阅」这些**自己拼的**标签放在同一行 ⇒ 上游名字里只要出现
+ * `· 需订阅`，用户就无法分辨那是模型名还是我们的标签（伪造面）；10 KB 的名字
+ * 会撑爆选择器；换行与 RTL override（`U+202E`）能把整行读反。
+ *
+ * ⚠️ 只动**展示**：`id` 与 `bareName` 仍走原值（DSH 的选择与持久化只用 `id`，
+ * `selectionOf` 返回 `model.id`）⇒ 消毒不会污染会话或路由。
+ */
+function sanitizeDisplayName(raw: string): string {
+  const collapsed = raw
+    // ① 控制字符（含换行 / 制表）**换成空格**而不是删掉：上游若给
+    //    `'Weird\nName'`，删掉会拼成 `'WeirdName'`（凭空造出一个词）。
+    //    换空格后由 ② 折叠，语义只会变宽松、不会粘连。
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ')
+    // ② 零宽 / 双向控制符直接删（它们本来就不占视觉位置，换成空格反而多一个空格）。
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  return collapsed.length <= 80 ? collapsed : `${collapsed.slice(0, 79)}\u2026`
+}
+
+/**
+ * 远端条目的「不可用」短标签（`undefined` = 当前账号可用）。
+ *
+ * 判据来源只有 `accessible === false` 这一格 —— **不解析 `restrictionHint` 的中文
+ * 文案**（那是营销文案，改一个字判据就失效）。原因文案的挑选才用
+ * `subscriptionPriority`：这样「订阅专享」与「其它不可用」不会混成一句话，
+ * 也不会对已订阅账号误报「需订阅」（那种账号拿到的是 `accessible:true`）。
+ *
+ * ⚠️ `subscriptionPriority === true ⇒ '需订阅'` 是**共现观察，不是独立取证**
+ * （PR #113 对抗审计 P1-1）：实测样本只有 21 条，其中 2 条受限模型恰好同时
+ * `subscriptionPriority:true`，而官方 asar 里没有这条映射。若上游该字段的真实
+ * 语义是「优先展示」而不是「订阅专享」，这句标签就整体错。当前保留，理由：
+ * ①只在 `accessible === false` 时才用到它（不会误标可用模型）；②`'不可用'`
+ * 兜底仍在。取证方式是把**已订阅**账号的同一份目录拿来对比这两个字段。
+ */
+export function restrictionLabelFor(model: LobsteraiRemoteModel): string | undefined {
+  if (model.accessible !== false) return undefined
+  return model.subscriptionPriority === true ? '需订阅' : '不可用'
+}
+
+/**
+ * `/model` 弹窗里的描述：远端原文 + （若有）不可用原因。
+ *
+ * ⚠️ 只**追加**，不改写远端原文 —— 那一句是上游营销文案（例如
+ * `qwen4-max` 的「限时四折，截至时间 2026-11-30 23:59:59」，前面还带一串
+ * `U+3164` 填充字符），改了就失去取证价值。
+ *
+ * ⚠️ 两侧都先 `trim()` 再判空（PR #113 正向审计 P3-2/P3-3）：上游 `description`
+ * 以换行结尾是常态，直接拼接会在弹窗里多出一条空行；`restrictionHint` 是纯空白
+ * 时也不该算「有原因」。
+ */
+function descriptionWithHint(model: LobsteraiRemoteModel): string | undefined {
+  const text = model.description?.trim()
+  const hint = model.restrictionHint?.trim()
+  const hasText = text !== undefined && text.length > 0
+  const hasHint = hint !== undefined && hint.length > 0
+  if (!hasHint) return hasText ? text : model.description
+  if (!hasText) return hint
+  return `${text}\n${hint}`
 }
 
 /**

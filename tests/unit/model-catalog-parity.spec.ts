@@ -72,13 +72,30 @@ import { MagicrewAdapter } from '../../src/magicrew-adapter.js'
 import { MarvisAdapter } from '../../src/marvis-adapter.js'
 import { MAGICREW_FALLBACK_CONTEXT_WINDOW, MAGICREW_INTL } from '../../src/magicrew-product.js'
 import { ModelscopeAdapter } from '../../src/modelscope-adapter.js'
+import { QwenworkAdapter } from '../../src/qwenwork-adapter.js'
+import { QWENWORK, QWENWORKINTL } from '../../src/qwenwork-product.js'
 // ⚠️ **本 fork 独有**（MonkeyCode，2026-11-02）。
 import { MonkeycodeAdapter } from '../../src/monkeycode-adapter.js'
 import { MONKEYCODE_INTL } from '../../src/monkeycode-product.js'
 import { BaizhiAdapter } from '../../src/baizhi-adapter.js'
 import { BAIZHI } from '../../src/baizhi-product.js'
+// ⚠️ **本 fork 独有**（AgnesCode，2026-11-19）：目录**完全按账号下发**（无静态兜底表）
+// ⇒ 必须注入 `fetchImpl`，否则本段对拍会真的打上游。
+import { AgnescodeAdapter } from '../../src/agnescode-adapter.js'
+import { AGNESCODE, AGNESCODE_INTL } from '../../src/agnescode-product.js'
+import { parseAgnescodeCredential } from '../../src/agnescode.js'
+import { TodayAdapter } from '../../src/today-adapter.js'
+import { TODAY, TODAY_INTL } from '../../src/today-product.js'
+import { parseTodayCredential } from '../../src/today.js'
+import { DoubaoAdapter } from '../../src/doubao-adapter.js'
 // ⚠️ **本 fork 独有**（qiniu/七牛云，2026-10-29）。
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
+import { QurworkAdapter } from '../../src/qurwork-adapter.js'
+import { QURWORK } from '../../src/qurwork-product.js'
+// ⚠️ DevEco Code（2026-12-12）：本段不注入 `fetchRemoteCatalog` ⇒ 走内置兜底表
+// （零网络）；`resolveCredential` 喂一条恒可用凭据，避免目录被「无账号」门控挡空。
+import { DevecoAdapter } from '../../src/deveco-adapter.js'
+import { DEVECO } from '../../src/deveco-product.js'
 import { CodelyAdapter } from '../../src/codely-adapter.js'
 import { ClineAdapter } from '../../src/cline-adapter.js'
 import { CodeArtsAdapter, CODEARTS_FALLBACK_CONTEXT_WINDOW } from '../../src/llm-adapter.js'
@@ -111,6 +128,25 @@ const NO_CRED = {
   resolveCredential: async () => undefined,
   refresh: async () => {},
 }
+
+/**
+ * **恒定拒绝**的 `fetch` 桩 —— 给那些「即使给了凭据也不许打远端」的夹具用。
+ *
+ * ## 为什么需要它（2026-11-21 实测）
+ *
+ * 本文件是**离线对拍**：单测里出现真实 HTTPS 请求，会带来两个必然后果 ——
+ *
+ * 1. **偶发超时**：`magicrewintl` 实测单次 1s 起，网络一抖就撞 5 秒 `testTimeout`
+ *    ⇒ 全量跑红、单跑绿（最典型的「基线失败」形态，也是最难归因的一种）。
+ * 2. **断言变成随机真值**：远端目录一旦真的读到，`listed.length` 就不是静态表
+ *    那 27 条了 —— 用例看着绿，测的却是「今天上游给了什么」。
+ *
+ * ⚠️ 它**不是**「跳过断言」：适配器仍然走完整的 `fetchModels()` 流程，只是远端腿
+ * 必然失败 ⇒ 覆盖的正是生产里「上游挂了 ⇒ 回退静态表」那条 catch 分支。
+ */
+const OFFLINE_FETCH = (async () => {
+  throw new Error('parity-fixture-offline: 本文件是离线对拍，不得打真实网络')
+}) as unknown as typeof fetch
 
 /** 造一个 provider 的骨架（替身池 + 可控目录 + 可控黑名单）。 */
 function makeCatalog(
@@ -564,6 +600,8 @@ describe('端到端对拍：**全 provider 表驱动**（15 家，2026-10-08 复
    * 它的构造形状不同（需要 `identitySlots`），已在下表单列。
    */
   const CASES: ReadonlyArray<{ id: string; make: () => unknown }> = [
+    { id: 'qwenwork', make: () => new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => 'offline-test-token', fetchImpl: (async () => new Response('offline', { status: 500 })) as typeof fetch }) },
+    { id: 'qwenworkintl', make: () => new QwenworkAdapter({ product: QWENWORKINTL, getAccessToken: async () => 'offline-test-token', fetchImpl: (async () => new Response('offline', { status: 500 })) as typeof fetch }) },
     { id: 'buddy', make: () => new BuddyAdapter({ ...NO_CRED, product: CODEBUDDY } as never) },
     { id: 'workbuddy', make: () => new BuddyAdapter({ ...NO_CRED, product: WORKBUDDY } as never) },
     {
@@ -620,7 +658,23 @@ describe('端到端对拍：**全 provider 表驱动**（15 家，2026-10-08 复
     { id: 'qoder', make: () => new QoderAdapter({ ...NO_CRED, product: QODER } as never) },
     { id: 'qodercn', make: () => new QoderAdapter({ ...NO_CRED, product: QODER_CN } as never) },
     { id: 'lobsterai', make: () => new LobsteraiAdapter({ ...NO_CRED } as never) },
-    { id: 'codearts', make: () => new CodeArtsAdapter({ ...NO_CRED } as never) },
+    {
+      id: 'codearts',
+      /**
+       * ⚠️⚠️ **必须注入 `fetchRemoteModels`**（2026-11-22）：用户要求「直接走远端，
+       * 不用本地兜底列表」⇒ 冷缓存下 `catalogEntries()` 返回 `[]` ⇒
+       * `provider.status` 的 `total=0` ⇒ 设置页会把整个 provider 误显示为「已关闭」。
+       * 这条用例守的正是那个。
+       */
+      make: () => new CodeArtsAdapter({
+        ...NO_CRED,
+        fetchRemoteModels: async () => [
+          { id: 'GLM-5.2', name: 'GLM-5.2' },
+          { id: 'glm-5.3', name: 'glm-5.3' },
+          { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+        ],
+      } as never),
+    },
     {
       id: 'accio',
       make: () => new AccioAdapter({
@@ -689,15 +743,48 @@ id: 'autoclaw',
         slots: async () => [{ id: 'qiniu', apiKey: 'qiniu-wire-test-key-0123456' }],
       } as never),
     },
+    // QuWork（2026-12-08）：`channel: true` ⇒ 必须进本表，否则它不过本段任何
+    // 对拍。不注入 `fetchRemoteCatalog` ⇒ 走内置兜底表（零网络）。
+    {
+      id: 'qurwork',
+      make: () => new QurworkAdapter({
+        ...NO_CRED,
+        slots: async () => [{
+          id: 'qurwork',
+          credential: { llm_token: 'qurwork-wire-test-token' } as never,
+        }],
+        product: QURWORK,
+      } as never),
+    },
+    // ⚠️ DevEco Code（2026-12-12）：`channel: true` ⇒ 必须进本表，否则它不过本段
+    //    任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
+    //    不注入 `fetchRemoteCatalog`、凭据解析回 `undefined` ⇒ 走内置兜底表
+    //    （`DEVECO_FALLBACK_MODELS`，2 条）⇒ **零网络、确定性**。
+    //    ⚠️ 冷缓存下 `listAllModels()` 同样回兜底表（非空）⇒ 不会被设置页误判「已关闭」。
+    {
+      id: 'deveco',
+      make: () => new DevecoAdapter({ ...NO_CRED, product: DEVECO } as never),
+    },
     // ⚠️ 超级麦吉（Magicrew，2026-10-29）：`channel: true` ⇒ 必须进本表，
     //    否则它不过本段任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
     //    ⚠️ `fetchRemoteModels` 不给 ⇒ 走静态兜底表（27 条），那是**可预期**的目录；
     //    本段只对拍跨家契约，不打远端。
+    //
+    //    ⚠️⚠️ **但只「不给 `fetchRemoteModels`」并不能阻止打远端**（2026-11-21 实测）：
+    //    `fetchModels()` 的第 ② 条腿是「`resolveCredential()` 拿得到凭据 ⇒ 真拉」，
+    //    而下面这个夹具**刻意给了凭据**（为了走「有凭据时目录仍可读」那条腿）
+    //    ⇒ 于是每家一次真实 HTTPS GET。症状是 `magicrewintl` 那条用例
+    //    **偶发超时 5 秒**（国内站 228ms、国际站实测 1s 起，网络一抖就 >5s），
+    //    而单跑有时是绿的 —— 典型的「单测串了网络」。
+    //    ⇒ 修法是给一个**恒定拒绝**的 `fetchImpl`：仍然覆盖「有凭据 + 远端失败
+    //      ⇒ 回退静态表」这条真实生产路径（`fetchModels` 的 catch 分支），
+    //      但**零网络、确定性**（27 条、0ms）。
     {
       id: 'magicrew',
       make: () => new MagicrewAdapter({
         ...NO_CRED,
         resolveCredential: async () => ({ jwt: 'J', organizationCode: 'org1' } as never),
+        fetchImpl: OFFLINE_FETCH,
       } as never),
     },
     // ⚠️ **MagiCrew 国际版**（`magicrewintl`，2026-11-01）：`channel: true` ⇒ 必须进本表，
@@ -705,18 +792,21 @@ id: 'autoclaw',
     //    ⚠️ 必须显式传 `product: MAGICREW_INTL` —— 用默认值会拿国内站的
     //    `fallbackModels` 与 host 去构造一个「看起来对、实际是另一站」的适配器
     //    （本段只对拍跨家契约，但 product 传错会让档位/窗口的判据失去意义）。
+    //    ⚠️ `fetchImpl: OFFLINE_FETCH` 的理由与上面 `magicrew` 那条**逐字相同**
+    //    （本家正是那条 5 秒超时的直接受害者）。
     {
       id: 'magicrewintl',
       make: () => new MagicrewAdapter({
         ...NO_CRED,
         product: MAGICREW_INTL,
         resolveCredential: async () => ({ jwt: 'J', organizationCode: 'org1' } as never),
+        fetchImpl: OFFLINE_FETCH,
       } as never),
     },
     // ⚠️ 腾讯 Marvis（2026-11-09）：`channel: true` ⇒ 必须进本表，否则它不过
     //    本段任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
     //    ⚠️ 上游**没有目录端点**（9 条候选全 404/400）⇒ 目录恒为单条
-    //    `main-auto`；本段只对拍跨家契约，所以「只有一条」正是可预期的形状。
+    //    `deepseek-v4-pro-external`；本段只对拍跨家契约，所以「只有一条」正是可预期的形状。
     {
       id: 'marvis',
       make: () => new MarvisAdapter({
@@ -827,6 +917,84 @@ id: 'autoclaw',
         slots: async () => [{ id: BAIZHI.id, apiKey: 'spec-token-baizhi' }],
       } as never),
     },
+    // AgnesCode（两站，2026-11-19）：目录**完全按账号下发**
+    //（`GET {apiRoot}/v2/models`，`data` 是数组、`auto` 是路由别名要剔除）
+    // ⇒ 必须注入 `fetchImpl`：不注入就会**真的**打上游（Qoder 那次已踩：
+    // 该端点对伪造凭据也回 200，测试静默变成随机真值）。
+    ...['agnescode', 'agnescodeintl'].map((id) => {
+      const product = id === 'agnescodeintl' ? AGNESCODE_INTL : AGNESCODE
+      return {
+        id,
+        make: () => new AgnescodeAdapter({
+          ...NO_CRED,
+          product,
+          slots: async () => [{
+            accountId: product.id,
+            credential: parseAgnescodeCredential(
+              JSON.stringify({ access_token: 'spec-token', bff_base: product.fallbackBffBase }),
+              product,
+            )!,
+          }],
+          fetchImpl: (async () => new Response(JSON.stringify({
+            data: [{
+              id: 'agnescode-spec-model',
+              name: 'Spec Model',
+              model_type: 'text',
+              max_input_tokens: 200_000,
+              max_output_tokens: 8_192,
+            }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
+        } as never),
+      }
+    }),
+    ...['today', 'todayintl'].map((id) => {
+      const product = id === 'todayintl' ? TODAY_INTL : TODAY
+      return {
+        id,
+        make: () => new TodayAdapter({
+          ...NO_CRED,
+          product,
+          accountPool: {
+            disabledModelsFor: () => new Set<string>(),
+            providerClosedFor: () => false,
+          } as never,
+          slots: async () => [{
+            accountId: product.id,
+            credential: parseTodayCredential(
+              JSON.stringify({
+                cookie_raw: '__Secure-better-auth.session_token=spec.sig',
+                realm: product.realm,
+              }),
+              product.realm,
+            )!,
+          }],
+          fetchImpl: (async (url: string | URL | Request) => {
+            const u = String(url)
+            if (u.includes('/api/token')) {
+              return new Response(JSON.stringify({ token: 'spec-jwt' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (!u.endsWith('/v1/model-services/catalog')) throw new Error('意外的模型接口')
+            return new Response(JSON.stringify({
+              data: {
+                official: {
+                  items: [{ optionId: 'model.deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
+                },
+              },
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }) as unknown as typeof fetch,
+        } as never),
+      }
+    }),
+    {
+      id: 'doubao',
+      make: () => new DoubaoAdapter({
+        ...NO_CRED,
+        slots: async () => [],
+      } as never),
+    },
   ]
 
   /**
@@ -862,6 +1030,28 @@ id: 'autoclaw',
     // 先报一个服务端可能不认的模态、让请求打到上游才 400。
     // ⚠️ 与 buddy 系同型：这是**保守侧**的省略，不是漏配。
     'baizhi',
+  ])
+
+  /**
+   * ⚠️ **对未知 id 刻意声明 `['text','image']` 的家**（当前只有 `doubao`）。
+   *
+   * 这是一张**显式的产品决策表**，不是「默认放宽」：不在此表里的家，(h) 的默认判据
+   * 仍然是「保守报 `['text']`」。所以新增一家若想全模型放开图片，**必须在这里列名
+   * 并写理由**，否则 (h) 变红并点名它 —— 双向仍然有牙。
+   *
+   * 值 = 登记理由（(h) 变红时会把理由打出来，便于判断是「忘了改判据」还是「真回退」）。
+   *
+   * | 家 | 为什么「全模型声明图片」而不是逐模型 |
+   * |---|---|
+   * | `doubao` | 见下 |
+   */
+  const DECLARE_IMAGE_FOR_UNKNOWN: ReadonlyMap<string, string> = new Map([
+    [
+      'doubao',
+      '豆包是聚合网关、图片经官方页面上传后以 block_type:10052 附件块下发，'
+      + '客户端无法按模型判定是否收图；主理人 2026-12-18 定：全模型声明 [\'text\',\'image\']'
+      + '（宁可放行，失败由上游/用户可见告警暴露），仅 5 个模型经真机识图实测。',
+    ],
   ])
 
   /**
@@ -925,7 +1115,12 @@ id: 'autoclaw',
     //    `channel: true` ⇒ 26 → 27。
     // ⚠️ 2026-11-02 并入 baizhi（百智云，`channel: true`）⇒ 27 → 28。
     // ⚠️ 2026-11-09 加 marvis（腾讯 Marvis，`channel: true`）⇒ 28 → 29。
-    expect(CASES).toHaveLength(29)
+    // ⚠️ 2026-11-19 加 agnescode + agnescodeintl（AgnesCode 两站）⇒ 29 → 31。
+    // ⚠️ 加 today + todayintl（Today 两站）⇒ 31 → 33。
+    // ⚠️ 加 doubao（豆包翻 channel: true 接入聚合路由）⇒ 33 → 34。
+    // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
+    // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
+    expect(CASES).toHaveLength(38)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {
@@ -980,9 +1175,9 @@ id: 'autoclaw',
     //       **共用适配器类**，因此同样继承了 config 回调与转发（实测由本断言自己找出）。
     expect(
       forwarding.sort(),
-      '这 19 家必须都接入后台刷新（改这条名单前请先读 be42b25 与本轮修正的注释）',
+      '这 20 家必须都接入后台刷新（改这条名单前请先读 be42b25 与本轮修正的注释）',
     ).toEqual([
-      'accio', 'astudio', 'baizhi', 'buddy', 'codearts', 'lobsterai', 'loomy',
+      'accio', 'astudio', 'baizhi', 'buddy', 'codearts', 'doubao', 'lobsterai', 'loomy',
       'magicrew', 'magicrewintl', 'minimax', 'minimaxintl', 'monkeycode',
       'monkeycodeintl', 'qoder', 'qodercn', 'raccoon', 'trae', 'workbuddy', 'zcode',
     ])
@@ -1015,11 +1210,45 @@ id: 'autoclaw',
     //     ⇒ 冷缓存返回空数组 = 该 provider 在设置页被误判为「已关闭」。
     const cold = make() as { listAllModels(): readonly { id: string; name: string }[] }
     const coldAll = cold.listAllModels()
-    expect(
-      coldAll.length,
-      `${id} **冷缓存**下 listAllModels 为空 —— 设置页会把整个 provider 误显示为`
-      + '「已关闭」（`closed = total > 0 && disabled === total` 的 total 来自本方法）',
-    ).toBeGreaterThan(0)
+    /**
+     * ⚠️⚠️ **唯一的「冷缓存允许为空」豁免：AgnesCode 两站（2026-11-19）**。
+     *
+     * 它俩的目录**完全账号级下发**（`GET {apiRoot}/v2/models`，`auto` 是路由别名）
+     * 且**刻意没有静态兜底表** —— 那条红线是本仓的（「静态兜底表必然腐坏」：
+     * Qoder 实测过上游 `dfmodel` 改了倍率/改名而表没跟上，用户界面上长期显示错价）。
+     *
+     * ⇒ 冷缓存（从未调过 `listModels`）时**结构上不可能非空**：
+     *    非空只能来自「编一份模型表」，那正好是红线禁止的。
+     *
+     * 已知代价（如实登记，**不是**「已解决」）：新装 / 未登录 / 登录后首轮预热前的窗口里，
+     * 设置页可能把该 provider 读成 `total = 0`（`closed` 判据要求 `total > 0`，
+     * 故这种形态是「未关闭」而不是「已关闭」，不会误伤开关）。
+     * 用户打开面板（触发 `listModels`）或后台刷新器跑过一轮之后即恢复。
+     * ⚠️ 这里**改判据而不是跳过断言**：必须仍然是个数组，且 `listModels`（异步、
+     * 有网络）**必须非空**（下一行的自检照旧）—— 否则本条会退化成恒真。
+     */
+    /**
+     * ⚠️⚠️ **2026-11-22 加入 `codearts`**：用户要求「直接走远端，不用本地兜底列表」，
+     * 而 `syncCatalogEntries()`（`listAllModels` 的同步数据源）在**三级全空**时返回 `[]`
+     * —— 三级是 `remoteModels` / `lastRemoteSnapshot` / `diskCatalogSnapshot`，
+     * **全是真实远端数据**，没有静态表。
+     *
+     * ⇒ 它现在与 `agnescode` 属同一形态：**冷缓存下结构上不可能非空**
+     *（非空只能来自「编一份表」= 红线禁止）。区别只是 codearts 在**跑过一次
+     * `listModels` 或上次进程写过磁盘快照**之后就有值（`diskCatalogSnapshot` 那一级）。
+     */
+    const ACCOUNT_SCOPED_COLD_EMPTY: ReadonlySet<string> = new Set(['agnescode', 'agnescodeintl', 'codearts'])
+    if (id === 'today' || id === 'todayintl') {
+      expect(coldAll, 'Today 两站冷启动不得填充静态模型').toEqual([])
+    } else if (ACCOUNT_SCOPED_COLD_EMPTY.has(id)) {
+      expect(Array.isArray(coldAll), `${id} 的 listAllModels 必须返回数组（不得抛、不得 null）`).toBe(true)
+    } else {
+      expect(
+        coldAll.length,
+        `${id} **冷缓存**下 listAllModels 为空 —— 设置页会把整个 provider 误显示为`
+        + '「已关闭」（`closed = total > 0 && disabled === total` 的 total 来自本方法）',
+      ).toBeGreaterThan(0)
+    }
 
     // ⚠️ 先断言「列得出来」：若某家恒返回空数组，下面所有 `for` 循环体
     //    都**从未执行** ⇒ 本用例退化成恒真。这条是防 FALSE COVERAGE 的自检。
@@ -1089,6 +1318,12 @@ id: 'autoclaw',
       // 档位来自上游目录（`reasoning_effort_config` / `thinkingConfig` / …），
       // 本用例的夹具不注入远端模型表 ⇒ 只能测到冷缓存形态。
       'trae', 'lobsterai', 'accio', 'qiniu',
+      // ⚠️ DevEco Code（2026-12-12）：档位来自远端目录的 `reasoning_effort`
+      //    （`{"level":["low","high","max"],"default":"high"}`，实测），
+      //    冷缓存走兜底表时它**没声明**档位 ⇒ 本格测到的 `anyReasoning` 恒 false。
+      //    与上面四家同因：**不是**「该家结构上没有档位」（热目录下有两个模型
+      //    都会声明 low/high/max），故**不**进 `PROVIDERS_WITHOUT_REASONING`。
+      'deveco',
       // ⚠️ opencode 的档位来自 models.dev 的共享**磁盘**缓存（`opencode-capability`
       // 的 `getOpencodeCapabilitiesSync`）：干净工作区/CI 上没有那份缓存 ⇒ 恒空。
       // 它**不是**「该家不提供档位」—— 缓存落地后就有档位选择器。
@@ -1164,15 +1399,30 @@ id: 'autoclaw',
         + `实际报了 ${JSON.stringify(unknown.inputModalities)} —— 会静默关掉图片能力`,
       ).toBe(false)
     } else {
-      expect(
-        hasModalities,
-        `${id} 的未知 id 应**保守报 ['text']**（宁可少报能力，也不要报服务端可能不认的模态）；`
-        + '若确要省略，请显式加进 OMIT_UNKNOWN_MODALITIES 并说明理由',
-      ).toBe(true)
-      expect(
-        unknown.inputModalities,
-        `${id} 对未知 id 报的模态不是 ['text']`,
-      ).toEqual(['text'])
+      const imageReason = DECLARE_IMAGE_FOR_UNKNOWN.get(id)
+      if (imageReason !== undefined) {
+        // ⚠️ 例外**不是跳过断言**，而是**改判据**：必须恰好等于 ['text','image']。
+        //    写成 `if (id === 'doubao') { /* 什么都不查 */ }` 这条就完全无牙。
+        expect(
+          hasModalities,
+          `${id} 已在 DECLARE_IMAGE_FOR_UNKNOWN 登记全模型声明图片，却仍省略 inputModalities`,
+        ).toBe(true)
+        expect(
+          unknown.inputModalities,
+          `${id} 对未知 id 必须声明 ['text','image']（登记理由：${imageReason}）`,
+        ).toEqual(['text', 'image'])
+      } else {
+        expect(
+          hasModalities,
+          `${id} 的未知 id 应**保守报 ['text']**（宁可少报能力，也不要报服务端可能不认的模态）；`
+          + '若确要省略，请显式加进 OMIT_UNKNOWN_MODALITIES 并说明理由',
+        ).toBe(true)
+        expect(
+          unknown.inputModalities,
+          `${id} 对未知 id 报的模态不是 ['text']；`
+          + '若确要全模型放开图片，请显式加进 DECLARE_IMAGE_FOR_UNKNOWN 并写理由',
+        ).toEqual(['text'])
+      }
     }
 
     // (i) **未知 id 是否声明 reasoning** 必须与 `DECLARE_UNKNOWN_REASONING` 一致。

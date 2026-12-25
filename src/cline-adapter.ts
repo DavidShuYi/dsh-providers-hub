@@ -28,8 +28,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
@@ -545,6 +546,23 @@ export class ClineAdapter extends LlmAdapter {
    * ⚠️ **并发去重**：`listModels` 与 `resolveModel` 会在启动时被 DSH 并发调用，
    * 不去重会打出多份重复的远端请求（两个端点各一次，乘以并发数）。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * `remoteComplete` 是目录加载的短路判据（{@link ensureRemoteModels} 的第一行）
+   * ⇒ 不清它，force 对 cline 就是静默 no-op。只清 `remoteComplete`（保留
+   * `remoteModels`：失败时旧目录仍然可见），并解除闸门冷却，让本次真的发上游请求。
+   * ⚠️ 不得把这段塞进普通过 `ensureRemoteModels` 路径 —— 后台刷新要守冷却与短路。
+   *
+   * 返回 `true` 仅当本次三源全部取齐（`remoteComplete`）；残缺结果不覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    this.remoteComplete = false
+    await this.ensureRemoteModels()
+    return this.remoteComplete
+  }
+
   private async ensureRemoteModels(): Promise<void> {
     // ⚠️⚠️ **短路判据是「已完整」，不是「已定义」**（issue IKJVTF 的核心修复点）。
     //
@@ -621,6 +639,19 @@ export class ClineAdapter extends LlmAdapter {
         // 与「merged 里有没有补进条目」无关 —— 上游确实没有 cline-pass 块时
         // 读到的是空表，那同样属于「已就绪」，不该无限重试。
         this.remoteComplete = complete && this.modelsDev !== undefined
+        /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+         *
+         * ⚠️⚠️ **cline 是「残缺不能落盘」这条约束最要紧的一家**：它有**三个**
+         * 独立来源（`recommended-models` + `/api/v1/models` + models.dev）。
+         * 只拿到其中两个就落盘 ⇒ 下次启动读到残缺目录 ⇒ 那 466 条按量计费模型
+         * **永久消失**（只能删缓存文件才能恢复）。这正是 issue IKJVTF 的形态。
+         *
+         * ⇒ 必须判 `remoteComplete`（= `complete && modelsDev 已读到`）。
+         */
+        if (this.remoteComplete) {
+          this.catalog.rememberForDisk?.(this.syncCatalogEntries())
+        }
         return { got: true, complete: this.remoteComplete }
       } catch (error) {
         // 拉取失败保持未定义，后续 listModels/resolveModel 仍回退静态兜底表。

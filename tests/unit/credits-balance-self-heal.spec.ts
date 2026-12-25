@@ -109,6 +109,7 @@ function setup(options: HarnessOptions) {
     trae: a('trae'), cline: a('cline'), loomy: a('loomy'),
     raccoon: a('raccoon'), minimax: a('minimax'), zcode: a('zcode'),
     gemini: a('gemini'),
+    deveco: a('deveco'),
     officeace: {} as never,
     // ⚠️ accio 必须在这里：本 harness 的 auths 与 `JetHubAuths` **逐键同形**
     //（少一个键本应编译不过，但调用处是 `as never` 转型，故由下面那条
@@ -150,6 +151,16 @@ describe('credits.balances 的按需自愈（issue IKKHL5 建议 C）', () => {
     expect(calls).toEqual([{ provider: 'minimax', ref: 'MINIMAX_ACCOUNT_1', accountId: 'a1' }])
     // 续期失败不改变端点契约：仍回 ok（逐账号带 error）
     expect(result.ok).toBe(true)
+  })
+
+  it('DevEco 过期 access token 在 credits.balances 前触发长期 JWT 续期', async () => {
+    const { call, calls } = setup({
+      accounts: [expiredEntry({ id: 'deveco-a1', provider: 'deveco', credentialRef: 'DEVECO_ACCOUNT_1' })],
+    })
+
+    await call('credits.balances', { provider: 'deveco' })
+
+    expect(calls).toEqual([{ provider: 'deveco', ref: 'DEVECO_ACCOUNT_1', accountId: 'deveco-a1' }])
   })
 
   it('未过期的账号**一个续期请求都不多发**', async () => {
@@ -224,7 +235,7 @@ describe('credits.balances 的按需自愈（issue IKKHL5 建议 C）', () => {
     //（`loomy-auth.ts` 的 LOOMY_SESSION_TTL_SECONDS）、之后永不变更 ⇒ 14 天后
     // **确定可达**，属必然噪音（AGENTS.md：「重复同一行会把有用信息埋掉」）。
     // 故这里同时锁「不发请求」与「不记 warn」两件事 —— 只锁前者会漏掉噪音。
-    for (const provider of ['loomy', 'zcode', 'opencode']) {
+    for (const provider of ['loomy', 'zcode', 'opencode', 'today', 'todayintl']) {
       const h = setup({ accounts: [expiredEntry({ id: `id-${provider}`, provider })] })
       await h.call('credits.balances', { provider })
 
@@ -565,10 +576,20 @@ describe('credits.claimAll 的按需自愈（与余额查询同一层）', () =>
     expect(calls).toEqual([])
   })
 
-  it('不签到的渠道（cline / workbuddy / raccoon）**不因自愈而改变拒绝行为**', async () => {
-    // ⚠️ 这三家即使账号已过期也必须仍然返回「不支持签到」的可读错误 ——
+  /**
+   * ⚠️ **workbuddy 与 raccoon 都在 2026-11-15 移出本组**：签到接通后它们**不再**
+   * 返回「不支持每日签到」，而是走通用领取流程（workbuddy 国际版有真端点、
+   * raccoon 走办公端 `setting_info` 结算）。留着它们在这组里会让断言变成
+   * 「必须报不支持」，与实现直接矛盾。
+   *
+   * 只剩 `cline` 是**实测确无端点**的（sidecar 全量扫描无 checkin 端点）。
+   */
+  it('不签到的渠道（cline）**不因自愈而改变拒绝行为**', async () => {
+    // ⚠️ 即使账号已过期也必须仍然返回「不支持签到」的可读错误 ——
     // 自愈不能把守卫的既有语义带偏（也不能因为续期失败就吞掉这条错误）。
-    for (const provider of ['cline', 'workbuddy', 'raccoon']) {
+    // ⚠️ workbuddy 与 raccoon 都已移出本用例（2026-11-15）：两家都会真发领取
+    // 请求，不再有「不支持」这条拒绝路径。
+    for (const provider of ['cline']) {
       const h = setup({
         accounts: [expiredEntry({ id: `id-${provider}`, provider })],
         // 故意让续期失败：守卫必须在自愈失败后仍然生效。
@@ -578,6 +599,25 @@ describe('credits.claimAll 的按需自愈（与余额查询同一层）', () =>
       expect(result.ok, `${provider} 应仍返回可读错误`).toBe(false)
       expect(result.error?.message).toContain('不支持每日签到')
     }
+  })
+
+  /**
+   * ★ **反向**：raccoon 的自愈失败**不得**把它变成「不支持每日签到」。
+   *
+   * ⚠️ 这是上面那条反转后必须补的守卫：把 raccoon 从「无端点」名单移出后，
+   * 若有人为了让它「绿」而把 `claimUnavailableReason` 加回去，上面的循环
+   * 已经不含它了 ⇒ 必须**单独**钉住「它的失败原因是自愈失败，不是能力缺失」。
+   *
+   * 判据只用「不得含『不支持每日签到』」：具体的失败文案取决于续期桩怎么抛，
+   * 钉死它会变成脆断言；而「是不是能力缺失」才是本条要守的语义。
+   */
+  it('★ raccoon 的自愈失败不得被报成「不支持每日签到」', async () => {
+    const h = setup({
+      accounts: [expiredEntry({ id: 'id-raccoon', provider: 'raccoon' })],
+      auths: { raccoon: async () => { throw new Error('boom') } },
+    })
+    const result = await h.call('credits.claimAll', { provider: 'raccoon' })
+    expect(result.ok, 'raccoon 的 claim 不该被自愈失败挡成拒绝').toBe(true)
   })
 })
 
@@ -675,6 +715,11 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    不同形的那几家（MINIMAX_INTL / AUTOCLAW_INTL / CODERLY）正是这条
     //    纪律存在的理由。
     MARVIS: 'marvis',
+    // QuWork（2026-12-08）：常量名与 id 同形。
+    QURWORK: 'qurwork',
+    DEVECO: 'deveco',
+    QWENWORK: 'qwenwork',
+    QWENWORKINTL: 'qwenworkintl',
   }
 
   /**
@@ -733,6 +778,18 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    自愈链无事可做。可核对：`src/baizhi-auth.ts` 全文无 `fetch(` 续期调用，
     //    只有 `refreshAccountCredential` 的有效期对账（与 qiniu / loomy 同型）。
     ['baizhi', '静态 sk- API Key，无 refresh 端点（只有有效期对账，没有续期请求）⇒ 自愈链无事可做'],
+    // ⚠️ **本 fork 独有**（AgnesCode，2026-11-19）：桌面客户端会话凭据
+    //    （约 28 天 JWT），协议里没有 refresh 端点 ⇒ 自愈链无事可做。
+    ['agnescode', '桌面客户端会话凭据（约 28 天 JWT）、无 refresh 端点 ⇒ 自愈链无事可做'],
+    ['agnescodeintl', '与国内站同源：同一套会话格式与端点，无 refresh 端点'],
+    // Today（国内版 / 国际版）：浏览器 session_token Cookie 凭据，无 refresh 端点；
+    // 短寿命 API JWT 仅在请求期内存按需换取、不写池 ⇒ 自愈链无事可做。
+    ['today', '浏览器 Cookie 凭据、上游无 refresh 端点（刷新失败只能重新导入 Cookie）'],
+    ['todayintl', '浏览器 Cookie 凭据、上游无 refresh 端点（与国内站同型，无 refresh 端点）'],
+    // QuWork（2026-12-08）：模型令牌 `llm_token` 只在网页登录响应里下发一次，
+    // 没有换发端点；`access_token` 的 refresh 只影响积分查询、与模型材料无关
+    // ⇒ 自愈链（按凭据续期模型令牌）无事可做。
+    ['qurwork', '模型令牌 llm_token 只在网页登录时下发一次、无 refresh 端点；access_token 的续期只服务积分查询，不改变模型凭据 ⇒ 自愈链无事可做'],
   ])
 
   it('★ Set 里的字面量恰好是 codearts / buddy / workbuddy（多一个少一个都红）', () => {
@@ -749,12 +806,11 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    回头改数字）—— 快照式数字必然腐坏（本仓库既有教训）。
     const { constants } = selfHealSetParts()
     expect(constants.slice().sort()).toEqual([
-      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY', 'GEMINI',
-      'LOBSTERAI',
+      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY',
+      'DEVECO', 'GEMINI', 'LOBSTERAI',
       // ⚠️ 2026-11-09 加 marvis（腾讯 Marvis）：有真实 refresh 端点。
       'MARVIS',
-      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON',
-      'TRAE',
+      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'QWENWORK', 'QWENWORKINTL', 'RACCOON', 'TRAE',
     ])
   })
 
@@ -763,8 +819,8 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])
     expect([...inSet].sort()).toEqual([
       'accio', 'astudio', 'autoclaw', 'autoclawintl', 'buddy', 'cline', 'codearts', 'codely',
-      'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
-      'qoder', 'qodercn', 'raccoon', 'trae', 'workbuddy',
+      'deveco', 'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
+      'qoder', 'qodercn', 'qwenwork', 'qwenworkintl', 'raccoon', 'trae', 'workbuddy',
     ])
     // 反向：两家没有 refresh 端点，必须**静默跳过**而非尝试续期。
     expect(inSet.has('loomy')).toBe(false)
@@ -823,6 +879,19 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
       //    `ttwid`），上游**没有 refresh 端点**（续期只能人工重扫码，cookies 无刷新令牌）⇒
       //    自愈链对它无事可做。与 zcode / loomy 同型：余额能读 ≠ 凭据能续。
       ['doubao', '浏览器 cookie 凭据、上游无 refresh 端点（续期只能人工重扫码）'],
+      // ⚠️ **本 fork 独有**（AgnesCode，2026-11-19）：凭据是**桌面客户端登录态**的
+      //    拷贝（`access_token` JWT，约 28 天）；协议里**没有**任何 `refresh` 端点
+      //    （参考实现的 1054 行里只有目录 / 余额 / 推理三个端点）⇒ 自愈链无事可做。
+      //    ⚠️ 与 baizhi 同型：**余额能读 ≠ 凭据能续**。
+      ['agnescode', '桌面客户端会话凭据（约 28 天 JWT）、上游无 refresh 端点（余额能读 ≠ 凭据能续）'],
+      ['agnescodeintl', '与国内站同源：同一套会话格式与端点，无 refresh 端点'],
+      // Today（国内版 / 国际版）：浏览器 session_token Cookie 凭据，无 refresh 端点；
+      // 短寿命 API JWT 仅在请求期内存按需换取、不写池 ⇒ 自愈链无事可做。
+      ['today', '浏览器 Cookie 凭据、上游无 refresh 端点（刷新失败只能重新导入 Cookie）'],
+      ['todayintl', '浏览器 Cookie 凭据、上游无 refresh 端点（与国内站同型，无 refresh 端点）'],
+      // QuWork（2026-12-08）：`llm_token` 只在网页登录时下发一次、无 refresh
+      // 端点；`access_token` 的续期只服务积分查询，不改变模型材料 ⇒ 自愈链无事可做。
+      ['qurwork', '模型令牌 llm_token 无 refresh 端点（只在网页登录时下发一次）；access_token 续期只服务积分查询 ⇒ 自愈链无事可做'],
     ])
     const { literals, constants } = selfHealSetParts()
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])

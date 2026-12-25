@@ -46,6 +46,22 @@ interface Harness {
   call(method: string, payload: unknown): Promise<RpcResult>
   /** 当前账号池里的条目（只读快照）。 */
   accounts(): Array<Record<string, unknown>>
+  /**
+   * 交给 `registerJetHubRpc` 的那个 ctx 替身。
+   *
+   * ⚠️ 暴露它只为**一个**用途：issue #233 的用例要把 `credentials` 换成
+   * 「取值即同步抛」的 getter，模拟宿主 shutdown 后的 inactive context。
+   * 别拿它去改别的服务（本文件的替身契约是「与生产同形」，不是「随便改」）。
+   */
+  ctx: Record<string, unknown>
+  /**
+   * 凭据库替身的底层 store（ref → 序列化凭据）。
+   *
+   * ⚠️ 暴露它只为一个用途：issue #233 第 3 点的「`landed==='yes'`」用例需要复刻
+   * 「凭据先落盘」的真实顺序，而 gemini 的 `persistLogin(credential, { refName })`
+   * 第二参**不带 credentials 服务**（真实现自己写 store），故替身要拿到同一个 store。
+   */
+  store: Map<string, string>
 }
 
 /**
@@ -96,7 +112,14 @@ function hubAuths(overrides: Record<string, unknown>): Record<string, unknown> {
  * 「占位条目在不在」「凭据写没写」，真 `AccountPool` 会把这些藏在磁盘/缓存后面。
  * 形状照 `accio-wiring.spec.ts` 的既有写法（那边已踩过 typecheck 的坑）。
  */
-function makeHarness(overrides: Record<string, unknown>): Harness {
+function makeHarness(
+  overrides: Record<string, unknown> | ((store: Map<string, string>) => Record<string, unknown>),
+  /**
+   * 可选：注册前 patch 内存池探针（例如让 `findAccount` 抛错以复刻「池读不到」）。
+   * 默认不传 ⇒ 既有用例行为**逐字不变**。
+   */
+  patchPool?: (pool: Record<string, unknown>) => void,
+): Harness {
   let handler: Handler | undefined
   const entries = new Map<string, Record<string, unknown>>()
   const store = new Map<string, string>()
@@ -138,9 +161,13 @@ function makeHarness(overrides: Record<string, unknown>): Harness {
   }
 
   // ⚠️ 15 个键一个都不能少，见 `hubAuths`。
-  registerJetHubRpc(ctx as never, pool as never, hubAuths(overrides) as never)
+  patchPool?.(pool as unknown as Record<string, unknown>)
+  const stubs = typeof overrides === 'function' ? overrides(store) : overrides
+  registerJetHubRpc(ctx as never, pool as never, hubAuths(stubs) as never)
 
   return {
+    ctx: ctx as unknown as Record<string, unknown>,
+    store,
     accounts: () => [...entries.values()],
     call: async (method, payload) => {
       const h = handler
@@ -852,7 +879,25 @@ describe('IKLI7J 接线守卫：两侧必须同改，缺一处就退回静默转
     //    `failLogin(id, error)` 即可把计数配平。
     const code = stripComments(serverSource)
     const warns = code.match(/login failed for \$\{id\}/g) ?? []
-    const failLoginCalls = code.match(/^\s+void failLogin\(id, (?:err|error)\)$/gm) ?? []
+    /**
+     * ⚠️ **精确白名单，不是通配**（2026-11-26，issue #170 新增第三形态）：
+     *
+     * | 形态 | 出处 |
+     * |---|---|
+     * | `failLogin(id, error)` / `(id, err)` | 常规 |
+     * | `failLogin(id, geminiLoginFailure(error))` | Gemini —— 必须**先包装再加终态**，见下 |
+     *
+     * Gemini 那一条是**唯一**需要改写错误的：它要在交给 `failLogin` **之前**
+     * 把 `geminiNetworkHint`（「插件进程不读系统代理，浏览器读」）接上去，
+     * 并标 `markLoginNeedsExternalAction` 去掉「请重新点新建账号」这半句假出路。
+     * ⇒ 直接把 `error` 传进去，用户只会看到零信息量的 `fetch failed`。
+     *
+     * ⚠️ 白名单**逐字枚举**：写成 `\(.*\)` 会让「把 error 换成任意东西」也通过，
+     *    而那条守卫存在的意义正是「不许静默改变收尾语义」。
+     */
+    const failLoginCalls = code.match(
+      /^\s+void failLogin\(id, (?:err|error|geminiLoginFailure\(error\))\)$/gm,
+    ) ?? []
     const accioRecord = code.match(/^\s+recordLoginFailure\(id, error\)$/gm) ?? []
     expect(warns.length, '后台失败告警条数变了？先核对是否新增/删除了 provider 分支')
       .toBeGreaterThanOrEqual(12)
@@ -905,5 +950,345 @@ describe('IKLI7J 接线守卫：两侧必须同改，缺一处就退回静默转
       (failureMatch as RegExpExecArray).index,
       '终态查询必须在查账号池之前',
     ).toBeLessThan((listMatch as RegExpExecArray).index)
+  })
+})
+
+/**
+ * GitHub issue #233：`loginCredentialLanded` 在宿主 shutdown 竞态下把
+ * `ctx.credentials` 的**同步**取值异常逃逸成 unhandled rejection ⇒ 宿主把它当
+ * fatal load failure，整机退出。
+ *
+ * ## 根因（为什么 `.catch()` 接不住）
+ *
+ * `ctx.credentials` 是 cordis 的**注入服务**，取值是 getter：宿主 shutdown /
+ * fiber 失活之后取用它，抛的是
+ * `cannot get required service "credentials" in inactive context` —— 一个
+ * **同步** throw，发生在 `.resolve(...)` 产出 Promise **之前**。
+ * `ctx.credentials.resolve(...).catch(...)` 里的 `.catch()` 只接 Promise 的拒绝，
+ * 于是那一抛从函数里逃逸，被 `void failLogin(...)` 那条浮空链变成
+ * unhandled rejection。
+ *
+ * ## 两条用例挡的**不是**同一件事（别合并、别删任一条）
+ *
+ * | 用例 | 挡的回归 |
+ * |---|---|
+ * | 行为级：getter 直接 throw | 「读失败被当成读成功 / 被当成没凭据」以及「同步 throw 再次逃逸」——它验的是**可观测后果**（不抛、不删号、记终态） |
+ * | 源码级：取值必须在 try 块内 | 形态被改回 `.catch()`（或新加一处裸 `ctx.credentials`）——行为级用例只能证明「这次这条路径没炸」，挡不住下次有人在别处再写一遍旧形态 |
+ *
+ * ⚠️ 行为级用例**不用**真 `Context` 的 fiber 失活来模拟：那要驱动 cordis 的
+ * dispose 时序，牵扯的变量（谁先 dispose、handler 还能不能跑）远超本缺陷。
+ * 本缺陷的**判别性形态**只有一条 —— 「取值处同步 throw」，用 getter 精确复刻它，
+ * 既不会引入无关时序，也能钉住「哪一次取值」。
+ */
+describe('issue #233：宿主 shutdown 竞态下取凭据服务不得同步 throw 逃逸', () => {
+  /** 与生产逐字同形的错误串（`@deepseek-ai/cordis` 的 `get required service`）。 */
+  const INACTIVE_CONTEXT = 'cannot get required service "credentials" in inactive context'
+
+  /**
+   * 把 `ctx.credentials` 换成一个**取值即同步抛**的 getter（模拟 inactive context）。
+   *
+   * ⚠️ 必须在 `account.create` **之后**才换：那一步本身要正常走完（占位条目、
+   * `startLogin`），本用例要打的是「登录失败收尾时 ctx 已失活」这一竞态。
+   */
+  function breakCredentialsService(h: Harness): void {
+    Object.defineProperty(h.ctx, 'credentials', {
+      configurable: true,
+      get(): never { throw new Error(INACTIVE_CONTEXT) },
+    })
+  }
+
+  it('★ 行为级：`ctx.credentials` 取值同步抛 ⇒ 不抛、不删号、记终态（走 unknown 安全腿）', async () => {
+    const codearts = codeartsStubWithRejectableResult()
+    const h = makeHarness({ codearts: codearts.auth })
+    const created = await h.call('account.create', { provider: 'codearts' })
+    const accountId = created.value?.accountId as string
+    expect(accountId, '占位账号没建出来（本用例的前提不成立）').toBeTruthy()
+
+    // 宿主 shutdown：此刻起任何一次 `ctx.credentials` 取值都同步抛。
+    breakCredentialsService(h)
+
+    /**
+     * ⚠️ 必须自己抓 `unhandledRejection`：逃逸的那一抛**不会**让
+     * `failLogin` 的调用方看到（它是 `void failLogin(...)`），只会以进程级
+     * unhandled rejection 出现 —— 生产里那就是宿主的 fatal load failure。
+     */
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      codearts.reject('codearts: 授权被拒绝')
+      // 两拍：一拍让 `failLogin` 跑完，一拍让可能逃逸的 rejection 冒出来。
+      await new Promise((resolve) => { setTimeout(resolve, 0) })
+      await new Promise((resolve) => { setTimeout(resolve, 0) })
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(
+      unhandled.map((reason) => String(reason)),
+      '取服务时的同步 throw 又逃逸成 unhandled rejection 了 ⇒ 宿主会当 fatal load failure 整机退出',
+    ).toEqual([])
+
+    // ① 不删账号：`'unknown'` 的安全腿（`failLogin` 只记终态，卡片留给用户自己删）。
+    expect(h.accounts(), '读不到凭据库却把账号删了（不可逆）').toHaveLength(1)
+    // ② 记终态：否则 `login.poll` 与「用户还没授权完」同形，前端干等 5 分钟。
+    const polled = await h.call('login.poll', { accountId, provider: 'codearts' })
+    expect(polled.value?.done, '终态没记下来 ⇒ 前端只能等到 5 分钟上限').toBe(true)
+    expect(polled.value?.success).toBe(false)
+    expect(String(polled.value?.error)).toContain('授权被拒绝')
+  })
+
+  it('★ 源码级：函数内每一处 `ctx.credentials` 取值都必须在 try 块内（不得退回 `.catch()`）', () => {
+    /**
+     * ⚠️ 判据是**结构**（取值点最内层花括号属于 `try {`），不是「文本里有 try」：
+     * 后者在同一函数里已有 `own` 分支的 try 时**恒真**（同义反复）。
+     */
+    const source = stripComments(readFileSync(
+      new URL('../../src/jet-hub-rpc.ts', import.meta.url),
+      'utf8',
+    ))
+    const start = source.indexOf('async function loginCredentialLanded(')
+    expect(start, '找不到 `loginCredentialLanded`（改名了？那本用例要跟着改）').toBeGreaterThan(-1)
+    // 函数边界：下一个同缩进的 `async function`（本文件的闭包内函数都是两空格缩进）。
+    const next = source.indexOf('\n  async function ', start + 1)
+    const body = source.slice(start, next === -1 ? undefined : next)
+
+    /**
+     * 取值点最内层所属块的关键字。
+     *
+     * ⚠️ 只在本函数体上调用；体内没有含花括号的字符串/模板字面量
+     *（注释已在 `stripComments` 里剥掉），故裸扫描花括号是安全的。
+     * 若将来有人在体里加了 `\`{...}\`` 这类字面量，这条用例可能假红 —— 那时
+     * 先把字面量挪出去，别直接放宽判据。
+     */
+    function innermostBlockKeyword(text: string, index: number): string {
+      const stack: string[] = []
+      for (let i = 0; i < index; i += 1) {
+        const ch = text[i]
+        if (ch === '{') {
+          const match = /([A-Za-z_$][\w$]*)\s*$/.exec(text.slice(Math.max(0, i - 40), i))
+          stack.push(match === null ? '' : match[1])
+        } else if (ch === '}') {
+          stack.pop()
+        }
+      }
+      return stack.length === 0 ? '' : stack[stack.length - 1]
+    }
+
+    const accesses = [...body.matchAll(/ctx\.credentials/g)]
+    // 两条腿：`own` 分支的兼容读（把 credentials 交给 readCredential 自己查）
+    // + 凭据库自带 resolve。少一条说明有人把判据删了。
+    expect(
+      accesses.length,
+      '`loginCredentialLanded` 里的 `ctx.credentials` 取值点少了一条腿？',
+    ).toBeGreaterThanOrEqual(2)
+
+    for (const [ordinal, access] of accesses.entries()) {
+      const keyword = innermostBlockKeyword(body, access.index ?? 0)
+      expect(
+        keyword,
+        `第 ${ordinal + 1} 处 \`ctx.credentials\` 的取值不在 try 块内`
+        + '（最内层块是 `' + keyword + '`）⇒ 宿主 shutdown 时它同步 throw，'
+        + '而 `.catch()` 只接 Promise 拒绝，接不住同步 throw',
+      ).toBe('try')
+    }
+
+    // 修复前的形态必须不存在：`.resolve(...).catch(` 恰好接不住 getter 的同步 throw。
+    expect(body, '又退回 `.resolve(...).catch()` 形态了').not.toMatch(
+      /ctx\.credentials\s*\.\s*resolve\([^)]*\)\s*\.\s*catch\(/,
+    )
+
+    /**
+     * 三态语义不许被「简化」：读失败必须落到 `'unknown'`
+     *（⇒ `failLogin` 走「不删账号、只记终态」的安全腿），
+     * **不是** `'no'`（那会删号 + unset 凭据，不可逆）。
+     *
+     * ⚠️ 行为级用例其实也能挡住这一条（改成 `'no'` 会真的删号 ⇒ 账号数变 0），
+     *    这条是**源码级**的第二道：它把「为什么必须是 unknown」钉在判据旁边。
+     */
+    expect(body, "读失败又被并进 `'no'` 了 ⇒ failLogin 会误删账号").toContain(
+      "return readFailed ? 'unknown' : 'no'",
+    )
+  })
+})
+
+/**
+ * GitHub issue #233 第 3 点：`failLogin` 里的 `ctx.logger.warn` 在宿主 dispose 后
+ * 可能**同步**抛（inactive context），而 `failLogin` 是十余处 `void failLogin(...)` /
+ * `.catch()` 的收尾目标 ⇒ 同步 throw 从浮空链逃逸成 unhandled rejection ⇒ 宿主判
+ * fatal load failure，整机退出。
+ *
+ * ## 为什么这和 `ctx.credentials` 是同一个缺陷（不是巧合）
+ *
+ * `ctx.credentials` 与 `ctx.logger` 都是 cordis 的**注入服务**，走同一套
+ * inactive-context 机制：失活后取用服务是 getter 同步抛。d4887314 已把
+ * `loginCredentialLanded` 里 `ctx.credentials` 的取值罩进 try/catch，但 `failLogin`
+ * 里两处 `ctx.logger.warn` 当时仍在保护之外。
+ *
+ * ## 三条用例各挡什么（别合并、别删任一条）
+ *
+ * | 用例 | 挡的回归 |
+ * |---|---|
+ * | 行为级：logger getter 同步抛 + `landed==='yes'` | `safeWarn` 没覆盖 landed==='yes' 分支（最可能被只覆盖一条腿） |
+ * | 行为级：logger getter 同步抛 + `entry==='unknown'` | `safeWarn` 没覆盖 unknown 安全腿 |
+ * | 行为级：**正常** logger 时 warn 确实被调用 | 把「修复」做成「干脆不记日志」—— 那会让真失败无痕 |
+ *
+ * ⚠️ 两条 logger-throw 用例都断言「不产生 unhandledRejection 且 `login.poll` 正常返回
+ *（不是抛错）」—— 这才是生产里能观测到的后果（`failLogin` 的调用方看不到那次逃逸）。
+ */
+describe('issue #233 第 3 点：failLogin 里的 logger 调用在 dispose 后不得同步 throw 逃逸', () => {
+  const INACTIVE_LOGGER = 'cannot get required service "logger" in inactive context'
+
+  /** 把 `ctx.logger` 换成一个**取值即同步抛**的 getter（模拟 inactive context）。 */
+  function breakLoggerService(h: Harness): void {
+    Object.defineProperty(h.ctx, 'logger', {
+      configurable: true,
+      get(): never { throw new Error(INACTIVE_LOGGER) },
+    })
+  }
+
+  /** 在事件循环里让 `failLogin` 与其可能的浮空 rejection 都有机会跑完。 */
+  async function drainMicrotasks(): Promise<void> {
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+    // ⚠️ unhandledRejection 在 Node 里是**宏任务末尾**才发出（microtask 队列清空后），
+    //    故再多让出一轮 event loop，确保逃逸的 rejection 已被我们的监听器捕获。
+    await new Promise((resolve) => { setImmediate(resolve) })
+  }
+
+  /**
+   * 只让**第 2 次起**的 `logger.warn` 调用**同步抛**，第 1 次正常返回。
+   *
+   * ⚠️ 为什么计数而非「getter 恒抛」：`landed==='yes'` 只出现在
+   * **后台 `.catch → void failLogin`** 这条链上（`failLogin` 返回 `undefined` 后该链
+   * 不再跑任何代码），而这条链在 `failLogin` 之前**还有一条**各 provider 自带的裸
+   * `ctx.logger.warn`（「background … login failed」）。那条前置告警**不在**本次修复
+   * 范围（它不属 `failLogin` 收尾路径），故让第 1 次正常、第 2 次（= `failLogin` 内
+   * 的 `safeWarn`）起才抛 —— 区分力精确落在「`failLogin` 内那次 logger 访问」。
+   */
+  function breakLoggerAfterFirstWarn(h: Harness): void {
+    let warnCalls = 0
+    Object.defineProperty(h.ctx, 'logger', {
+      configurable: true,
+      get() {
+        return {
+          warn: (message: unknown): void => {
+            warnCalls += 1
+            // 第 1 次 warn（= failLogin 内的 `safeWarn`）即同步抛：后台链的前置
+            // 「background … login failed」告警在 `account.create` await 期间就用
+            // **旧** logger 跑完了（那时本 getter 尚未装上），不会计入。
+            if (warnCalls >= 1) throw new Error(INACTIVE_LOGGER)
+            void message
+          },
+          info: (): void => {},
+        }
+      },
+    })
+  }
+
+  /** gemini 后台链桩：`startLogin` 结果已 resolve，`persistLogin` 直接写凭据。 */
+  function geminiPersistStub(store: Map<string, string>): Record<string, unknown> {
+    return {
+      startLogin: async () => ({
+        loginUrl: 'https://accounts.google.com/stub',
+        result: Promise.resolve({ sub: 'sub-1', email: 'user@example.test' }),
+        close: async () => {},
+      }),
+      // ⚠️ 真实签名是 `persistLogin(credential, { refName })` —— 第二参**不带**
+      //    credentials 服务（真实现自己写凭据库）。替身同样直接写 store，复刻
+      //    「先落凭据」的真实顺序。
+      persistLogin: async (credential: unknown, opts: { refName: string }) => {
+        store.set(opts.refName, JSON.stringify(credential))
+      },
+    }
+  }
+
+  it('★ landed===\'yes\'：logger 在 failLogin 内取值同步抛 ⇒ 不逃逸、登录按成功收尾', async () => {
+    // 复刻「凭据先落盘、仅记账（updateAccount）失败」的真实顺序：
+    // `.catch` → `void failLogin`，此时 `loginCredentialLanded` 判到 `'yes'`。
+    const h = makeHarness((store) => ({ gemini: geminiPersistStub(store) }), (pool) => {
+      pool.updateAccount = async () => { throw new Error('state.json 写失败（磁盘/权限）') }
+    })
+    const created = await h.call('account.create', { provider: 'gemini' })
+    const accountId = created.value?.accountId as string
+    expect(accountId, '占位账号没建出来（本用例的前提不成立）').toBeTruthy()
+
+    // `startLogin` 的结果是已 resolve 的 Promise，后台 `.then` 在微任务里推进；
+    // 此处在同步段切换成「第 2 次 warn 起同步抛」，早于后台链走到 failLogin，安全。
+    breakLoggerAfterFirstWarn(h)
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await drainMicrotasks()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(
+      unhandled.map((reason) => String(reason)),
+      'failLogin 内 logger 取值时的同步 throw 逃逸成 unhandled rejection ⇒ 宿主会判 fatal load failure 整机退出',
+    ).toEqual([])
+    // 凭据已落库 ⇒ failLogin 返回 undefined（按成功处理），账号与凭据都保留。
+    expect((await h.accounts()).map((a) => String(a.id))).toEqual([accountId])
+  })
+
+  it('★ entry===\'unknown\'：logger 取值同步抛 ⇒ 不逃逸、login.poll 正常返回终态失败', async () => {
+    // completeLogin 抛 ⇒ 无凭据；池 findAccount 抛 ⇒ loginCredentialLanded / poolEntryOf
+    // 判 `'unknown'` ⇒ failLogin 走 unknown 安全腿的**第二处** `safeWarn`（另一条被覆盖的 logger 调用点）。
+    const h = makeHarness(
+      { officeace: officeaceStub({ completeLoginThrow: '账号未订阅 ModelArts MaaS' }) },
+      (pool) => {
+        pool.findAccount = () => { throw new Error('池读失败（模拟实现异常）') }
+      },
+    )
+    const created = await h.call('account.create', { provider: 'officeace' })
+    const accountId = created.value?.accountId as string
+    expect(accountId).toBeTruthy()
+
+    breakLoggerService(h)
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    let polled: RpcResult
+    try {
+      polled = await h.call('login.poll', { accountId, provider: 'officeace' })
+      await drainMicrotasks()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(
+      unhandled.map((reason) => String(reason)),
+      'logger 取值时的同步 throw 从 unknown 安全腿逃逸成 unhandled rejection',
+    ).toEqual([])
+    expect(polled.ok).toBe(true)
+    expect(polled.value?.done).toBe(true)
+    expect(polled.value?.success, '读不到池 ⇒ 终态失败（不删账号）').toBe(false)
+  })
+
+  it('★ 正常 logger 时 failLogin 的 warn **确实被调用**（防「修复 = 把日志全删」）', async () => {
+    const h = makeHarness((store) => ({ gemini: geminiPersistStub(store) }), (pool) => {
+      pool.updateAccount = async () => { throw new Error('state.json 写失败（磁盘/权限）') }
+    })
+    const created = await h.call('account.create', { provider: 'gemini' })
+    const accountId = created.value?.accountId as string
+
+    // 正常 logger，但把 warn 换成 spy。
+    const warn = vi.fn()
+    h.ctx.logger = { warn, info: () => {} }
+
+    await drainMicrotasks()
+
+    const landedYesWarn = warn.mock.calls.find(
+      (args) => String(args[0]).includes('登录已拿到凭据'),
+    )
+    expect(
+      landedYesWarn,
+      'landed===\'yes\' 分支的告警没被记录 ⇒ 「凭据已落库、只是记账失败」将完全无痕',
+    ).toBeDefined()
+    expect((await h.accounts()).map((a) => String(a.id))).toEqual([accountId])
   })
 })

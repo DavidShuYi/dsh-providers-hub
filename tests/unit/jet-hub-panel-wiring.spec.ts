@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { __setLoginAutoOpenForTest } from '../../plugin-src/client/login-preferences-store.js'
 
 /**
  * `ProviderPanel` 的**接线层行为级**守卫（2026-10-25 审计 P1-3 / A3-1 / B3）。
@@ -287,7 +288,12 @@ describe('登录开窗：宿主开过无痕窗时的用户裁决策略', () => {
   async function driveCreateAccount(
     providerName: string,
     confirmAnswer: boolean,
-  ): Promise<{ open: unknown[][]; confirm: unknown[][] }> {
+    createResponse?: Record<string, unknown>,
+  ): Promise<{
+    open: unknown[][]
+    confirm: unknown[][]
+    writes: Array<{ index: number; value: unknown }>
+  }> {
     const open: unknown[][] = []
     const confirmCalls: unknown[][] = []
     const rpcCalls: string[] = []
@@ -298,13 +304,14 @@ describe('登录开窗：宿主开过无痕窗时的用户裁决策略', () => {
           ok: true,
           loginUrl: 'https://auth.huaweicloud.com/authui/login?state=AAA',
           incognitoOpened: true,
+          ...createResponse,
         }
       }
       return { ok: true, order: [], statuses: {} }
     }
     const r = await renderPanel(rpcCall, providerName)
     expect(r.ok, r.ok ? '' : `渲染抛错：${String((r as { error: unknown }).error)}`).toBe(true)
-    if (!r.ok) return { open, confirm: confirmCalls }
+    if (!r.ok) return { open, confirm: confirmCalls, writes: [] }
     // 触发「新建账号」：它的 onClick 是**无参**回调。逐个喂 undefined，
     // 由 `rpcCall('account.create')` 是否被调到来判断探针有没有命中。
     const errors: string[] = []
@@ -323,7 +330,23 @@ describe('登录开窗：宿主开过无痕窗时的用户裁决策略', () => {
       }
     })
     expect(rpcCalls, `探针没触发 account.create ⇒ 本用例无牙（回调抛错：${errors.join(' | ') || '无'}）`).toContain('account.create')
-    return { open, confirm: confirmCalls }
+    return { open, confirm: confirmCalls, writes: r.writes }
+  }
+
+  /**
+   * 把 `navigator.clipboard.writeText` 换成收集器。
+   *
+   * ⚠️ `copyToClipboard` 首选 Clipboard API；Node 22 有全局 `navigator` 但
+   * 没有 `clipboard` ⇒ 不注入就会落到 `legacyCopy`（需要 `document`，本环境没有），
+   * 测出来的只是「复制失败」，断言不了「复制了什么」。
+   */
+  function withClipboard<T>(copied: string[], fn: () => Promise<T>): Promise<T> {
+    vi.stubGlobal('navigator', {
+      clipboard: {
+        writeText: async (value: string) => { copied.push(value) },
+      },
+    })
+    return fn().finally(() => { vi.unstubAllGlobals() })
   }
 
   it('★★ 用户取消 ⇒ 不再开普通窗口（否则静默复用旧 SSO 会话 = 老缺陷复发）', async () => {
@@ -370,23 +393,116 @@ describe('登录开窗：宿主开过无痕窗时的用户裁决策略', () => {
     expect(loginConfirms(confirmCalls), '宿主没开过无痕窗却弹了确认框 ⇒ 升级期体验倒退').toEqual([])
     expect(open.filter(args => String(args[0] ?? '').includes('authui')).length).toBeGreaterThan(0)
   })
+
+  /**
+   * ★★★ 「新建账号时自动打开浏览器授权页」关闭态（2026-11-23 用户功能）。
+   *
+   * 判据是**行为级**的：真渲染 `ProviderPanel`、真调 `createAccount`，观察
+   * `window.open` / `window.confirm` / 剪贴板 / state 写入。
+   *
+   * 三个都不能少：
+   * ① 不开窗（含**不弹无痕确认** —— 宿主也不开无痕窗，此时再问用户「要再开一个吗」纯误导）；
+   * ② 链接自动进剪贴板；
+   * ③ 链接写进面板 state（用户要能看见并再复制一次）。
+   */
+  it('★★★ 关闭态：不开窗、不弹无痕确认、自动复制链接并显示在面板里', async () => {
+    __setLoginAutoOpenForTest(false)
+    const copied: string[] = []
+    try {
+      const seen = await withClipboard(copied, () => driveCreateAccount('codearts', true))
+      expect(
+        seen.open.filter(args => String(args[0] ?? '').includes('authui')),
+        '关闭「自动打开浏览器」后仍开了窗口 ⇒ 用户看到的就是「设置根本没用」',
+      ).toEqual([])
+      expect(
+        loginConfirms(seen.confirm),
+        '关闭态下宿主不会开无痕窗，再弹「要再开一个吗」是纯误导',
+      ).toEqual([])
+      expect(copied, '授权链接必须自动进剪贴板（用户此刻唯一动作就是粘贴）').toEqual([
+        'https://auth.huaweicloud.com/authui/login?state=AAA',
+      ])
+      expect(
+        seen.writes.some(w => w.value === 'https://auth.huaweicloud.com/authui/login?state=AAA'),
+        '链接必须写进面板 state（否则用户既没窗口、也看不到可点的链接）',
+      ).toBe(true)
+    } finally {
+      __setLoginAutoOpenForTest(true)
+    }
+  })
+
+  /**
+   * ★★★ MiniMax 的关闭态：**连登出跳转都不许执行**（那本身是一次自动开窗），
+   * 且手动链接必须是 `forcedLoginUrl`（`loginUrl` 会带旧 session）。
+   */
+  it('★★★ 关闭态 + MiniMax：不弹登出确认、不开登出页/授权页，复制的是 forcedLoginUrl', async () => {
+    __setLoginAutoOpenForTest(false)
+    const copied: string[] = []
+    const forced = 'https://account.minimax.cn/unified-login?login_redirect=%2Foauth-authorize'
+    try {
+      const seen = await withClipboard(copied, () => driveCreateAccount('minimax', true, {
+        loginUrl: 'https://account.minimax.cn/oauth-authorize?user_code=CODE',
+        incognitoOpened: false,
+        forcedLoginUrl: forced,
+        logoutUrl: 'https://account.minimax.cn/oauth2/logout',
+      }))
+      expect(
+        seen.open.filter(args => String(args[0] ?? '').includes('minimax')),
+        '关闭后不得开任何 MiniMax 窗口（登出页 / 授权页都算自动开窗）',
+      ).toEqual([])
+      expect(
+        seen.confirm.filter(args => String(args[0] ?? '').includes('退出 MiniMax')),
+        '关闭后不该弹「先退出网页登录」的确认（我们根本没打算开窗）',
+      ).toEqual([])
+      expect(copied).toEqual([forced])
+    } finally {
+      __setLoginAutoOpenForTest(true)
+    }
+  })
+
+  /**
+   * ★★ 反向对照：开关**开着**（默认）时行为必须与改动前逐字节相同。
+   *
+   * 没有这一条，「永远走手动模式」的实现也能让上面两条全绿。
+   */
+  it('★★ 开启态（默认）：照常开窗，且不写手动链接、不碰剪贴板', async () => {
+    __setLoginAutoOpenForTest(true)
+    const copied: string[] = []
+    const seen = await withClipboard(copied, () => driveCreateAccount('codearts', true, {
+      incognitoOpened: false,
+    }))
+    expect(
+      seen.open.filter(args => String(args[0] ?? '').includes('authui')).length,
+      '开关开着却不开窗 ⇒ 把本功能上线前的默认行为改坏了',
+    ).toBeGreaterThan(0)
+    expect(copied, '开关开着时不该偷偷往剪贴板塞东西').toEqual([])
+    expect(
+      seen.writes.some(w => w.value === 'https://auth.huaweicloud.com/authui/login?state=AAA'),
+      '开关开着时不该写入手动链接区块',
+    ).toBe(false)
+  })
 })
 
 /**
- * ★★ 「负载均衡」开关的 **zcode 门控**（2026-10-31 对抗审计 P2-2 补牙）。
+ * ★★ 「负载均衡」开关的**渠道门控**（2026-10-31 对抗审计 P2-2 补牙；
+ * 2026-11-17 扩到 marvis）。
  *
  * ## 为什么必须行为级
  *
- * `supportsSessionBalance = provider === 'zcode'`（jet-hub.js）被改成恒真时，
- * 既有 panel-wiring 全绿 ⇒ **所有 provider 面板**都会渲染一个摆设开关
- * （点击后 RPC 报 `unknown provider` 或对别家无效）。与「订阅额度只对 Cline
- * 渲染」同一门控取向，判据打在**渲染产物**上：真渲染各 provider 的面板，
- * 数「负载均衡」label 是否只在 zcode 出现。
+ * `supportsSessionBalance`（jet-hub.js）被改成恒真时，既有 panel-wiring 全绿
+ * ⇒ **所有 provider 面板**都会渲染一个摆设开关（点击后 RPC 报 `unknown provider`
+ * 或对别家无效）。与「订阅额度只对 Cline 渲染」同一门控取向，判据打在**渲染产物**
+ * 上：真渲染各 provider 的面板，数「负载均衡」label 是否只在已接入渠道出现。
+ *
+ * ⚠️ 2026-11-17 起 marvis 也接入了会话分散（槽制路径），故合法集合从 `['zcode']`
+ * 扩成 `['zcode','marvis']`。**不要**为了省事把断言改成「至少一个 provider 有」：
+ * 那样把门控改成恒真也全绿，正是本条要抓的变异。
  */
-describe('负载均衡开关的 zcode 门控（仅 zcode 渲染）', () => {
-  const PROVIDERS = ['codearts', 'buddy', 'qoder', 'zcode', 'opencode', 'aggregate'] as const
+describe('负载均衡开关的门控（仅 zcode / marvis 渲染）', () => {
+  const PROVIDERS = ['codearts', 'buddy', 'qoder', 'zcode', 'opencode', 'aggregate', 'marvis'] as const
+  /** 已接入会话分散的渠道（2026-11-17 起 marvis 是第二家）。 */
+  const SUPPORTED = ['zcode', 'marvis'] as const
 
-  it('真渲染：开关只在 zcode 面板出现（其余 provider 一个都不渲染）', async () => {
+  it('真渲染：开关只在 zcode / marvis 面板出现（其余 provider 一个都不渲染）', async () => {
     const perProvider = new Map<string, number>()
     for (const provider of PROVIDERS) {
       const r = await renderPanel(async (method: string) => {
@@ -401,12 +517,66 @@ describe('负载均衡开关的 zcode 门控（仅 zcode 渲染）', () => {
       }
       perProvider.set(provider, count)
     }
-    expect(perProvider.get('zcode'), 'zcode 面板必须有负载均衡开关').toBeGreaterThan(0)
-    const offenders = [...perProvider.entries()].filter(([p, n]) => p !== 'zcode' && n > 0)
+    for (const provider of SUPPORTED) {
+      expect(perProvider.get(provider), `${provider} 面板必须有负载均衡开关`).toBeGreaterThan(0)
+    }
+    const offenders = [...perProvider.entries()]
+      .filter(([p, n]) => !(SUPPORTED as readonly string[]).includes(p) && n > 0)
     expect(
       offenders,
-      `非 zcode 面板渲染了摆设开关（去 zcode 门控的变异形态）：${JSON.stringify(offenders)}`,
+      `未接入会话分散的面板渲染了摆设开关（去掉门控的变异形态）：${JSON.stringify(offenders)}`,
     ).toEqual([])
+  })
+})
+
+/**
+ * 「单账号限流」开关的**装配层**守卫（PR #79 审计）。
+ *
+ * ## 为什么需要这一条
+ *
+ * 新组件 `QoderTrafficGuardToggle` 只在 `jet-hub.js` 里出现两次（定义 + 一行挂载）。
+ * 而全仓**没有任何**针对它的测试 —— 把它挂载的那三行整段删掉，
+ * 既有 `qoder` 面板用例、`jet-hub-structure-ast` 的计数、RPC 用例**全部照旧绿**，
+ * 而用户在面板上再也看不到这个开关（与 PR #74 的 P1-①「接线层整层零守卫」同型）。
+ *
+ * ## 判据为什么打在「元素类型」上
+ *
+ * `renderPanel` 是**直接调用** `ProviderPanel(...)` 拿元素树（不是 React 渲染），
+ * 所以 `React.createElement(QoderTrafficGuardToggle, …)` 只记录**函数引用**、
+ * 不会执行组件体。这正好是我们要的：判据是「装配关系存不存在」，
+ * 与组件内部的实现细节解耦（内部改名/改结构不会假红）。
+ *
+ * ⚠️ 不数 `className`：`QoderTrafficGuardToggle` 的 label 与「负载均衡」开关
+ * **共用** `dim-jh-nativeSearch`，数 className 会把两者混起来。
+ */
+describe('单账号限流开关的装配（PR #79）', () => {
+  /** 从渲染产出的元素树里找指定名字的函数组件元素。 */
+  function findComponent(name: string): { type: unknown; props: unknown } | undefined {
+    return elements.find(
+      (element) => typeof element.type === 'function' && (element.type as { name?: string }).name === name,
+    )
+  }
+
+  it.each(['qoder', 'qodercn'] as const)('★★★ %s 面板必须挂上单账号限流开关', async (provider) => {
+    const r = await renderPanel(async (method: string) => {
+      if (method === 'qoderTrafficGuard.getEnabled') return { ok: true, value: { enabled: true } }
+      return { ok: true, order: [], statuses: {} }
+    }, provider)
+    expect(r.ok, r.ok ? '' : `渲染抛错：${String((r as { error: unknown }).error)}`).toBe(true)
+    expect(findComponent('QoderTrafficGuardToggle'), `${provider} 面板没有挂单账号限流开关（= 功能从产品消失）`)
+      .toBeDefined()
+    // 装配时必须把 provider 透传下去（否则两个渠道的开关会共用一个）。
+    expect((findComponent('QoderTrafficGuardToggle')!.props as { provider?: unknown }).provider).toBe(provider)
+  })
+
+  it('★★ 其它 provider 面板一个都不许挂（摆设开关）', async () => {
+    const offenders: string[] = []
+    for (const provider of ['codearts', 'buddy', 'zcode', 'opencode', 'aggregate', 'gemini'] as const) {
+      const r = await renderPanel(async () => ({ ok: true, order: [], statuses: {} }), provider)
+      expect(r.ok, `${provider} 渲染抛错：${r.ok ? '' : String((r as { error: unknown }).error)}`).toBe(true)
+      if (findComponent('QoderTrafficGuardToggle') !== undefined) offenders.push(provider)
+    }
+    expect(offenders, `非 Qoder 面板渲染了摆设开关：${JSON.stringify(offenders)}`).toEqual([])
   })
 })
 

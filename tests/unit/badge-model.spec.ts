@@ -14,10 +14,19 @@ import {
   orderCreditRows,
   planGroupsOf,
   windowPreview,
-} from '../../plugin-src/client/badge-model.js'
+
+  CREDIT_ORDER_TIER,
+  backendOrderTier,
+  rotationStartHint,
+  creditOrderLabel,
+  describeCreditOrder,
+  sumAvailableCredits,
+} from '../../plugin-src/client/badge-model.js';
 // 宿主侧的同一份枚举：两边必须逐字一致（`usage.badgePreference` 会拒绝非法值）
 import { BADGE_PREFERENCES as HOST_BADGE_PREFERENCES } from '../../src/badge-preferences.js'
 import { formatUnits, formatQuotaLine, unitLabel, QUOTA_UNIT } from '../../plugin-src/client/credits-format.js'
+// ⚠️ 与后端 `splitBuddyCreditsByExpiry` 同口径的分桶函数（本次「按后端排序」的依据）
+import { splitCreditsByExpiry } from '../../plugin-src/client/credit-expiry.js'
 
 /**
  * 用量徽标**折叠态**的纯逻辑回归（不依赖 react，故可直接 import 真实现）。
@@ -564,19 +573,181 @@ describe('incompleteNote：合计少算了账号时要说明', () => {
  * 那个号」，折叠边界错了只会觉得「怎么少了一个号」。而组件里那部分测不到
  * （`usage-badge.js` 依赖宿主注入的 react，本仓库装不了），故逻辑必须住在这里。
  */
-describe('orderCreditRows：按余额降序 + 折叠', () => {
-  const acc = (id, total) => ({ accountId: id, nickname: id, balance: total === null ? null : { total, packages: [], expiredTotal: 0 } })
+/**
+ * ★★ **2026-11-18 重写：排序口径从「余额降序」改为「后端选号机制」**。
+ *
+ * 用户原话：「可以把模式 A 统一成按照积分行号机制排序吗？……这样的排序机制
+ * 是不是会更好表达了后端排序要使用的帐号机制」
+ *
+ * ## 为什么必须改（旧口径是误导）
+ *
+ * 旧实现按 `balance.total` 降序 —— 那**不代表先烧谁**：
+ * 一个「总 9000 但全是永久」的号会排第一，而真正先烧的是下面某个「临期 44.87」的号。
+ *
+ * ## 新口径（与后端 `rankBuddyAccountsByBalance` 逐字节同构）
+ *
+ * ```
+ * 临期(imminent) → 短期(expiring) → 永久(permanent) → 不可用(none)
+ * 同档内按传入顺序（= 位次），不按金额
+ * ```
+ *
+ * ⚠️ **`longTerm` 必须并入 `permanent`**：后端没有 longTerm 桶，「≥15 天」一律算
+ *    permanent ⇒ 客户端若按 longTerm 单独排，会与真实选号顺序不一致。
+ */
+describe('orderCreditRows：按后端选号机制排序 + 折叠', () => {
+  const DAY = 86_400_000
+  const NOW = Date.UTC(2026, 10, 18, 9)
+  /** 造一个「剩 N 天到期」的资源包。`days === undefined` = 无到期日（真·永久）。 */
+  const pkg = (remaining, days) => ({
+    name: 'p', unit: 'credits', remaining, total: remaining, used: 0, active: true,
+    cycleStartTime: '', cycleEndTime: '', expiredTime: '',
+    ...(days === undefined ? {} : { deductionEndTime: NOW + days * DAY }),
+  })
+  /** 按「剩余天数」造一行；`null` = 查不到余额。 */
+  const acc = (id, days) => ({
+    accountId: id,
+    nickname: id,
+    balance: days === null ? null : { total: 100, packages: [pkg(100, days)], expiredTotal: 0 },
+  })
   const ids = (rows) => rows.map((row) => row.accountId)
+  const base = { limit: 5, expanded: false, windowDays: 15, imminentDays: 5, now: NOW }
 
-  it('按余额降序（用户先要看到「还有哪个号能用」）', () => {
-    const { shown, hidden } = orderCreditRows([acc('a', 10), acc('b', 300), acc('c', 50)], { limit: 5, expanded: false })
-    expect(ids(shown)).toEqual(['b', 'c', 'a'])
+  it('按档位排序：临期 → 短期 → 永久 → 不可用（不按金额）', () => {
+    // ⚠️ 刻意让「金额」与「紧迫度」反向：永久包金额最大，仍必须排最后
+    const rows = [
+      { accountId: 'perm', nickname: 'perm', balance: { total: 9000, packages: [pkg(9000, 30)], expiredTotal: 0 } },
+      { accountId: 'imm', nickname: 'imm', balance: { total: 10, packages: [pkg(10, 2)], expiredTotal: 0 } },
+      { accountId: 'short', nickname: 'short', balance: { total: 50, packages: [pkg(50, 10)], expiredTotal: 0 } },
+    ]
+    const { shown, hidden } = orderCreditRows(rows, base)
+    expect(ids(shown), '临期 → 短期 → 永久（哪怕永久金额最大）').toEqual(['imm', 'short', 'perm'])
     expect(hidden).toBe(0)
   })
 
-  it('读不到数的排**最后**（不能当 0 混进小余额里 —— 那格显示的是错误文案）', () => {
-    const { shown } = orderCreditRows([acc('dead', null), acc('a', 5), acc('b', 100)], { limit: 5, expanded: false })
-    expect(ids(shown)).toEqual(['b', 'a', 'dead'])
+  it('读不到数的排**最后**（不能混进可用档里 —— 那格显示的是错误文案）', () => {
+    const { shown } = orderCreditRows(
+      [acc('dead', null), acc('a', 10), acc('b', 2)],
+      base,
+    )
+    expect(ids(shown), 'a 是临期(2天)、b 是短期(10天)、dead 读不到').toEqual(['b', 'a', 'dead'])
+  })
+
+  it('⚠️ longTerm 并入 permanent：20 天到期与无日期同档，按位次排', () => {
+    // 这是本次改动的关键一格 —— 后端把「20 天」和「无日期」都算 permanent
+    const { shown } = orderCreditRows([acc('long20', 20), acc('nodate', undefined)], base)
+    expect(ids(shown), '两者同档 ⇒ 保持传入顺序').toEqual(['long20', 'nodate'])
+  })
+
+  it('锁定永久积分时「只剩永久」的号沉底（与后端 allowPermanent=false 同构）', () => {
+    const { shown } = orderCreditRows(
+      [acc('perm', 30), acc('imm', 2)],
+      { ...base, allowPermanent: false },
+    )
+    // imm 是临期 ⇒ 可用；perm 只剩永久 ⇒ 锁定时不可用 ⇒ 沉底
+    expect(ids(shown)).toEqual(['imm', 'perm'])
+  })
+
+  /**
+   * ⚠️⚠️ **锁定门必须在永久判定之前**（与后端 `buddyBalanceTier` 同序）。
+   *
+   * 若把 `if (allowPermanent === false) return none` 挪到永久判定之后，
+   * 「只剩永久」的号会返回 permanent 档（可用）⇒ **锁定永久积分形同虚设**。
+   *
+   * 变异实测（M2）证明：只靠上面那条「沉底」用例抓不到 —— 因为两者排序结果
+   * 恰好相同（都沉底）。必须**直接断言档位函数**本身。
+   */
+  /**
+   * ★★ **轮换起点的档位提示**（用户 2026-11-18 要求：
+   * 「这种选择跟默认的不在同一个档次的下拉框时，需要有提示」）。
+   *
+   * S2 语义下起点被提到最前、先烧它自己那一档 ⇒ 若它不是临期档，
+   * 「临期要排在它后面」这个后果必须让用户看见。
+   */
+  describe('rotationStartHint：起点档位提示', () => {
+    it('★ 临期档 ⇒ 不提示（它本就是默认首选，不改变策略）', () => {
+      expect(rotationStartHint(CREDIT_ORDER_TIER.imminent), '临期不提示').toBeNull()
+    })
+
+    it('★ 短期档 ⇒ 提示（会先烧短期，临期稍后才轮到）', () => {
+      const hint = rotationStartHint(CREDIT_ORDER_TIER.expiring)
+      expect(hint, '短期档必须提示').not.toBeNull()
+      expect(hint).toContain('短期')
+      // ⚠️ 必须说清「其他账号的临期仍优先」—— 这是用户最需要知道的一半
+      expect(hint, '必须说明临期仍优先').toContain('临期仍优先')
+    })
+
+    it('★ 永久档 ⇒ 提示（会先烧永久）', () => {
+      const hint = rotationStartHint(CREDIT_ORDER_TIER.permanent)
+      expect(hint, '永久档必须提示').not.toBeNull()
+      expect(hint).toContain('永久')
+      expect(hint, '必须说明临期仍优先').toContain('临期仍优先')
+    })
+
+    it('不可用档 / 无法判定 ⇒ 不提示（下拉框已禁用，提示会自相矛盾）', () => {
+      expect(rotationStartHint(CREDIT_ORDER_TIER.none), 'none 档不提示').toBeNull()
+      expect(rotationStartHint(null), 'null 不提示').toBeNull()
+      expect(rotationStartHint(undefined), 'undefined 不提示').toBeNull()
+    })
+
+    it('三种档位的提示文案互不相同（避免复制粘贴写错）', () => {
+      const all = [
+        rotationStartHint(CREDIT_ORDER_TIER.imminent),
+        rotationStartHint(CREDIT_ORDER_TIER.expiring),
+        rotationStartHint(CREDIT_ORDER_TIER.permanent),
+      ]
+      const nonNull = all.filter((h) => h !== null)
+      expect(new Set(nonNull).size, '两条提示必须不同').toBe(nonNull.length)
+    })
+  })
+  it('★ 锁定门在永久判定之前：只剩永久的号返回 none（不是 permanent）', () => {
+    const packages = [pkg(9000, 30)] // 30 天 ⇒ 后端 permanent
+    const split = splitCreditsByExpiry(packages, 15, NOW, 5)
+    // 未锁定 ⇒ permanent（2）
+    expect(backendOrderTier(split, true), '未锁定时是 permanent 档').toBe(CREDIT_ORDER_TIER.permanent)
+    // 锁定 ⇒ none（3）—— 必须是 none，不能是 permanent
+    expect(backendOrderTier(split, false), '锁定时必须是 none（不可用）').toBe(CREDIT_ORDER_TIER.none)
+  })
+
+  /**
+   * ★★ **轮换起点旋转**（2026-11-18，此前**零用例** —— 变异 M5 实测无牙）。
+   *
+   * 语义与后端 `rotateFromPreferred` 一致：起点及其之后的账号绕到最前面，
+   * 其余保持相对顺序（环形）。
+   */
+  it('★★ 轮换起点：起点绝对第一 + 其余档位优先（S5）', () => {
+    // imm=临期(2天) / short=短期(10天) / perm=永久(30天)
+    const rows = [acc('imm', 2), acc('short', 10), acc('perm', 30)]
+    // ★ S6：必须传选定时的档位（perm 是永久档）⇒ 档位未变 ⇒ 仍占首位
+    const { shown } = orderCreditRows(rows, { ...base, rotationStartId: 'perm', tierAtSelection: 'permanent' })
+    // S5：perm 第一；之后 imm(临期) → short(短期)
+    expect(ids(shown), '起点 perm 第一，随后临期 imm').toEqual(['perm', 'imm', 'short'])
+  })
+
+  it('★★ 同档多账号时：从起点开始循环（用户截图报障的形态）', () => {
+    // 7 个全是临期档，起点 = 第 6 个 ⇒ 6 → 7 → 1 → 2 → 3 → 4 → 5
+    const rows = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'].map((id) => acc(id, 2))
+    // ★ S6：7 个全是临期档 ⇒ 传 'imminent'
+    const { shown } = orderCreditRows(rows, { ...base, limit: 10, rotationStartId: 'a6', tierAtSelection: 'imminent' })
+    expect(ids(shown), '从 a6 开始循环，a7 紧随其后').toEqual(['a6', 'a7', 'a1', 'a2', 'a3', 'a4', 'a5'])
+  })
+
+  it('未设起点时不做旋转（顺序 = 纯档位序）', () => {
+    const rows = [acc('perm', 30), acc('imm', 2)]
+    expect(ids(orderCreditRows(rows, base).shown), '无起点 ⇒ 临期在前').toEqual(['imm', 'perm'])
+  })
+
+  it('起点不在列表里（账号已删）⇒ 原样，不报错不乱序', () => {
+    const rows = [acc('perm', 30), acc('imm', 2)]
+    const { shown } = orderCreditRows(rows, { ...base, rotationStartId: 'gone' })
+    expect(ids(shown), '找不到起点 ⇒ 保持档位序').toEqual(['imm', 'perm'])
+  })
+  it('严格手动顺序：只按位次，档位仅判可用性', () => {
+    const { shown } = orderCreditRows(
+      [acc('perm', 30), acc('imm', 2), acc('dead', null)],
+      { ...base, strictManualOrder: true },
+    )
+    // 严格模式下 perm 与 imm 同权，按传入顺序；dead 不可用仍沉底
+    expect(ids(shown)).toEqual(['perm', 'imm', 'dead'])
   })
 
   it('排序稳定：余额相同的账号保持原顺序（否则每次渲染 DOM 抖动）', () => {
@@ -587,7 +758,7 @@ describe('orderCreditRows：按余额降序 + 折叠', () => {
   })
 
   it('折叠：只给 limit 条，`hidden` 如实报出被收起的条数', () => {
-    const rows = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id, index) => acc(id, index))
+    const rows = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id, index) => acc(id, index + 1))
     const collapsed = orderCreditRows(rows, { limit: 5, expanded: false })
     expect(collapsed.shown).toHaveLength(5)
     expect(collapsed.hidden).toBe(2)
@@ -598,7 +769,7 @@ describe('orderCreditRows：按余额降序 + 折叠', () => {
   })
 
   it('刚好等于 limit 时不产生折叠按钮（hidden 为 0）', () => {
-    const rows = ['a', 'b', 'c', 'd', 'e'].map((id, index) => acc(id, index))
+    const rows = ['a', 'b', 'c', 'd', 'e'].map((id, index) => acc(id, index + 1))
     expect(orderCreditRows(rows, { limit: 5, expanded: false }).hidden).toBe(0)
   })
 
@@ -888,5 +1059,119 @@ describe('★ 积分区节标题：单位标签必须按数据走，不写死「
 
   it('脏数据（缺 unit / 非对象项）不抛错', () => {
     expect(creditSectionLabel([null, undefined, {}, { unit: 123 }])).toBe('积分')
+  })
+})
+
+/**
+ * ★★ 排序标签与 tooltip 的**诚实性**（2026-11-18 正向审计 P2-1 / P2-2）。
+ *
+ * 用户要求「在帐号总数后面加一个当前排序的说明，同时使用 tooltip 展示更加详细的
+ * 解释」。这两处是用户理解「下一发会用谁」的唯一入口 ⇒ **写错比不写更糟**。
+ */
+describe('creditOrderLabel / describeCreditOrder：标签与 tooltip 不得说谎', () => {
+  it('★★ 无积分分档的渠道（配额单位）⇒ 标签「按位次」，不是「临期优先」', () => {
+    /**
+     * 审计 P2-2 实测：`QUOTA_UNIT`（Gemini 的并行百分比窗口）的行 `tierOf` 恒返回
+     * `none` ⇒ 排序实际只按位次，而标签恒写「临期优先」、tooltip 讲一套不存在的三档。
+     */
+    expect(creditOrderLabel({ hasTiered: false })).toBe('按位次')
+    // 对照：有分档 / 未声明（老调用方）都保持原样
+    expect(creditOrderLabel({ hasTiered: true })).toBe('临期优先')
+    expect(creditOrderLabel({})).toBe('临期优先')
+  })
+
+  it('★★ 无分档渠道的 tooltip 不出现「临期 / 短期 / 永久」三档', () => {
+    const text = describeCreditOrder({ hasTiered: false })
+    expect(text).toContain('本渠道没有积分到期分档')
+    expect(text).not.toContain('最优先消耗')
+    expect(text).not.toContain('永久')
+  })
+
+  it('★★ `imminentDays = 0`（关掉临期档）⇒ tooltip 不得写「① 0 天内到期」也不得给「0~」区间', () => {
+    const text = describeCreditOrder({ imminentDays: 0, windowDays: 15 })
+    expect(text).not.toContain('0 天内到期')
+    expect(text).not.toContain('0~')
+    expect(text).toContain('临期档已关闭')
+  })
+
+  it('★★ `imminentDays` 正常时三档文案逐条在位（对照格）', () => {
+    const text = describeCreditOrder({ imminentDays: 5, windowDays: 15 })
+    expect(text).toContain('5 天内到期（临期）')
+    expect(text).toContain('5~15 天内到期（短期）')
+    expect(text).toContain('15 天以上或无到期日（永久）')
+  })
+})
+
+/**
+ * ★★★ `sumAvailableCredits` 的行为级用例（2026-11-18 对抗审计 B02）。
+ *
+ * 它原来住在 `plugin-src/client/usage-badge.js` —— 那个文件首行 `import * as React`
+ * 指向 esbuild external（本仓无 react）⇒ **import 不进 vitest** ⇒ 三个 spec 对它的
+ * 任何改动都全绿。审计实测：把 `return seen ? total : null` 改成 `return null`
+ * （胶囊与弹窗的「可用积分」永远不显示）⇒ `3 passed`。
+ *
+ * 所以断言必须是**具体数值**，不能只断言「非 null」。
+ */
+describe('sumAvailableCredits：锁定永久积分时的「实际可用」', () => {
+  /**
+   * ⚠️ **基准时刻必须取 `Date.now()`**（我第一版写死 `Date.UTC(2026,9,1)` 就红了三格）：
+   * `sumAvailableCredits` 内部调 `splitCreditsByExpiry(packages, windowDays, undefined, imminentDays)`
+   * —— 第三个参数是 `now`，生产固定传 `undefined`（= 真实当下）。夹具若用过去的时间，
+   * 所有包都判「已过期」⇒ 和恒 0 ⇒ 断言全红，而**红因在夹具上、不在被测分支**
+   * （与 `orderCreditRows` 那个坑同型：参数不显式给就会静默走另一套默认值）。
+   */
+  const NOW = Date.now()
+  const DAY = 86_400_000
+  const opts = { locked: true, windowDays: 15, imminentDays: 5 }
+  const row = (packages) => ({ id: 'a', balance: { packages } })
+  const pkg = (days, remaining, extra = {}) => ({
+    remaining,
+    deductionEndTime: NOW + days * DAY,
+    active: true,
+    ...extra,
+  })
+
+  it('★★★ 短期 + 临期都算进来（不含长期 / 永久 / 已过期）', () => {
+    /**
+     * 四段必须逐段可见：短期 300 + 临期 100 = 400；
+     * 长期（30 天）与已过期（-1 天）都不得进和。
+     */
+    const total = sumAvailableCredits([
+      row([pkg(9, 300), pkg(2, 100), pkg(30, 5000), pkg(-1, 7000)]),
+    ], opts)
+    expect(total).toBe(400)
+  })
+
+  it('★★ 未锁定 ⇒ null（本函数只管锁定态）', () => {
+    expect(sumAvailableCredits([row([pkg(2, 100)])], { ...opts, locked: false, now: NOW })).toBeNull()
+    expect(sumAvailableCredits([row([pkg(2, 100)])], { ...opts, locked: undefined, now: NOW })).toBeNull()
+  })
+
+  it('★★ 只有永久/长期 ⇒ **0**（不是 null：锁定态下「可用 0」是准确答案）', () => {
+    /**
+     * ⚠️ 我第一版把这里写成 `toBeNull()` 就红了 —— **红因在判据上，不是实现有 bug**。
+     *
+     * `null` 的语义是「**不适用**」（未锁定 / 配额 / 无账号），而「锁定了但短期积分
+     * 一个也没有」是适用且答案是 0：面板显示「可用 0」是对的（用户立刻明白
+     * 自己只剩永久积分）。返回 null 会把整条「可用积分」藏起来，反而少一条信息。
+     */
+    expect(sumAvailableCredits([row([pkg(30, 5000)])], opts)).toBe(0)
+    // 这三格才是「不适用」
+    expect(sumAvailableCredits([], opts)).toBeNull()
+    expect(sumAvailableCredits(undefined, opts)).toBeNull()
+    expect(sumAvailableCredits([row([pkg(30, 5000)])], { ...opts, locked: false })).toBeNull()
+  })
+
+  it('★★ 配额单位（Gemini）⇒ 整条 null，不是 0', () => {
+    expect(sumAvailableCredits([row([{ unit: '%', remaining: 30 }])], opts)).toBeNull()
+  })
+
+  it('★ 多账号累加；读不到余额的账号跳过（不当 0）', () => {
+    const total = sumAvailableCredits([
+      row([pkg(2, 100)]),
+      { id: 'b', balance: undefined },
+      row([pkg(3, 50)]),
+    ], opts)
+    expect(total).toBe(150)
   })
 })

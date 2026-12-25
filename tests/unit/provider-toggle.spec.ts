@@ -16,6 +16,15 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
 const styles = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
+/**
+ * 候选行**来源角标**的纯函数模块。
+ *
+ * ⚠️ 2026-12（PR #262 双审）四档角标（自定义 / 内置补丁 / 展示名 / 模型 ID）的判据
+ * 从 `jet-hub.js` 的渲染代码里抽到了这里 —— 单测环境没有 react，内联在组件里就**没有
+ * 任何用例看得见那四档的顺序**。⇒ 下面那条「四格」用例必须**同时**看两处：
+ * 渲染侧（`renderCandidate` 委派给它）+ 判据侧（纯函数里的类名与 `viaPatch` 判据）。
+ */
+const aliasLogic = readFileSync(resolve(HERE, '../../plugin-src/client/aggregate-alias-logic.js'), 'utf8')
 
 /** 最小供应商定义（只用到 id，与真实 PROVIDERS 的结构一致）。 */
 const P = (id) => ({ id, label: id })
@@ -161,11 +170,20 @@ describe('providerSwitchState（开关三形态）', () => {
     expect(s.disabled).toBe(false)
   })
 
-  it('① 没有任何模型 → 禁用并给出原因（「不关闭模型就不关闭供应商」）', () => {
+  /**
+   * ⚠️⚠️ **没有任何模型 ⇒ 仍然可点关闭**（2026-11-15 用户报障「豆包无法关闭」）。
+   *
+   * `doubao` 是纯签到渠道（无模型目录 / 适配器）⇒ `provider.status` 恒报
+   * `models.total === 0`。旧判据在这里置灰 + 提示「该供应商没有可关闭的模型」，
+   * 实际效果是**用户永远关不掉它**：账号停不掉、分组永远留在「已打开」。
+   * 宿主 `provider.setEnabled(false)` 已同步改成对空目录**不再拒绝**
+   *（关闭 = 停用账号 + 落关闭意图），两条判据必须一起翻。
+   */
+  it('① 没有任何模型 → 仍可点关闭（关闭 = 停用账号 + 落关闭意图）', () => {
     const s = providerSwitchState({ models: { total: 0, disabled: 0 }, closed: false })
-    expect(s.disabled).toBe(true)
+    expect(s.disabled).toBe(false)
     expect(s.checked).toBe(true)
-    expect(s.reason).toContain('没有可关闭的模型')
+    expect(s.reason).toBeNull()
   })
 
   /**
@@ -257,12 +275,20 @@ describe('providerSwitchState（开关三形态）', () => {
     expect(providerSwitchState('bogus').disabled).toBe(true)
   })
 
-  it('models 字段缺失时视为 0 → 禁用（不误判为可操作）', () => {
-    expect(providerSwitchState({ accounts: { total: 1 } }).disabled).toBe(true)
+  /**
+   * ⚠️ 计数缺失 / 非法**不再**影响可点性（2026-11-15「豆包无法关闭」）：
+   * 关闭动作的正确性由宿主侧重算（`fullCatalogIds` + 关闭意图），不依赖前端读到的
+   * `models.total`；而 `doubao` 这类无目录渠道的合法计数**就是** 0。
+   * 计数只用于展示（`providerSwitchRows` 里如实带出 `{total:0}`），不参与判据。
+   */
+  it('models 字段缺失 → 仍可点关闭（计数只用于展示，不参与判据）', () => {
+    const s = providerSwitchState({ accounts: { total: 1 } })
+    expect(s.disabled).toBe(false)
+    expect(s.checked).toBe(true)
   })
 
-  it('total 为负数等非法值 → 禁用（不给用户一个无效的操作入口）', () => {
-    expect(providerSwitchState({ models: { total: -5 } }).disabled).toBe(true)
+  it('total 为负数等非法值 → 仍可点关闭（非法计数不参与判据）', () => {
+    expect(providerSwitchState({ models: { total: -5 } }).disabled).toBe(false)
   })
 })
 
@@ -331,11 +357,11 @@ describe('providerSwitchRows（弹窗行数据）', () => {
     expect(rows[0].reason).toBe('状态尚未读取')
   })
 
-  it('没有可关闭模型的供应商被禁用并给出原因（服务端也会拒绝这个动作）', () => {
+  it('没有可关闭模型的供应商不再被禁用（宿主也不再拒绝这个动作）', () => {
     const rows = providerSwitchRows([P('a')], { a: { models: { total: 0, disabled: 0 } } })
-    expect(rows[0].disabled).toBe(true)
-    expect(rows[0].reason).toBe('该供应商没有可关闭的模型')
-    // 仍然显示为「打开」：未知/无事可做的东西不该被画成被关闭。
+    expect(rows[0].disabled).toBe(false)
+    expect(rows[0].reason).toBeNull()
+    // 仍显示为「打开」：空目录不等于「已关闭」（关闭意图还没写）。
     expect(rows[0].checked).toBe(true)
   })
 
@@ -391,7 +417,7 @@ describe('providerToggleSummary（页头与弹窗的计数）', () => {
 describe('供应商开关的接线（源码级回归）', () => {
   it('引用了纯逻辑模块，而不是在本文件里另写一份判定', () => {
     expect(source).toContain("from './provider-toggle.js'")
-    expect(source).toContain('groupProviders(')
+    expect(source).toContain('buildRailSections(PROVIDERS, providerStatuses)')
     expect(source).toContain('providerSwitchRows(')
     expect(source).toContain('providerToggleSummary(')
   })
@@ -582,7 +608,9 @@ describe('供应商开关的接线（源码级回归）', () => {
     expect(source).toContain('setShowProviderSwitches(true)')
     // ⚠️ 不跨行断言：源文件是 CRLF，含 `\n` 的字面量匹配不上。
     expect(source).toContain('? React.createElement(ProviderSwitchPanel')
-    expect(source).toContain('onClose: () => setShowProviderSwitches(false)')
+    expect(source).toContain('onClose: closeProviderSwitches')
+    expect(source).toContain('setShowProviderSwitches(false)')
+    expect(source).toContain('if (providerSwitchesReturnToSettingsRef.current)')
   })
 
   it('四个全屏弹窗互斥：打开自己之前必须先关掉其它', () => {
@@ -1230,10 +1258,17 @@ describe('供应商开关的样式约束（源码级回归）', () => {
       expect(body, '倍率格不见了 —— 倍率信息丢失').toContain("className: 'dim-jh-aggCandidatePrice'")
       expect(body, '倍率格必须由 parts.price 判空后才渲染')
         .toMatch(/parts\.price === null/)
-      // 补丁角标：必须由 parts.patched 控制
-      expect(body, '补丁角标不见了 —— 规格 §7.1 的人工核查标记丢失')
+      // 补丁角标：必须由**这条候选的补丁标记**控制，且真的被渲染。
+      // ⚠️ 四档角标的判据已抽到 `aggregate-alias-logic.js`（PR #262 双审：内联在组件里
+      //    没有任何用例看得见四档的**顺序**）⇒ 这里两侧都要断言：
+      //    ① 渲染侧：`renderCandidate` 真的委派给纯函数（不是把它删了）；
+      //    ② 判据侧：补丁档仍用 warning 色类名、仍由 `viaPatch` 判定。
+      expect(body, '来源角标不见了 —— 规格 §7.1 的人工核查标记丢失')
+        .toContain('aggregateSourceBadgeOf(candidate)')
+      expect(aliasLogic, '补丁角标不见了 —— 规格 §7.1 的人工核查标记丢失')
         .toContain("className: 'dim-jh-aggCandidatePatch'")
-      expect(body, '补丁角标必须由 parts.patched 控制').toMatch(/parts\.patched/)
+      expect(aliasLogic, '补丁角标必须由 viaPatch 控制（不得无条件渲染）')
+        .toMatch(/candidate\.viaPatch === true/)
 
       // ── 「免费」必须由 price === 0 触发 data-free（不是无条件、也不是恒 undefined）──
       // ⚠️ 只断言「样式里有 [data-free='true'] 规则」是**假绿**：把这里的接线删掉，
@@ -1854,40 +1889,23 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
     })
   })
 
-  // ⚠️ 2026-10-06 续作：主页 rail 跟随自定义排序 + 打开 Jet Hub 默认选中
-  // 自定义序第一位的供应商（用户需求，本机已验收）。
-  describe('自定义顺序的贯穿展示（主页 rail + 默认选中）', () => {
-    it('主页 rail 的已打开组按 providerOrder 排序（closed 组恒声明序沉底）', () => {
-      // ⚠️ renderRail 在 JetHubPage 里（ProviderSwitchPanel 之后），panelBody()
-      // 的结束锚切不到它 —— 用整份 source 断言。
-      //
-      // ⚠️ 2026-10-17：调用点**多传了第三个实参**（声明顺序），用于把
-      // `providerOrder` 里缺失的新增 provider 补回声明位置
-      //（否则 `minimaxintl` 会被缀到末尾）。故判据不能写死旧的两参形态 ——
-      // 用正则在「已打开组」那段里找调用，允许任意实参列表。
-      expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder\b/)
-      // 关闭组不参与自定义排序（用户口径：「这个逻辑不变」）。
-      expect(source).toContain("group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed')")
-      /**
-       * ⚠️ **第三个实参必须真的传**（否则修复静默失效）：
-       * `sortOpenProvidersByOrder` 在缺省第三参时会退化为「缺失项缀尾」的旧行为 ——
-       * 那正是用户报障的形态。这条断言是本修复的**唯一源码级闸门**。
-       */
-      expect(source).toMatch(
-        /sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
-      )
+  describe('侧栏只按显示名排序', () => {
+    it('已打开和已关闭组直接使用侧栏分组结果，弹窗拖动不影响侧栏', () => {
+      const rail = source.slice(source.indexOf('const renderRail = () =>'), source.indexOf('const providerSummary = providerToggleSummary'))
+      expect(rail).toContain("sections.open, 'open')")
+      expect(rail).toContain("sections.closed, 'closed')")
+      expect(rail).not.toContain('providerOrder')
+      expect(source).not.toContain('provider.setAlphabeticalOrder')
     })
 
-    it('默认选中卡片 = 自定义序第一位（providerTouchedRef 一次性纠偏）', () => {
-      // 三处关键代码齐全：ref 声明 + 纠偏 effect + selectProvider 置 touched。
+    it('默认选中排序后的首个已打开渠道，用户点击后不再接管', () => {
+      expect(source).toContain('React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id)')
       expect(source).toContain('const providerTouchedRef = React.useRef(false);')
       expect(source).toContain('providerTouchedRef.current = true;')
       // 纠偏 effect 必须先查 touched，用户点过就不再接管。
       expect(source).toMatch(/if \(providerTouchedRef\.current\) return;/)
-      // 「已打开」过滤：首位已关闭时跳到下一个 open（否则渲染出空面板）。
-      expect(source).toMatch(
-        /providerOrder\.find\(id => providerStatuses === null \|\| providerStatuses\?\.\[id\]\?\.closed !== true\)/,
-      )
+      expect(source).toContain('const firstUsable = railSections.open[0] ?? railSections.channels[0];')
+      expect(source).toContain('setSelected(firstUsable.id);')
     })
   })
 })

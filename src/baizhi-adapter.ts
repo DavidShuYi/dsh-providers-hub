@@ -33,7 +33,8 @@
  * @module src/baizhi-adapter.ts
  */
 
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -187,6 +188,21 @@ export class BaizhiAdapter extends LlmAdapter {
    * 适配器的成员（`pruned()` 的 Proxy 只透传适配器自己的成员）。
    * 漏转发 ⇒ 刷新器「已武装」却对这家**空转**，且零日志。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 冷却只能在**这里**解除：`RemoteCatalogGate.retryAt` 的 30 秒失败冷却
+   * 仍必须保护后台 20 分钟刷新器与普通读取路径，不得把 `reset()` 塞进 `refresh()`。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）。
+   * 失败时渠道可能退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await this.refresh()
+    return this.catalogAt !== 0
+  }
+
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
   }
@@ -251,6 +267,16 @@ export class BaizhiAdapter extends LlmAdapter {
       if (fetched.length === 0) return false
       this.remoteModels = fetched
       this.catalogAt = this.options.now?.() ?? Date.now()
+      /**
+       * ★ **落盘（SWR 写盘那一半）** —— 2026-11-21。
+       *
+       * ⚠️ 本家**只有一个目录来源**（`fetchRemoteModels` 注入）⇒「拿到非空目录」
+       * 即 `complete`（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致）。
+       *
+       * ⚠️ 用 `syncCatalogEntries()` 而不是 `catalogEntries()`：后者是 async
+       * 且内部会 `await ensureRemoteModels()` ⇒ 在此处调用会重入闸门。
+       */
+      this.catalog.rememberForDisk?.(this.syncCatalogEntries())
       return true
     })
 

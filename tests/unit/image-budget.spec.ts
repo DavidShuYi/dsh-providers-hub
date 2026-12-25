@@ -67,6 +67,11 @@ interface DriveOptions {
   product?: BuddyProduct
   /** 附件引用（默认一张 1721×997 的截图）。 */
   attachment?: unknown
+  /** 不带任何图片（用于「无图时回退到上下文溢出」的对照）。 */
+  noImage?: boolean
+  /** 造 N 张图，其中前 `offloadedCount` 张标记为已折叠（`offloaded: true`）。 */
+  images?: number
+  offloadedCount?: number
 }
 
 interface DriveResult {
@@ -115,7 +120,18 @@ async function drive(options: DriveOptions = {}): Promise<DriveResult> {
       model: 'deepseek-v4.1-flash',
       messages: [{
         role: 'user',
-        content: [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
+        content: options.noImage === true
+          ? [{ type: 'text', text: '纯文本' }]
+          : options.images !== undefined
+            ? [
+              { type: 'text', text: '多张图' },
+              ...Array.from({ length: options.images }, (_unused, index) => ({
+                type: 'image',
+                attachment: { attachmentId: 'att-' + String(index), width: 1721, height: 997 },
+                ...(index < (options.offloadedCount ?? 0) ? { offloaded: true } : {}),
+              })),
+            ]
+            : [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
       }] as never,
       signal: new AbortController().signal,
     } as never)) {
@@ -454,19 +470,66 @@ describe('11115「请求过大」的分类不得依赖 extError 是否存在', (
     displayMsg: { zh: '内容过长，请精简或新建任务' },
   })
 
+  /**
+   * ⚠️⚠️ **必须区分「上下文窗口溢出」与「图片预算超限」**（GitHub issue #212）。
+   *
+   * `100000` 不是窗口（`src/product.ts` 给该模型声明 1,000,000），它是**单次请求的图片视觉
+   * token 预算**；把图片超限归成 `CONTEXT_WINDOW_EXCEEDED` 救不了 —— 窗口是 1M，
+   * 压的却是那 10 万图片预算，而图片折叠插件（`dsh-compaction-image-offload`）
+   * 只认 `IMAGE_OFFLOAD_REQUIRED` + `failure.offloadImages`。
+   */
   it.each([
     ['带 extError 的报文', WITH_EXT_ERROR],
     ['⚠️ 只有 msg + displayMsg（原先漏判的那条）', ONLY_MSG],
-  ])('%s → CONTEXT_WINDOW_EXCEEDED', async (_name, bodyText) => {
+  ])('%s → **不再是 INVALID_REQUEST**（这张图在安全线内 ⇒ 归压缩）', async (_name, bodyText) => {
+    /**
+     * ⚠️⚠️ 这两条**曾经**断言 `IMAGE_OFFLOAD_REQUIRED`，但按「折叠不可逆、到安全线就停手」
+     * 的实测结论（issue #212 作者，坑 2），**1 张图不该触发折叠** ——
+     * 45 张一路折到 0 会把视觉上下文全毁而请求照样失败。
+     * ⇒ 图数在安全线（32）内 ⇒ 交给压缩，只保证**不再误报 `INVALID_REQUEST`**。
+     */
     const { error } = await drive({
       readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
       failWith: { status: 400, body: bodyText },
     })
     expect(error).toBeInstanceOf(LlmError)
-    // 归错的代价不对称：`INVALID_REQUEST` 既不在 harness 的 DEFAULT_RETRYABLE_CODES
-    // （[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT]），也不触发溢出压缩
-    // （`dsh-compaction-basic` 的 listener 第一行就 `if (code !== CONTEXT_WINDOW_EXCEEDED) return`）
-    // → 会话每轮直接报废；而归成溢出最多让压缩白试一次。
+    // 归错的代价不对称：`INVALID_REQUEST` 既不在 DEFAULT_RETRYABLE_CODES，也不触发压缩
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  it('★★★ **无图**时退回 CONTEXT_WINDOW_EXCEEDED（至少让压缩试一次）', async () => {
+    const { error } = await drive({
+      noImage: true,
+      failWith: { status: 400, body: ONLY_MSG },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  it('★★★ **转义形态**（`\\u003e`）必须被认出来 —— 这就是本 issue 的根因', async () => {
+    /**
+     * 网关是 Go 服务，`json.Marshal` 会把 `>` 转义成 `\u003e`。
+     * 旧判据要求**字面 `>`** ⇒ 恒不命中 ⇒ `INVALID_REQUEST` ⇒ 三条恢复通道全绕过。
+     */
+    const escaped = JSON.stringify({
+      code: 11115,
+      msg: 'prompt is too long: 100001 tokens > 100000 maximum',
+      displayMsg: { zh: '内容过长，请精简或新建任务' },
+    }).replace(/>/g, '\\u003e')
+    expect(escaped).toContain('\\u003e')
+    const { error } = await drive({
+      images: 45,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: escaped },
+    })
+    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
+  })
+
+  it('★★ 上限是**真实窗口**（1048576）时仍归 CONTEXT_WINDOW_EXCEEDED（不得一律当图片）', async () => {
+    const body = JSON.stringify({ code: 11115, msg: 'prompt is too long: 1048577 tokens > 1048576 maximum' })
+    const { error } = await drive({
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body },
+    })
     expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 
@@ -588,5 +651,77 @@ describe('RaccoonAdapter：请求版本优先（该家按请求体字节设限�
   it('未配置桥接时保持既有行为（发原图）', async () => {
     const { body } = await captureRaccoonBody({})
     expect(body).toContain('data:image/png;base64,AQID')
+  })
+})
+
+describe('★★★ 图片折叠的「状态推进」守卫（issue #212 作者真机实测的两轮空转）', () => {
+  const ESCAPED = JSON.stringify({
+    code: 11115,
+    msg: 'prompt is too long: 100001 tokens > 100000 maximum',
+  }).replace(/>/g, '\\u003e')
+
+  it('★★★ 45 张全未折 ⇒ 折 13 张（45 − 32）', async () => {
+    const { error } = await drive({
+      images: 45,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
+    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBe(13)
+  })
+
+  it('★★★ **已折叠的图不得重复计入**（否则「45 张」永远不变 ⇒ 反复折同一批直到重试耗尽）', async () => {
+    // 60 张里 40 张已折 ⇒ 只剩 20 张会真发出去 ⇒ 20 ≤ 32 ⇒ 不折，交给压缩
+    const { error } = await drive({
+      images: 60,
+      offloadedCount: 40,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBeUndefined()
+  })
+
+  it('★★ 到安全线以内仍被拒 ⇒ 不再叠着折（折叠不可逆，一路折到 0 会毁掉视觉上下文）', async () => {
+    const { error } = await drive({
+      images: 20,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+})
+
+describe('★★★ 11133 的三个子原因必须分开（issue #213）', () => {
+  /** 真机实测：孤儿 tool 结果 / tool_call_id 不匹配 / 多轮夹孤儿 ⇒ 都是这条文案。 */
+  const HISTORY_CORRUPT = JSON.stringify({
+    code: 11133,
+    msg: 'Invalid request parameters',
+    displayMsg: { zh: '请求参数有误' },
+  })
+  /** 同一 code 的另一支：`function.name` 为空串（序列化缺陷，改历史没用）。 */
+  const NAME_EMPTY = JSON.stringify({
+    code: 11133,
+    msg: 'the request parameters were rejected by the model provider',
+  })
+
+  it('★★★ 历史配对坏了 ⇒ 给出**可行动**文案（新建会话），码仍是 INVALID_REQUEST', async () => {
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: HISTORY_CORRUPT } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+    // 必须告诉用户「新建会话」，而不是照抄上游的「Invalid request parameters」
+    expect((error as Error).message).toContain('新建会话')
+    expect((error as Error).message).not.toMatch(/^buddy: Invalid request parameters$/)
+  })
+
+  it('★★★ 同一 11133 但文案是 name 为空串 ⇒ **不得**误报成历史损坏（处置完全不同）', async () => {
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: NAME_EMPTY } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+    expect((error as Error).message).not.toContain('新建会话')
+  })
+
+  it('★ 转义形态（\\u003e 等）不影响该判据（两个判据都过 unescape）', async () => {
+    const escaped = HISTORY_CORRUPT.replace(/"/g, '\\u0022')
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: escaped } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
   })
 })

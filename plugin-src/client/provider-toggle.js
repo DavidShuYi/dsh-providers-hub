@@ -18,11 +18,18 @@
  *
  * ⚠️ 宿主侧 `closed` 与 `account-model-link.js` 的 `allModelsDisabled(models)`
  * 是**语义同源、形态不同**的一对（一个看计数、一个看条目数组），它们的边界条件
- * 必须一起改：都要求「至少有一个模型」才算全部关闭 —— 没有任何模型时不算已关闭
- * （没有模型可关，就不该说它被关闭了）。
+ * 必须一起改：都要求「至少有一个模型」才算**派生**的「全部关闭」。
+ *
+ * ⚠️⚠️ **但「没有模型」不等于「关不掉」**（2026-11-15 报障「豆包无法关闭」）：
+ * 宿主 `provider.status` 的 `closed` 是**双腿取或** —— 派生腿（目录里每条都在
+ * 黑名单）+ **关闭意图**腿（`providerClosedFor`，与目录快照无关）。后者正是
+ * 「目录里一个模型都没有」的渠道拿到真值的那条腿（`doubao` 是纯签到渠道，
+ * `models.total` 恒为 0）⇒ 本模块**不得**再以 `total === 0` 禁止点击，
+ * 否则意图腿永远没机会被点亮。
  */
 
 import { orderAfterDrop } from './account-order.js';
+import { railPinyinInitialOf } from './rail-pinyin-table.js';
 
 export const PINNED_PROVIDER_IDS = Object.freeze(['aggregate']);
 
@@ -54,7 +61,7 @@ export function splitPinnedProviders(providers) {
  * ⇒ 把「拆分 + 分组」抽成这个**纯函数**，由 `tests/unit/rail-pinned-aggregate.spec.ts`
  * 行为级断言（传真的 `PROVIDERS` 进来，看 `open`/`closed` 里到底有没有聚合）。
  *
- * @param {readonly {id?: string}[]} providers 全量供应商（`PROVIDERS`）
+ * @param {readonly {id?: string, label?: string}[]} providers 全量供应商（`PROVIDERS`）
  * @param {Record<string, {closed?: boolean}> | null} statuses 供应商状态；`null` = 还没读到
  * @returns {{ pinned: {id?: string}[], channels: {id?: string}[], open: {id?: string}[], closed: {id?: string}[] }}
  *   `pinned` 是置顶渠道（不进任何一组）、`channels` 是拆掉置顶后的普通渠道、
@@ -62,16 +69,124 @@ export function splitPinnedProviders(providers) {
  */
 export function buildRailSections(providers, statuses) {
   const { pinned, channels } = splitPinnedProviders(providers);
+  // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
+  channels.sort(compareRailNames);
   if (statuses === null) return { pinned, channels, open: [], closed: [] };
   const { open, closed } = groupProviders(channels, statuses);
   return { pinned, channels, open, closed };
 }
 
+export const RAIL_PINYIN_LOCALE = 'zh-CN-u-co-pinyin';
+const RAIL_COLLATOR_OPTIONS = Object.freeze({ numeric: true, sensitivity: 'base' });
+
+/**
+ * 创建「同首字母内按全名排序」用的 Collator，并**探测拼音 collation 是否真的生效**。
+ *
+ * ⚠️ small-icu（没有 zh 排序数据）下 `Intl.Collator('zh-CN-u-co-pinyin')` **不抛错**，
+ * 而是静默退化成默认排序（实测变成码点序：百智云→d、超级麦吉→o、豆包→o）。
+ * 故必须看 `resolvedOptions().collation === 'pinyin'`，否则显式降级到默认 locale 的
+ * Collator，并经 {@link railCollatorInfo} 把降级状态标注出去（README 有说明）。
+ * 首字母分组不依赖 Collator（用内置拼音首字母表），降级只影响同组内的先后。
+ */
+export function createRailCollator(makeCollator = (locale, options) => new Intl.Collator(locale, options)) {
+  let collator = null;
+  try {
+    collator = makeCollator(RAIL_PINYIN_LOCALE, RAIL_COLLATOR_OPTIONS);
+  } catch {
+    collator = null; // 旧引擎不认识 -u-co- 扩展时可能直接抛
+  }
+  if (collator) {
+    try {
+      if (collator.resolvedOptions().collation === 'pinyin') {
+        return { collator, pinyin: true, fallback: null };
+      }
+    } catch {
+      // resolvedOptions 都给不了 ⇒ 当不支持处理
+    }
+  }
+  return { collator: makeCollator('zh-CN', RAIL_COLLATOR_OPTIONS), pinyin: false, fallback: 'zh-CN' };
+}
+
+const railCollatorState = createRailCollator();
+export const railCollator = railCollatorState.collator;
+
+/** 当前排序器的状态（降级时 pinyin=false —— 见 createRailCollator）。 */
+export function railCollatorInfo() {
+  const resolved = railCollator.resolvedOptions();
+  return {
+    pinyin: railCollatorState.pinyin,
+    fallback: railCollatorState.fallback,
+    collation: resolved.collation,
+    locale: resolved.locale,
+  };
+}
+
+if (!railCollatorState.pinyin) {
+  console.warn('[jet-hub] 当前运行时缺少 zh 拼音排序数据（small-icu?），中文在同一首字母内退化为默认排序。');
+}
+
+/**
+ * 比较用的「排序名」：去掉厂商括注（`(智谱)` / `(国际版)` …）与「国际站」后缀，
+ * 让同一站点的不同版本落到同一个名字上；NFKC 先把全角括号/全角字母归一。
+ * label 为空时回退到 id（否则无 label 的条目会全部落到同一个空名字上）。
+ */
+export function railName(provider) {
+  const label = String(provider?.label ?? '').normalize('NFKC').trim();
+  return (label || String(provider?.id ?? ''))
+    .replace(/\s*\([^()]*\)$/, '').replace(/\s+国际站$/, '');
+}
+
+/**
+ * 地区档位：0 = 中国版/国内版，1 = 中性（无地区后缀），2 = 国际版/国际站。
+ * 只在 railName 归一后**同名**时用来把国内/中性版排在前面（见 compareRailNames）。
+ */
+export function railRegionRank(provider) {
+  const label = String(provider?.label ?? '');
+  if (/国际[版站]/.test(label)) return 2;
+  if (/[（(]\s*(中国版|国内版)\s*[)）]/.test(label)) return 0;
+  return 1;
+}
+
+/**
+ * 分组首键：
+ * - 汉字：查内置拼音首字母表（`rail-pinyin-table.js`，首读音）。**不能**拿
+ *   Collator 当边界：ICU 对同音字还有次级顺序，拿一个字当「某字母最小字」会把
+ *   他/她/它 归到 s、西/夕/希/吸 归到 w、鹅 归到 d……（真实缺陷）。
+ *   表外汉字（罕见字 / 扩展 B 及以后）回退到首字本身：归类稳定，但不是拼音序。
+ * - 数字开头：把**整段**前导数字当 key，配合 collator 的 numeric 让 2X 排在 10X 前。
+ * - 其余：取首个码点（Array.from 取，代理对不会被劈成半个）。
+ */
+export function railInitial(name) {
+  const normalized = String(name ?? '').normalize('NFKC').trim();
+  const first = Array.from(normalized)[0] || '';
+  if (!first) return '';
+  if (/\p{Script=Han}/u.test(first)) return railPinyinInitialOf(first) || first;
+  const digits = /^[0-9]+/.exec(normalized);
+  return digits ? digits[0] : first;
+}
+
+/**
+ * 侧栏排序的比较器（交给 Array.prototype.sort）：
+ * 1. 首键：拼音首字母 / 首个字符 / 整段前导数字；
+ * 2. 同首字母内按全名比较（railCollator：ICU zh pinyin 序，中文在拉丁字母前）；
+ * 3. 归一后同名时：中国版/国内版 → 中性 → 国际版/国际站；
+ * 4. 最后按 id（对注册表声明顺序不敏感 —— 同名站点不会因声明先后翻转）。
+ */
+export function compareRailNames(a, b) {
+  const left = railName(a);
+  const right = railName(b);
+  return railCollator.compare(railInitial(left), railInitial(right))
+    || railCollator.compare(left, right)
+    || railRegionRank(a) - railRegionRank(b)
+    || railCollator.compare(String(a?.id ?? ''), String(b?.id ?? ''));
+}
+
 /**
  * 按「已打开 / 已关闭」把供应商分成两组。
  *
- * - 组内**保持传入顺序**（即 `PROVIDERS` 的声明顺序），不做任何重排：用户对
- *   供应商的认知顺序是稳定的，每次刷新都按别的方式排序会让人找不到它。
+ * - 组内**保持传入顺序**，本函数自身不重排。侧栏调用方
+ *   {@link buildRailSections} 传入的是已经按显示名排好序的 `channels`；
+ *   单独调用本函数（测试/兼容）时输入顺序是什么输出就是什么。
  * - 状态缺失（`provider.status` 尚未返回、或该 provider 不在响应里）一律归入
  *   **已打开**：宁多勿少。若归入已关闭，一次请求失败就会让整列供应商看起来
  *   被关掉了，用户会以为数据丢了。
@@ -122,7 +237,6 @@ export function providerSwitchState(status) {
   if (status === undefined || status === null || typeof status !== 'object') {
     return { checked: true, disabled: true, reason: '状态尚未读取' };
   }
-  const total = typeof status.models?.total === 'number' ? status.models.total : 0;
   // ⚠️⚠️ **「已关闭」优先于「没有模型可关」**（Gitee issue IKP8OF，真实死锁）。
   //
   // 顺序不能反。`closed === true` 的供应商**必须永远可点开**，即使 `total === 0`：
@@ -159,13 +273,18 @@ export function providerSwitchState(status) {
       reason: `暂时无法核实：${status.verifyFailed}`,
     };
   }
-  if (total <= 0) {
-    return {
-      checked: true,
-      disabled: true,
-      reason: '该供应商没有可关闭的模型',
-    };
-  }
+  // ⚠️⚠️ **`models.total === 0` 仍然可点关闭**（2026-11-15 报障「豆包无法关闭」）。
+  //
+  // 旧判据「没有模型可关 ⇒ 禁用并提示『该供应商没有可关闭的模型』」的前提是
+  // 「服务端会拒绝这个动作」，而宿主侧 `provider.setEnabled(false)` **已经不再拒绝**
+  // 空目录（关闭 = 停用账号 + 落关闭意图，模型那条腿是空操作）。
+  //
+  // 这类渠道真实存在：`doubao` 是纯签到渠道（`channel: false`，无模型目录 /
+  // 适配器）⇒ `provider.status` 恒报 `models.total === 0`。若这里仍置灰，
+  // 用户**永远点不动**「关闭豆包」：账号停不掉、分组留在「已打开」，而 `reason`
+  // 还把他引向「模型」这个根本不存在的东西上。
+  //
+  // ⚠️ 判据顺序不变：`closed === true` 仍排在最前（IKP8OF：已关闭必须永远可点开）。
   return { checked: true, disabled: false, reason: null };
 }
 
@@ -196,21 +315,24 @@ export function summarizeProviderToggle(enabled, res) {
 }
 
 /**
- * 把「已打开」组按用户拖拽得到的自定义顺序排（纯函数）。
+ * 把一组供应商按用户拖拽得到的自定义顺序排（纯函数）。
  *
  * ## 口径（2026-10-06，用户需求「供应商开关支持拖动排序」）
  *
  * - `order` = 宿主持久化的最近一次拖拽提交顺序（数组含全部供应商 id）；
  *   `null` / 空数组 / 缺失 = 未自定义 → **完全保持传入顺序**，与不传一致；
- * - 已打开组：`order` 中出现且已打开的排前（按数组序），未出现的按传入
- *   （声明）顺序稳定补后 —— 数组里残留的已关闭 id 与未知 id 天然被跳过；
- * - 已关闭组**不经过本函数**：它恒按声明顺序沉底（见 {@link providerSwitchRows}），
- *   自定义排序不覆盖关闭组。
+ * - `order` 中出现过的排前（按数组序），未出现的按传入（声明）顺序稳定补后 ——
+ *   数组里属于另一组的 id 与未知 id 天然被跳过；
+ * - ⚠️ 2026-10-06 的口径原是「已关闭组**不经过本函数**、恒按声明顺序沉底」，
+ *   2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」覆盖：
+ *   现在「供应商开关」弹窗的已打开、已关闭两组都调用本函数（见
+ *   {@link providerSwitchRows}），`order` 为空时才回落到声明顺序。
+ * - 侧栏独立使用 {@link buildRailSections} 按名称分组排列。
  *
  * ⚠️ 排序必须**稳定**：`Array.prototype.sort` 自 ES2019 起规范保证稳定，
  * 两个都未定位的条目保持声明相对顺序 —— 依赖该保证，勿换成非稳定排序。
  *
- * @param {Array<{ id: string }>} openProviders 已打开组的供应商（传入顺序即声明顺序）
+ * @param {Array<{ id: string }>} openProviders 待排的供应商（传入顺序即声明顺序）
  * @param {string[] | null | undefined} order 宿主持久化的自定义顺序
  * @returns {Array<object>} 排序后的新数组（不修改入参）
  */
@@ -463,6 +585,34 @@ export function nextProviderOrderAfterGroupDrop(
 }
 
 /**
+ * @deprecated 兼容旧客户端的已关闭组手动排序逻辑。当前侧栏只用 {@link buildRailSections}。
+ *
+ * ## 双态（2026-12-09，opt-in）
+ *
+ * - 开关关闭（缺省）：**原样返回**入参数组（同一引用）—— 与 2026-10-06 的
+ *   「已关闭组恒按声明顺序沉底」逐字节一致，自定义顺序完全不参与；
+ * - 开关打开：按 {@link sortOpenProvidersByOrder} 排（`order` 为空时自动回落
+ *   声明顺序），与「供应商开关」弹窗的口径一致。
+ *
+ * ⚠️ 返回**同一引用**而非拷贝是刻意的：缺省态必须与升级前逐字节相同，
+ * 连数组身份都不该变 —— 渲染只读不写，拷贝不会更安全，只会掩盖
+ * 「开关其实没生效」这类接线错误。
+ *
+ * ⚠️ 「供应商开关」弹窗**不经过本函数**：弹窗侧自 2026-10-26 起无条件跟随
+ * `order`（见 {@link providerSwitchRows}），本开关只管 rail。
+ *
+ * @param {Array<{ id: string }>} closed 已关闭组的供应商（传入顺序即声明顺序）
+ * @param {string[] | null | undefined} order 宿主持久化的自定义顺序
+ * @param {string[] | null | undefined} [declaredOrder] 注册表声明顺序（补位用）
+ * @param {boolean} followsOrder 开关是否打开（缺省 / 脏值一律按关闭处理）
+ * @returns {Array<object>} 关闭时**就是** `closed` 本身
+ */
+export function closedProviderGroupRows(closed, order, declaredOrder, followsOrder) {
+  if (followsOrder !== true) return closed;
+  return sortOpenProvidersByOrder(closed, order, declaredOrder);
+}
+
+/**
  * 「供应商开关」弹窗的行数据：已打开在前、已关闭在后，每行自带开关呈现状态。
  *
  * ## 为什么单独抽出来
@@ -475,13 +625,15 @@ export function nextProviderOrderAfterGroupDrop(
  *
  * - **分组直接复用 {@link groupProviders}**：与左侧 rail 用的是同一份
  *   判据，两处不可能出现「左侧说它关了、弹窗里它还是开的」。
- *   ⚠️ 组内顺序有例外：传入 `order`（宿主持久化的自定义顺序）时，**已打开**
- *   组按 {@link sortOpenProvidersByOrder} 重排，**已关闭**组仍按声明顺序
- *   沉底 —— 这是 2026-10-06 用户明确的需求口径：「关闭的供应商仍按默认排序
- *   显示在最下面，这个逻辑不变」。
- * - **勾选态与禁用态直接复用 {@link providerSwitchState}**：包括那条容易漏的
- *   「`models.total === 0` ⇒ 禁用并给出原因」—— 没有模型可关时服务端会拒绝
- *   关闭动作，让用户点得动只会得到一句错误提示。
+ *   ⚠️ 组内顺序：传入 `order`（宿主持久化的自定义顺序）时，**两组都**按
+ *   {@link sortOpenProvidersByOrder} 重排；`order` 为空才回落到声明顺序。
+ *   2026-10-06 的口径原是「关闭的供应商仍按默认排序显示在最下面，这个逻辑
+ *   不变」，2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」
+ *   覆盖 —— 本弹窗**无条件**跟随，不受 rail 侧 opt-in 开关
+ *   `closedProviderFollowsOrder` 影响。
+ * - **勾选态与禁用态直接复用 {@link providerSwitchState}**：包括「`closed === true`
+ *   ⇒ 永远可点开」与「`models.total === 0` ⇒ 仍可点关闭」（2026-11-15
+ *   「豆包无法关闭」：空目录渠道靠**关闭意图**腿成立，宿主不再拒绝）。
  * - **计数原样带出，不在这里格式化**：文案属于渲染层，判据属于本模块。
  *   拿不到状态时给 `null` 而不是 `{total:0}` —— 二者含义不同：
  *   「不知道」与「确实是 0 个」在界面上必须区别对待（前者显示 `—`）。

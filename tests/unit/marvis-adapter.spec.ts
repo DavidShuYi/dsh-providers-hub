@@ -9,6 +9,7 @@ import { MarvisAdapter, marvisRetryAfterMs } from '../../src/marvis-adapter.js'
 import { MARVIS, MARVIS_FALLBACK_MODELS } from '../../src/marvis-product.js'
 import type { AccountPool } from '../../src/account-pool.js'
 import type { MarvisCredential } from '../../src/marvis.js'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
 const CREDENTIAL: MarvisCredential = {
   access_token: 'mv-test-access-token',
@@ -17,6 +18,9 @@ const CREDENTIAL: MarvisCredential = {
   guid: 'fedcba9876543210fedcba9876543210',
   login_type: '1',
 }
+
+/** 形状合法的手写 qimei36（非抓包值），单测注入以避免联网申请。 */
+const QIMEI = '00112233445566778899aabb3000deadbeef'
 
 /** 一个「有已登录账号」的账号池替身（只实现门控与黑名单两个消费点）。 */
 function makePool(
@@ -35,15 +39,26 @@ function makeAdapter(options: {
   markLimited?: (slotId: string, modelId: string, resetAtMs: number) => void
   warn?: (message: string) => void
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
+  /** 记录 `slots()` 的入参（断言 sessionId 有没有透传下来）。 */
+  slotsCalls?: Array<{ modelId?: string; sessionId?: string }>
+  /** `null` = 不注入（走真实 `freshQimei36()` 路径，用于测 qimei 失败）。 */
+  qimei36?: ((signal?: AbortSignal) => Promise<string>) | null
 } = {}): MarvisAdapter {
   const slots = options.slots ?? [{ id: 'marvis-a1', credential: CREDENTIAL }]
+  const qimei36 = options.qimei36 === undefined
+    ? async () => QIMEI
+    : options.qimei36
   return new MarvisAdapter({
     product: MARVIS,
     accountPool: options.pool ?? makePool(),
-    slots: async () => slots,
+    slots: async (modelId?: string, sessionId?: string) => {
+      options.slotsCalls?.push({ modelId, sessionId })
+      return slots
+    },
     ...(options.markLimited === undefined ? {} : { markLimited: options.markLimited }),
     ...(options.warn === undefined ? {} : { warn: options.warn }),
     ...(options.readImage === undefined ? {} : { readImage: options.readImage }),
+    ...(qimei36 === null ? {} : { qimei36 }),
   })
 }
 
@@ -60,7 +75,7 @@ function sseBody(text: string): string {
   ].join('\n')
 }
 
-async function collect(adapter: MarvisAdapter, model = 'main-auto'): Promise<string> {
+async function collect(adapter: MarvisAdapter, model = 'deepseek-v4-pro-external'): Promise<string> {
   const chunks: string[] = []
   for await (const chunk of adapter.stream({
     model,
@@ -71,30 +86,60 @@ async function collect(adapter: MarvisAdapter, model = 'main-auto'): Promise<str
   return chunks.join('')
 }
 
-describe('★ 目录：只有 main-auto，且由共享骨架门控', () => {
-  it('★ 有账号 ⇒ 一条 main-auto，名字是美化名，声明 1M 上下文与图片能力', async () => {
-    const listed = await makeAdapter().listModels(MARVIS.id)
-    expect(listed).toHaveLength(1)
-    const [entry] = listed as Array<{
+describe('★ 目录：与插件一致的 11 个模型，且由共享骨架门控', () => {
+  const IDS = [
+    'deepseek-v4.1-flash-external',
+    'deepseek-v4-pro-external',
+    'deepseek-v4.1-flash-official',
+    'hy3-preview-agent-real',
+    'hunyuan-turbos-vision',
+    'venus-vision-llm',
+    'main-auto',
+    'file-auto',
+    'computer-auto',
+    'browser-auto',
+    'app-auto',
+  ]
+
+  it('★ 有账号 ⇒ 11 个模型，名 = 槽位 id，上下文/图片/思考档位正确', async () => {
+    const listed = await makeAdapter().listModels(MARVIS.id) as unknown as Array<{
       id: string
       name: string
       inputModalities?: readonly string[]
       contextWindow?: number
+      reasoning?: { efforts: readonly { id: string; name: string }[] }
     }>
-    expect(entry.id).toBe('main-auto')
-    expect(entry.name).toBe('DeepSeek V4.1 Flash')
-    // 宿主 `listModels` 会剥掉 contextWindow，但适配器必须交出去（网关走它）。
-    expect(entry.contextWindow).toBe(1_000_000)
-    expect(entry.inputModalities).toEqual(['text', 'image'])
-    // 刻意不声明档位（思考默认开、关不掉）。
-    expect((entry as { reasoning?: unknown }).reasoning).toBeUndefined()
+    expect(listed.map((e) => e.id)).toEqual(IDS)
+    const pro = listed.find((e) => e.id === 'deepseek-v4-pro-external')!
+    expect(pro.name).toBe('deepseek-v4-pro-external')
+    expect(pro.contextWindow).toBe(1_000_000)
+    expect(pro.inputModalities).toEqual(['text', 'image'])
+    const vision = listed.find((e) => e.id === 'hunyuan-turbos-vision')!
+    expect(vision.contextWindow).toBe(32_000)
+    expect(listed.find((e) => e.id === 'venus-vision-llm')?.contextWindow).toBe(200_000)
   })
 
-  it('★★ 关闭该模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
-    const listed = await makeAdapter({ pool: makePool({ disabled: ['main-auto'] }) }).listModels(
+  it('★★ 逐模型 listModels → resolveModel 的思考档位双向断言（10 个有档位、hunyuan 无）', async () => {
+    const adapter = makeAdapter()
+    const listed = await adapter.listModels(MARVIS.id)
+    expect(listed).toHaveLength(MARVIS_FALLBACK_MODELS.length)
+    for (const model of listed) {
+      const resolved = await adapter.resolveModel(MARVIS.id, model.id)
+      if (model.id === 'hunyuan-turbos-vision') {
+        expect(resolved.reasoning).toBeUndefined()
+      } else {
+        expect(resolved.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+        expect(resolved.reasoning?.efforts.map((e) => e.name)).toEqual(['Low', 'High', 'Max'])
+      }
+    }
+  })
+
+  it('★★ 关闭某模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
+    const listed = await makeAdapter({ pool: makePool({ disabled: ['deepseek-v4-pro-external'] }) }).listModels(
       MARVIS.id,
     )
-    expect(listed).toEqual([])
+    expect(listed).toHaveLength(10)
+    expect(listed.some((m) => m.id === 'deepseek-v4-pro-external')).toBe(false)
   })
 
   it('★★ 关闭整个供应商 ⇒ listModels 恒空', async () => {
@@ -108,34 +153,36 @@ describe('★ 目录：只有 main-auto，且由共享骨架门控', () => {
   it('★ listAllModels 必须同步（jet-hub-rpc 会 [...all]）', () => {
     const all = makeAdapter().listAllModels?.()
     expect(Array.isArray(all)).toBe(true)
-    expect(all?.map((m) => m.id)).toEqual(['main-auto'])
+    expect(all?.map((m) => m.id)).toEqual(IDS)
   })
 
-  it('★ 兜底表只有一条（防止有人顺手加回别的槽位）', () => {
-    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(['main-auto'])
+  it('★ 兜底表与插件列表一致', () => {
+    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(IDS)
   })
 })
 
 describe('★ 模型 id 归一', () => {
-  it('★ 数组下标 "0" 与真实模型 id 都归一成槽位 id', async () => {
+  it('★★ 大小写不敏感的模型 id 归一，并带 reasoning.efforts', async () => {
     const adapter = makeAdapter()
-    expect((await adapter.resolveModel(MARVIS.id, '0')).id).toBe('main-auto')
-    expect((await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')).id).toBe(
-      'main-auto',
-    )
+    const pro = await adapter.resolveModel(MARVIS.id, 'DeepSeek-V4-Pro-External')
+    expect(pro.id).toBe('deepseek-v4-pro-external')
+    expect(pro.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+    const vision = await adapter.resolveModel(MARVIS.id, 'hunyuan-turbos-vision')
+    expect(vision.reasoning).toBeUndefined()
   })
 
   /**
-   * ⚠️ 2026-11-10 对抗性审计 I6：`MAIN-AUTO` 原样透传会目录未命中 ⇒ 静默退化
+   * ⚠️ 2026-11-10 对抗性审计 I6：`DEEPSEEK-V4-PRO-EXTERNAL` 原样透传会目录未命中 ⇒ 静默退化
    * 成「未知模型」（text-only / 无上下文 / 无图片），且**不报错**。
    */
   it('★★ 大小写变体同样归一（否则静默退化成未知模型）', async () => {
     const adapter = makeAdapter()
-    const upper = await adapter.resolveModel(MARVIS.id, 'MAIN-AUTO')
-    expect(upper.id).toBe('main-auto')
-    expect(upper.name).toBe('DeepSeek V4.1 Flash')
+    const upper = await adapter.resolveModel(MARVIS.id, 'DEEPSEEK-V4-PRO-EXTERNAL')
+    expect(upper.id).toBe('deepseek-v4-pro-external')
+    expect(upper.name).toBe('deepseek-v4-pro-external')
     expect(upper.context).toEqual({ contextWindow: 1_000_000 })
     expect(upper.inputModalities).toEqual(['text', 'image'])
+    expect(upper.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
   })
 
   it('★ 未知 id 原样保留（静默替换成别的模型比报错更糟）', async () => {
@@ -144,6 +191,17 @@ describe('★ 模型 id 归一', () => {
     expect(resolved.name).toBe('gpt-5.4')
     expect(resolved.inputModalities).toEqual(['text'])
     expect(resolved.context).toBeUndefined()
+  })
+
+  it('★★ 适配器级 legacy alias 回归：\'0\' / 真实模型 id 经 resolveModel 归一（不只纯函数层）', async () => {
+    const adapter = makeAdapter()
+    const zero = await adapter.resolveModel(MARVIS.id, '0')
+    expect(zero.id).toBe('deepseek-v4-pro-external')
+    expect(zero.name).toBe('deepseek-v4-pro-external')
+    expect(zero.context).toEqual({ contextWindow: 1_000_000 })
+    const real = await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')
+    expect(real.id).toBe('deepseek-v4-pro-external')
+    expect(real.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
   })
 })
 
@@ -184,7 +242,233 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
     expect(message).toContain('text/html')
   })
 
-  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 带 include_usage', async () => {
+  it('★★★ system 里的腾讯系风控指纹必须被改写（IKJNA1 同一份表，2026-11-15 起 marvis 也登记）', async () => {
+    // ⚠️ 这是**行为级**守卫：纯函数用例只证明 `rewriteTencentContentFingerprints` 对
+    //    `'marvis'` 生效，不证明 adapter 真的调了它 —— 把这一行摘掉，纯函数用例仍全绿。
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    // 直接吃 stream：`collect` 不带 system，这里要的就是带 system 的那条路径。
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      system: 'Main branch (you will usually use this for PRs)',
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      system?: string
+      messages: Array<{ role: string; content: unknown }>
+    }
+    // GitHub #97：顶层 `system` 会被上游静默忽略 ⇒ 必须折进 `messages[]`，
+    // 且改写要作用在**折进去的那一份**上（两个位置共用一个函数）。
+    expect(Object.hasOwn(payload, 'system'), '顶层不许再有 system').toBe(false)
+    expect(payload.messages[0]).toEqual({ role: 'system', content: 'Main branch (PRs usually go here)' })
+  })
+
+  it('★★★ messages 里的 system 那条也必须改写（只改顶层 system 时 403 4100406）', async () => {
+    // 2026-11-15 真机实测（Gitee issue IKVF8Z 同型）：同一份身份句
+    //   · 只在顶层 `system` ⇒ 200（上一个用例覆盖）
+    //   · 出现在 `messages[]` 的 system 消息里 ⇒ **403 `{"code":4100406,"msg":"非法请求"}`**
+    // 故这条是**行为级**守卫：摘掉 `streamVia` 里那句 `.map(rewriteMarvisSystemMessage)`
+    // 本用例立刻变红，而只断言顶层 `system` 的用例仍全绿（那正是漏掉它的形态）。
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [
+        { role: 'system', content: 'You are an AI agent powered by DeepSeek Harness.' },
+        { role: 'user', content: 'hi' },
+      ],
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      messages: readonly { role: string; content: unknown }[]
+    }
+    const system = payload.messages.find((message) => message.role === 'system')
+    expect(system).toBeDefined()
+    // ⚠️ **三级链**，断言必须写成最终产物（Gitee IKVRNK）：
+    //   ① 共用登记表把 DSH 身份句换成「官方同形措辞」
+    //      `You are an AI coding assistant, powered by a large language model.`；
+    //   ② 那句在 marvis 网关**也被拉黑了**（403/4100406，2026-11-16 实发）
+    //      ⇒ 过 `rewriteMarvisBlockedIdentities` 换成实测放行的措辞；
+    //   ③ 兜底正则此时已是 no-op。
+    // ⇒ 只断言 ① 的产物就是**把被拦文本钉成了期望**（本文件此前正是如此）。
+    // 「只换身份句本体」⇒ 原文 `, powered by a large language model.` 必须原样留下
+    // （真机实测该形态 200；整句替换会把这半句删掉 = 内容损失）。
+    expect(system?.content).toBe(
+      'You are an AI agent for coding work, powered by a large language model.',
+    )
+    expect(String(system?.content)).not.toContain('DeepSeek Harness')
+    // ★★★ 反向判据：产物里**不得**再出现被拦的两种措辞 —— 上游随时可能再登记，
+    // 但「自己别主动写禁词」这一条不依赖上游。
+    expect(String(system?.content)).not.toContain('AI coding assistant')
+    expect(String(system?.content)).not.toContain('Claude Code')
+  })
+
+  it('★★ 表未登记的中文句式也被兜底清掉（上游漂移容忍）', async () => {
+    // 证据：`你是一个由 DeepSeek Harness 驱动的 AI 智能体。` 实测同样 403/4100406，
+    // 而登记表只有英文句式 ⇒ 兜底那条不该被当成多余代码删掉。
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [
+        { role: 'system', content: '你是一个由 DeepSeek Harness 驱动的 AI 智能体。' },
+        { role: 'user', content: 'hi' },
+      ],
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      messages: readonly { role: string; content: unknown }[]
+    }
+    expect(payload.messages[0]?.content).toBe('你是一个由 DSH 驱动的 AI 智能体。')
+  })
+
+  it('★★ user 正文里的同一句不得被改（只改 system，别篡改历史证据）', async () => {
+    const sentence = '我从一条报错里看到: You are an AI agent powered by DeepSeek Harness'
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: sentence }],
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      messages: readonly { role: string; content: unknown }[]
+    }
+    expect(payload.messages[0]?.content).toBe(sentence)
+  })
+
+  it('★★★ 兜底正则必须大小写不敏感 + 吞空白（否则小写/跨行变体仍 403）', async () => {
+    // 对抗审计 P2-1（真发实测）：这三格**上游都 403** `4100406`，而当前实现靠
+    // `/DeepSeek\s+Harness/gi` 的 `gi` 与 `\s+` 才挡住 —— 两个都零用例。
+    // 把 `gi` 改 `g`、`\s+` 改空格，27 条全绿（无牙），所以这三格必须单独钉住。
+    const variants = [
+      'you are an ai agent powered by deepseek  harness.', // 全小写 + 双空格
+      'You are an AI agent powered by DeepSeek\nHarness.', // 跨行
+      'You are an AI agent powered by DeepSeek\t\tHarness.', // 制表符
+    ]
+    for (const sentence of variants) {
+      const fetchMock = vi.fn(
+        async (_url: string, _init: RequestInit) =>
+          new Response(sseBody('ok'), {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      for await (const _chunk of makeAdapter().stream({
+        model: 'deepseek-v4-pro-external',
+        messages: [
+          { role: 'system', content: sentence },
+          { role: 'user', content: 'hi' },
+        ],
+      } as never)) {
+        // drain
+      }
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+      const payload = JSON.parse(init.body as string) as {
+        messages: readonly { role: string; content: unknown }[]
+      }
+      const wire = String(payload.messages.find((message) => message.role === 'system')?.content ?? '')
+      expect(wire, `变体未被清洗：${JSON.stringify(sentence)}`).not.toMatch(/deepseek\s+harness/i)
+    }
+  })
+
+  it('★★ 顶层 system 与 messages[] 的 system 必须走同一个函数（中文句在顶层也要被兜底清掉）', async () => {
+    // 正向审计 P2-1：顶层此前只过登记表、没有兜底正则；而登记表对中文句**原样返回**
+    // ⇒ 中文身份句放在顶层时不会被清洗（与「两个位置都要改」自相矛盾）。
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      system: '你是一个由 DeepSeek Harness 驱动的 AI 智能体。',
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      system?: string
+      messages: Array<{ role: string; content: unknown }>
+    }
+    expect(Object.hasOwn(payload, 'system'), '顶层不许再有 system').toBe(false)
+    expect(payload.messages[0]).toEqual({
+      role: 'system',
+      content: '你是一个由 DSH 驱动的 AI 智能体。',
+    })
+  })
+
+  it('★★ 多条 system / system 在 user 之后，每一条都要改（不是只改第 0 条）', async () => {
+    // 对抗审计 P2-3：把改写限定成 `index === 0` 时 27 条全绿（无牙）。
+    const first = 'You are an AI agent powered by DeepSeek Harness.'
+    const second = '你是一个由 DeepSeek Harness 驱动的 AI 智能体。'
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: first },
+        { role: 'system', content: second },
+      ],
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(init.body as string) as {
+      messages: readonly { role: string; content: unknown }[]
+    }
+    const systems = payload.messages.filter((message) => message.role === 'system').map((m) => String(m.content))
+    expect(systems).toHaveLength(2)
+    for (const text of systems) expect(text).not.toMatch(/deepseek\s+harness/i)
+    expect(systems[1]).toBe('你是一个由 DSH 驱动的 AI 智能体。')
+  })
+
+  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 不带 stream_options', async () => {
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(sseBody('ok'), {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8' },
@@ -206,9 +490,9 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
       stream: boolean
       stream_options?: { include_usage?: boolean }
     }
-    expect(payload.model).toBe('main-auto')
+    expect(payload.model).toBe('deepseek-v4-pro-external')
     expect(payload.stream).toBe(true)
-    expect(payload.stream_options?.include_usage).toBe(true)
+    expect(payload.stream_options).toBeUndefined()
   })
 })
 
@@ -225,6 +509,76 @@ describe('★ 错误分类与槽轮换', () => {
       code = (error as { code?: string }).code
     }
     expect(code).toBe('MISSING_CREDENTIAL')
+  })
+
+  it('★★★ qimei36 申请失败 ⇒ 不按账号轮换（只申请一次、直接 TRANSPORT）', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(String(url)).toContain('snowflake.qq.com')
+      return new Response('gateway down', { status: 502 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = makeAdapter({
+      qimei36: null,
+      slots: [
+        { id: 'marvis-a1', credential: CREDENTIAL },
+        { id: 'marvis-a2', credential: CREDENTIAL },
+      ],
+    })
+    let code: string | undefined
+    let message = ''
+    try {
+      await collect(adapter)
+    } catch (error) {
+      code = (error as { code?: string }).code
+      message = (error as Error).message
+    }
+    expect(code).toBe('TRANSPORT')
+    expect(message).toContain('QIMEI')
+    // 不换号、不重试：只发了一次 qimei 申请请求
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('★★ 取消信号透传给 qimei36 申请（取消后不再白等 8s）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(sseBody('ok'), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })))
+    const controller = new AbortController()
+    const seen: Array<AbortSignal | undefined> = []
+    const adapter = makeAdapter({
+      qimei36: async (signal) => {
+        seen.push(signal)
+        return QIMEI
+      },
+    })
+    for await (const chunk of adapter.stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      signal: controller.signal,
+    } as never)) void chunk
+    expect(seen[0]).toBe(controller.signal)
+  })
+
+  it('★★ 推理路径必须把 options.sessionId 透传给 slots()（会话亲和的唯一输入）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(sseBody('ok'), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })))
+    const slotsCalls: Array<{ modelId?: string; sessionId?: string }> = []
+    const adapter = makeAdapter({ slotsCalls })
+    for await (const chunk of adapter.stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      sessionId: 'session-abc',
+    } as never)) void chunk
+    // 目录路径刻意不传（slots 只该被推理路径调用一次）。
+    expect(slotsCalls).toEqual([{ modelId: 'deepseek-v4-pro-external', sessionId: 'session-abc' }])
+  })
+
+  it('★★ 目录路径不得传 sessionId（目录与排序无关，传了会让缓存键漂移）', async () => {
+    const slotsCalls: Array<{ modelId?: string; sessionId?: string }> = []
+    await makeAdapter({ slotsCalls }).listModels(MARVIS.id)
+    expect(slotsCalls).toEqual([{ modelId: undefined, sessionId: undefined }])
   })
 
   it('★★ 4100403（HTTP 401）⇒ AUTH，且不写限流标记', async () => {
@@ -272,6 +626,87 @@ describe('★ 错误分类与槽轮换', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  it('★★ 3000101（上游瞬时参数抖动）⇒ 换下一个号重发，成功后不写限流标记', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ code: 3000101, msg: 'invalid parameter' }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      ))
+      .mockResolvedValueOnce(new Response(sseBody('第二个号救了这一轮'), {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const markLimited = vi.fn()
+    const warn = vi.fn()
+    const text = await collect(
+      makeAdapter({
+        slots: [
+          { id: 'marvis-a1', credential: CREDENTIAL },
+          { id: 'marvis-a2', credential: CREDENTIAL },
+        ],
+        markLimited,
+        warn,
+      }),
+    )
+    expect(text).toBe('第二个号救了这一轮')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // 它不是账号态：绝不能给账号写冷却标记（否则会殃及整个池）。
+    expect(markLimited).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(1)
+  })
+
+  it('★★ 所有号都回 3000101 ⇒ BAD_REQUEST（不是「额度已用尽」）', async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ code: 3000101, msg: 'invalid parameter' }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    let code: string | undefined
+    let message = ''
+    try {
+      await collect(
+        makeAdapter({
+          slots: [
+            { id: 'marvis-a1', credential: CREDENTIAL },
+            { id: 'marvis-a2', credential: CREDENTIAL },
+          ],
+        }),
+      )
+    } catch (error) {
+      code = (error as { code?: string }).code
+      message = (error as Error).message
+    }
+    // 全池都试过了才判死，且**保留原文**：用户要知道是上游参数错误，不是没额度。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(code).toBe('BAD_REQUEST')
+    expect(message).toContain('invalid parameter')
+  })
+
+  it('★★ 无业务码的普通 400 ⇒ 仍然不换号（只打一次请求）', async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ code: 1234567, msg: 'bad field' }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    let code: string | undefined
+    try {
+      await collect(
+        makeAdapter({
+          slots: [
+            { id: 'marvis-a1', credential: CREDENTIAL },
+            { id: 'marvis-a2', credential: CREDENTIAL },
+          ],
+        }),
+      )
+    } catch (error) {
+      code = (error as { code?: string }).code
+    }
+    expect(code).toBe('BAD_REQUEST')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('★★ 429 限流 ⇒ 换下一个账号，并给前一个写冷却标记', async () => {
     const fetchMock = vi
       .fn()
@@ -299,7 +734,7 @@ describe('★ 错误分类与槽轮换', () => {
     expect(markLimited).toHaveBeenCalledTimes(1)
     const [slotId, modelId] = markLimited.mock.calls[0] as unknown as [string, string]
     expect(slotId).toBe('marvis-a1')
-    expect(modelId).toBe('main-auto')
+    expect(modelId).toBe('deepseek-v4-pro-external')
   })
 
   it('★★ 402 额度耗尽 ⇒ **换号 + 写冷却标记**（回归：曾与「槽位耗尽」共用 QUOTA_EXCEEDED，被提前短路）', async () => {
@@ -376,9 +811,9 @@ describe('★ 错误分类与槽轮换', () => {
     //    用例会变成测 SSE 解析器而不是测轮换循环的 `delivered` 闸门。
     const calls: string[] = []
     class ThrowingAdapter extends MarvisAdapter {
-      protected override async *streamVia(): AsyncIterable<never> {
+      protected override async *streamVia(): AsyncIterable<StreamChunk> {
         calls.push('a1')
-        yield { type: 'text-delta', text: '前半段' }
+        yield { type: 'text-delta', index: 0, text: '前半段' }
         throw Object.assign(new Error('socket hang up'), { code: 'TRANSPORT' })
       }
     }
@@ -394,7 +829,7 @@ describe('★ 错误分类与槽轮换', () => {
     let failed = false
     try {
       for await (const chunk of adapter.stream({
-        model: 'main-auto',
+        model: 'deepseek-v4-pro-external',
         messages: [{ role: 'user', content: 'hi' }],
       } as never)) {
         if (chunk.type === 'text-delta') seen.push(chunk.text)
@@ -450,7 +885,7 @@ describe('★ 错误分类与槽轮换', () => {
           { id: 'marvis-a2', credential: CREDENTIAL },
         ],
       }).stream({
-        model: 'main-auto',
+        model: 'deepseek-v4-pro-external',
         messages: [{ role: 'user', content: 'hi' }],
         signal: controller.signal,
       } as never)) {
@@ -473,5 +908,77 @@ describe('★ 额度冷却到次日 UTC+8 零点（不是 +24h）', () => {
 
   it('★ 服务端给了 retry-after 就优先用它', () => {
     expect(marvisRetryAfterMs('rate_limit', 5_000, 3)).toBe(5_000)
+  })
+})
+
+/**
+ * ★★★ IKVL6C 的**接线层**守卫：判据必须打在 wire 上，不能只打在纯函数上。
+ *
+ * 背景：`tests/unit/marvis-messages.spec.ts` 那 12 条只证明 `buildMarvisPayload`
+ * 的形状正确；而 2026-11-16 的双审计实测（变异 M15）证明 —— **把
+ * `src/marvis-adapter.ts` 里 `streamVia` 传给 `buildMarvisPayload` 的 `tools`
+ * 那一行摘掉，42 条全绿**。也就是说纯函数那一层守不住「adapter 到底有没有把
+ * `options.tools` 交下去」。
+ *
+ * 这两条把判据搬到 `fetch` 的请求体上：读真实发出的 body，断言 `tools` 键在/不在。
+ *
+ * ⚠️ **更正（2026-11-16 对抗审计 A4，我原先把这里有写错）**：原文写「摘掉 adapter 的
+ * 传参 ⇒ **第一条**红」是**假的**。实测摘掉 `src/marvis-adapter.ts` 的
+ * `tools: options.tools,` 只让**第二条**（有工具那一轮）红 —— 第一条
+ * （`bodyOf({})` / `bodyOf({tools: []})`）**全绿**，因为「不传」与「传了但为空」
+ * 在 wire 上都等于「没有 `tools` 键」。
+ * ⇒ **第一条对这个 adapter 缺陷零判别力**，它守的是 payload 层的门控；
+ * 第二条才是 adapter 传参的守卫。两条各守一层，别指望任一条单独够用。
+ */
+describe('★★★ 工具键的接线层守卫（IKVL6C：判据必须打在 wire 上）', () => {
+  // ⚠️ 必须自己收 stub（对抗审计 A7）：`vitest.config.ts` 没开
+  // `unstubGlobals: true`、`tests/setup-isolation.ts` 也没做，而本 describe 用
+  // `vi.stubGlobal('fetch', …)` ⇒ 不清理就会把 stub 漏给后续 describe
+  // （当前它是文件最后一个，暂不咬人；追加用例即污染）。
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  async function bodyOf(options: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(sseBody('ok'), {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    for await (const _chunk of makeAdapter().stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      ...options,
+    } as never)) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    return JSON.parse(init.body as string) as Record<string, unknown>
+  }
+
+  // ⚠️ 这一条是**整链**守卫（options → adapter → buildMarvisPayload → wire），
+  //    不是 adapter 层守卫：`tools` 的空值门控只在 `buildMarvisPayload` 一处，
+  //    adapter 只做原样透传 ⇒ 本用例对 adapter 层零判别力（正向审计 P2-2）。
+  //    它仍然承重：adapter 那条 `tools: options.tools` 若被删掉，
+  //    「有工具时必须带」那条会红。
+  it('★★★ 没有工具的那一轮，wire 上必须**没有** `tools` 键（整链守卫）', async () => {
+    const body = await bodyOf({})
+    expect(Object.hasOwn(body, 'tools')).toBe(false)
+    // 再核一遍「空数组」那一格：显式传 [] 也必须等价于「不带」。
+    const bodyEmpty = await bodyOf({ tools: [] })
+    expect(Object.hasOwn(bodyEmpty, 'tools')).toBe(false)
+  })
+
+  it('★★★ 有工具的那一轮，wire 上必须带 `tools`，且外层是 `type/function` 包装', async () => {
+    const body = await bodyOf({
+      tools: [{ name: 'read_file', description: '读一个文件', parameters: { type: 'object' } }],
+    })
+    expect(Array.isArray(body.tools)).toBe(true)
+    const first = (body.tools as unknown[])[0] as { type?: unknown; function?: { name?: unknown } }
+    expect(first.type).toBe('function')
+    expect(first.function?.name).toBe('read_file')
   })
 })

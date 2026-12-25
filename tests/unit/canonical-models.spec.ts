@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { buildVirtualModels } from '../../src/aggregate-catalog.js'
 import {
   EXCLUDED_ALIASES,
   canonicalDisplayName,
@@ -9,14 +10,13 @@ import {
 } from '../../src/canonical-models.js'
 
 describe('normalizeModelKey：命名空间与前缀', () => {
-  it('剥 cline 的命名空间前缀，保留末段', () => {
-    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
+  // ⚠️ 2026-12-24 用户定案推翻旧行为：免费与付费**必须分池**（互不顶替），
+  //    因此 `cline-free/x` 与 `x:free` 不再剥成付费键，而是保留/归一到 `-free` 独立键。
+  it('免费命名空间与 `:free` 归一到 `-free` 独立键，不混入付费键', () => {
+    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash-free')
     expect(normalizeModelKey('deepseek/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
     expect(normalizeModelKey('cline-pass/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
-  })
-
-  it('去 `:free` 后缀', () => {
-    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6')
+    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6-free')
   })
 
   it('剥 raccoon 的 `sn-` 前缀', () => {
@@ -159,24 +159,32 @@ describe('主通道声明（T4：qoder 的 id 是内部代号）', () => {
   })
 
   /**
-   * ⚠️ 腾讯 Marvis（2026-11-09）：`main-auto` 是**服务端自动路由槽位** ——
-   * 实测它落到 `deepseek-v4-1-flash-261017`，而 `app-auto` 落到另一个模型
-   * （`deepseek-v4-flash-202605`）⇒ id 本身**不携带模型身份**，且会随上游路由
-   * 策略变化。真名只在展示名里（`DeepSeek V4.1 Flash`）⇒ 必须走 name 通道，
-   * 与 qoder / accio 同因。
+   * ⚠️ 腾讯 Marvis（2026-11-09）：`deepseek-v4-pro-external` 是**服务端自动路由槽位** ——
+   * id 本身**不携带模型身份**，且会随上游路由策略变化。2026-12-23 起展示名 = 槽位 id。
+   * 二轮审查指出：按 2026-11-14 旧探针把 `deepseek-v4-pro-external` / `main-auto`
+   * 显式映射到 `deepseek-v4-1-flash` 与 magpie 新目录命名相悖 ⇒ 已撤回显式映射，
+   * 11 个槽位各自独立（后续要归并必须先逐槽实测 `response.model`）。
    */
-  it('★ marvis 走 name 通道（main-auto 是自动路由槽位，id 不携带模型身份）', () => {
+  it('★ marvis 走 name 通道（deepseek-v4-pro-external 是自动路由槽位，id 不携带模型身份）', () => {
     expect(channelOf('marvis')).toBe('name')
   })
 
-  it('★ 回归：marvis 的 main-auto 与 codearts 的 deepseek-v4.1-flash 归到同一个键', () => {
-    // ⚠️ 判据是「**跨渠道同键**」，不是「字符串相等」—— 后者是近同义反复。
-    //    展示名逐字相同（`DeepSeek V4.1 Flash`）⇒ 两边归一化后必须同一个键，
-    //    否则聚合里会出现两个「DeepSeek V4.1 Flash」，用户按名字根本分不出。
-    const marvisKey = canonicalKeyFor('marvis', 'main-auto', 'DeepSeek V4.1 Flash')?.key
+  it('★ marvis 不登记显式映射：11 个槽位各自独立（二轮审查撤回了旧 pro/main-auto → flash 映射）', () => {
     const codeartsKey = canonicalKeyFor('codearts', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key
-    expect(marvisKey).toBeDefined()
-    expect(marvisKey).toBe(codeartsKey)
+    const pro = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'deepseek-v4-pro-external')
+    expect(pro?.key).toBe('deepseek-v4-pro-external')
+    expect(pro?.key).not.toBe(codeartsKey)
+    expect(pro?.via).toBe('id')
+    expect(canonicalKeyFor('marvis', 'main-auto', 'main-auto')?.key).toBe('main-auto')
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-external', 'deepseek-v4.1-flash-external')?.key,
+    ).toBe('deepseek-v4-1-flash-external')
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-official', 'deepseek-v4.1-flash-official')?.key,
+    ).toBe('deepseek-v4-1-flash-official')
+    expect(
+      canonicalKeyFor('marvis', 'hunyuan-turbos-vision', 'hunyuan-turbos-vision')?.key,
+    ).toBe('hunyuan-turbos-vision')
   })
 
   it('★ 回归：accio 的 Qwen 3.8 Flash 必须与 loomy / qoder / trae 归到同一个键', () => {
@@ -393,5 +401,442 @@ describe('magicrew（超级麦吉国内站，2026-10-29）：qwen 归一化补�
     // 且它的键与既有渠道逐字一致（否则「不登记」这句话就是空话）
     expect(canonicalKeyFor('magicrew', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
       .toBe(canonicalKeyFor('buddy', 'deepseek-v4.1-flash', 'Deepseek-V4.1-Flash')?.key)
+  })
+})
+
+describe('autoclaw（智谱 AutoClaw，2026-11-16）：带渠道前缀的 id 必须指回既有键', () => {
+  /**
+   * 实测来源：用户实例 `/v1/models` 全量目录（337 条）里 autoclaw 只有 4 条，
+   * 其中 2 条是**带 `zai_` / `zaicoding_` 前缀的 GLM**，展示名分别是
+   * `GLM-5.3 Flash (AutoClaw)` 与 `GLM-5.3 (AutoClaw)`；而 buddy / codearts /
+   * opencode / trae / workbuddy / zcode 六家的同模型键是 `glm-5-3-flash` /
+   * `glm-5-3` ⇒ 不登记补丁就会在聚合里各成一条（同模型两条），且 autoclaw
+   * 不在那六家的轮换候选里（静默：只是看不到）。
+   */
+  it('★ `zai_glm-5.3-flash` 归到既有键 `glm-5-3-flash`', () => {
+    const got = canonicalKeyFor('autoclaw', 'zai_glm-5.3-flash', 'GLM-5.3 Flash (AutoClaw)')
+    expect(got?.key).toBe('glm-5-3-flash')
+    // 归属必须来自 patch（实测结论），不是 id 通道撞出来的
+    expect(got?.via).toBe('patch')
+    // 判据是「跨渠道同键」：与 buddy 的同模型逐字相同
+    expect(got?.key).toBe(canonicalKeyFor('buddy', 'glm-5.3-flash', 'GLM-5.3-Flash')?.key)
+  })
+
+  it('★ `zaicoding_glm-5.3` 归到既有键 `glm-5-3`', () => {
+    const got = canonicalKeyFor('autoclaw', 'zaicoding_glm-5.3', 'GLM-5.3 (AutoClaw)')
+    expect(got?.key).toBe('glm-5-3')
+    expect(got?.via).toBe('patch')
+    expect(got?.key).toBe(canonicalKeyFor('buddy', 'glm-5.3', 'GLM-5.3')?.key)
+  })
+
+  it('★★★ 两个 Auto 不许被排除：聚合里必须各自成一条，且显示名是人类可读的', () => {
+    // ⚠️ PR #89 初版把 `zai_auto` / `zai_auto-fast` 加进了 EXCLUDED_ALIASES，
+    //    理由是「服务端抽象路由、语义为空」。三条实测证据推翻了它：
+    //    ① 它们在远端目录里**真实存在**（`src/autoclaw-product.ts` 的对照表：
+    //       远端 ✅ / 本表 ✅ / 数值逐格一致；反倒是 `zai_glm-5.3-flash` 才是
+    //       「远端目录里没有」的那条）；
+    //    ② 它们有**独立的能力声明 + 实测依据**：`zai_auto` 是
+    //       `contextWindow 1048576 / maxOutputTokens 393216 / supportsImage true`，
+    //       `zai_auto-fast` 是 `… / 131072 / true`（且是远端唯一明确声明
+    //       `input: ["text","image"]` 的模型）；
+    //    ③ 适配器把它们当**真实可调用模型**（`src/autoclaw-adapter.ts` 的
+    //       `supportsImage` 实测、`maxTokens` 夹取）。
+    //    而 `auto`（`AGGREGATE_AUTO_MODEL`）是**我们自己造**的聚合入口 id，
+    //    显示名由 `autoModelInfo()` 单独给 ⇒ 两者不是同类。
+    //
+    //    排除的实际后果**不是合并、而是消失**：`canonicalKeyFor` 返回 undefined
+    //    ⇒ `buildVirtualModels` 直接 `continue` ⇒ 该模型不进任何虚拟模型 ⇒
+    //    用户在聚合选择器里再也选不到 autoclaw 的 Auto / Auto-Fast
+    //    （直连不受影响，故症状静默）。端到端见下方 PR #89 的第二组用例。
+    expect(canonicalKeyFor('autoclaw', 'zai_auto', 'Auto (AutoClaw)')?.key).toBe('zai_auto')
+    expect(canonicalKeyFor('autoclaw', 'zai_auto-fast', 'Auto-Fast (AutoClaw)')?.key)
+      .toBe('zai_auto-fast')
+    // 直接钉死「不许进排除集」—— 上面两条断言在「恰好被别的通道救回来」时也会绿，
+    // 这条不会。
+    expect(EXCLUDED_ALIASES.has('zai_auto')).toBe(false)
+    expect(EXCLUDED_ALIASES.has('zai_auto-fast')).toBe(false)
+  })
+
+  it('★★ `zai_auto` / `zai_auto-fast` 的聚合显示名必须人类可读（这才是真正要修的那个现象）', () => {
+    // PR 初版真正想解决的是「聚合列表里出现 `zai_auto` 这种机器名」——
+    // 那是**显示名**问题，正解在 CANONICAL_NAMES，不是删模型。
+    // 名字取自 autoclaw 自己的 `name`（`AUTOCLAW_FALLBACK_MODELS`），如实转写。
+    expect(canonicalDisplayName('zai_auto')).toBe('Auto (AutoClaw)')
+    expect(canonicalDisplayName('zai_auto-fast')).toBe('Auto-Fast (AutoClaw)')
+    // 反例守卫：不登记的话会退回 key 本身（即机器名），那正是被投诉的现象
+    expect(canonicalDisplayName('zai_some_future_model')).toBe('zai_some_future_model')
+  })
+
+  it('⚠️ 不做「通用剥前缀」：带下划线的真实模型名不受影响', () => {
+    // modelscope 的 `OpenGVLab/InternVL3_5-241B-A28B` 里下划线是**模型名的一部分**。
+    // 若哪天有人把 autoclaw 这条补丁改写成「剥掉第一个下划线之前」的通用规则，
+    // 这条会立刻变红。
+    expect(canonicalKeyFor('modelscope', 'OpenGVLab/InternVL3_5-241B-A28B', 'InternVL3.5-241B-A28B (魔搭)')?.key)
+      .toBe('internvl3_5-241b-a28b')
+  })
+})
+
+describe('PR #89 端到端：autoclaw + autoclawintl 两站进聚合后，同模型必须合并、一条都不能丢', () => {
+  /**
+   * 这条用例是 PR #89 初版**完全没有的层次** —— 它 4 条用例全在 `canonicalKeyFor`
+   * 层面，「改动能一直穿透到 `listModels` 而无人守」。而那次改动恰恰在
+   * `buildVirtualModels` 的 `if (mapped === undefined) continue` 上把人删掉了。
+   *
+   * ⚠️ **必须两站一起测**：`AUTOCLAW` 与 `AUTOCLAW_INTL` 的 `fallbackModels` 是
+   * 同一个 `AUTOCLAW_FALLBACK_MODELS`（`src/autoclaw-product.ts:399` / `:430`），
+   * 两站都在 `AGGREGATE_CHANNELS` 里（`src/aggregate-adapter.ts:1410` / `:1418`）。
+   * 只登记国内站的补丁会让国际站每条模型都退化成「带 `zai_` 前缀的孤儿虚拟模型」
+   * —— 那正是本 PR 标题说要消除的症状，只是换了个位置。
+   * 正向审计 P1-1 用同一份探针实测过：只登记国内 ⇒ 6 条里 2 条是孤儿。
+   */
+  const CAT = [
+    { id: 'zai_glm-5.3-flash', name: 'GLM-5.3 Flash (AutoClaw)' },
+    { id: 'zaicoding_glm-5.3', name: 'GLM-5.3 (AutoClaw)' },
+    { id: 'zai_auto', name: 'Auto (AutoClaw)' },
+    { id: 'zai_auto-fast', name: 'Auto-Fast (AutoClaw)' },
+  ] as const
+  const catalogs = {
+    autoclaw: CAT,
+    autoclawintl: CAT,
+    buddy: [
+      { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' },
+      { id: 'glm-5.3', name: 'GLM-5.3' },
+    ],
+  } as const
+
+  it('★★★ 两个 GLM 三渠道合并、两个 Auto 两站合并，总 4 条且没有孤儿', () => {
+    const models = buildVirtualModels(catalogs)
+    const byKey = new Map(models.map((m) => [m.key, m]))
+
+    // ① 两个 GLM：autoclaw + autoclawintl + buddy 三渠道
+    expect(byKey.get('glm-5-3-flash')?.candidates.map((c) => c.provider))
+      .toEqual(['autoclaw', 'autoclawintl', 'buddy'])
+    expect(byKey.get('glm-5-3')?.candidates.map((c) => c.provider))
+      .toEqual(['autoclaw', 'autoclawintl', 'buddy'])
+
+    // ② 两个 Auto：两站合并（**不是**消失、也**不是**两条）
+    expect(byKey.get('zai_auto')?.candidates.map((c) => `${c.provider}/${c.realId}`))
+      .toEqual(['autoclaw/zai_auto', 'autoclawintl/zai_auto'])
+    expect(byKey.get('zai_auto-fast')?.candidates.map((c) => `${c.provider}/${c.realId}`))
+      .toEqual(['autoclaw/zai_auto-fast', 'autoclawintl/zai_auto-fast'])
+
+    // ③ 总数 4：初版塌成 2（两个 Auto 消失）；只登记国内站是 6（两个孤儿）
+    expect(models.map((m) => m.key).sort())
+      .toEqual(['glm-5-3', 'glm-5-3-flash', 'zai_auto', 'zai_auto-fast'])
+
+    // ④ 没有孤儿（唯一入口 `src/aggregate-catalog.ts:72` 的 `continue` 不会咬到谁）
+    expect(models.filter((m) => m.candidates.length === 1)).toEqual([])
+
+    // ⑤ 显示名人类可读（伪机器名不许出现在聚合列表里）
+    expect(byKey.get('zai_auto')?.name).toBe('Auto (AutoClaw)')
+    expect(byKey.get('zai_auto-fast')?.name).toBe('Auto-Fast (AutoClaw)')
+  })
+
+  it('★★★ 国际站的 GLM 也必须归到既有键（正向审计 P1-1：漏登记会制造新的「同模型两条」）', () => {
+    // 只登记 `autoclaw` 时，`autoclawintl` 走 `via: id` 得到带前缀的键 ⇒
+    // 自成一个单候选孤立虚拟模型，且 `glm-5-3-flash` 轮换列表里永远没有国际站。
+    const intlFlash = canonicalKeyFor('autoclawintl', 'zai_glm-5.3-flash', 'GLM-5.3 Flash (AutoClaw)')
+    const intlPro = canonicalKeyFor('autoclawintl', 'zaicoding_glm-5.3', 'GLM-5.3 (AutoClaw)')
+    expect(intlFlash?.key).toBe('glm-5-3-flash')
+    expect(intlFlash?.via).toBe('patch')
+    expect(intlPro?.key).toBe('glm-5-3')
+    expect(intlPro?.via).toBe('patch')
+    // 反向腿：两站必须**逐字同键**（复制两份必然漂移，与 magicrewintl 那条同因）
+    expect(intlFlash?.key).toBe(canonicalKeyFor('autoclaw', 'zai_glm-5.3-flash', 'GLM-5.3 Flash (AutoClaw)')?.key)
+    expect(intlPro?.key).toBe(canonicalKeyFor('autoclaw', 'zaicoding_glm-5.3', 'GLM-5.3 (AutoClaw)')?.key)
+  })
+
+  it('★★ 「不做通用剥前缀」必须同时挡住「按渠道局部剥」（正向审计 P3-2 实测的无牙面）', () => {
+    // 原第 4 条用例只钉住「改 `normalizeModelKey`」这条路线（M7 红）；
+    // 如果有人在 `canonicalKeyFor` 里**按 provider** 剥首个 `_`，
+    // 原用例全绿（M8 实测 42 passed）。这里把局部路线也钉死：
+    // `normalizeModelKey` 把 `.` 转 `-`、但**下划线原样保留** ⇒ 未登记的带下划线 id
+    // 得到的是「保留下划线」的键。若有人按 provider 剥掉首个 `_` 之前，这两条都会红。
+    expect(canonicalKeyFor('autoclaw', 'foo_bar', 'Foo Bar')?.key).toBe('foo_bar')
+    expect(canonicalKeyFor('autoclaw', 'zai_unknown_future', 'X')?.key).toBe('zai_unknown_future')
+    // 真·带下划线的模型名不许被削（modelscope 的 `InternVL3_5-…` 就是这种）
+    expect(canonicalKeyFor('modelscope', 'OpenGVLab/InternVL3_5-241B-A28B', 'InternVL3.5-241B-A28B (魔搭)')?.key)
+      .toBe('internvl3_5-241b-a28b')
+  })
+})
+
+describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（漏并 5 格 + 绕过 3 格）', () => {
+  /**
+   * 对抗审计实测的「同一函数两套口径」：排除集查 `realId` **和** `idKey`
+   * （归一化后），而补丁查找原先**只查 raw `realId`**。上游只要换个书写形态，
+   * 补丁就静默不命中 ⇒ 退回带 `zai_` 前缀的孤立键。
+   *
+   * ⚠️ 症状与「漏登记国际站」完全同型且静默：自成一个只有一个候选的虚拟模型，
+   * 聚合轮换列表里永远看不到它。升级前后都零报错零日志。
+   */
+  it.each([
+    ['ZAI_GLM-5.3-FLASH', 'glm-5-3-flash', '全大写'],
+    ['zai_glm-5.3-flash:free', 'glm-5-3-flash-free', '带 :free 后缀'],
+    ['zai_glm-5.3-flash ', 'glm-5-3-flash', '尾随空格'],
+    ['ZAICODING_GLM-5.3', 'glm-5-3', '全大写'],
+    ['zaicoding_glm-5.3:free', 'glm-5-3-free', '带 :free 后缀'],
+    ['zaicoding_glm-5.3 ', 'glm-5-3', '尾随空格'],
+  ])('★★★ 书写形态变体 %s 必须照样归到 %s（%s）', (realId, want) => {
+    expect(canonicalKeyFor('autoclaw', realId, 'whatever')?.key).toBe(want)
+    expect(canonicalKeyFor('autoclaw', realId, 'whatever')?.via).toBe('patch')
+    // 国际站同形（两站共用同一个常量，漏一边就是静默缺陷）
+    expect(canonicalKeyFor('autoclawintl', realId, 'whatever')?.key).toBe(want)
+  })
+
+  it('★★ 排除集必须是**精确匹配**，不许退化成前缀或子串（对抗审计 M24/M25 实测 42 全绿）', () => {
+    // 若有人把 `EXCLUDED_ALIASES.has(x)` 改成 `[...EXCLUDED_ALIASES].some(e => x.startsWith(e))`
+    // 或 `.includes(e)`，下面这几条会立刻红。
+    const mustSurvive = ['zai_autox', 'zis_auto', 'zai_autofast', 'zai_auto_x', 'xauto', 'autox']
+    for (const id of mustSurvive) {
+      expect(canonicalKeyFor('autoclaw', id, id)?.key, `「${id}」被误排除了`).toBe(id)
+    }
+    // 对照：真别名仍然被排除（否则上面那组是恒真的）
+    expect(canonicalKeyFor('workbuddy', 'auto', 'Auto')).toBeUndefined()
+    expect(canonicalKeyFor('workbuddy', 'default-model', 'Auto')).toBeUndefined()
+  })
+
+  it('★★ 大小写不敏感是**排除集**的能力，不是补丁的（`:free` / 大写不得漏并）', () => {
+    // 这条把「归一化腿」与「raw 腿」分开锁：上游给 `ZAI_AUTO`（大写）时，
+    // 排除集靠 `idKey` 命中 ⇒ 必须仍被排除（不能因为大小写就放行成孤立模型）。
+    expect(canonicalKeyFor('autoclaw', 'ZAI_AUTO', 'Auto (AutoClaw)')?.key).toBe('zai_auto')
+    expect(canonicalKeyFor('workbuddy', 'AUTO', 'Auto')).toBeUndefined()
+    expect(canonicalKeyFor('workbuddy', 'auto:free', 'Auto')).toBeUndefined()
+  })
+
+  it('★★ 不传 isFree 时，仅凭 id 字面免费标识（cline-free/ 命名空间）也必须分到 -free 池', () => {
+    // ⚠️ 下游（部分调用方 / 旧数据）不会带 isFree；分池不能只靠选项那一路。
+    expect(canonicalKeyFor('cline', 'cline-free/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    // 对照：付费命名空间 + 不传 isFree ⇒ 送进付费池（不能把整家 cline 都当免费）。
+    expect(canonicalKeyFor('cline', 'cline-pass/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+    expect(canonicalKeyFor('opencode', 'deepseek-v4.1-flash-free', 'DeepSeek V4.1 Flash Free')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    expect(canonicalKeyFor('buddy', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+  })
+
+  it('★★★ 免费与付费分池：免费池只收免费候选、付费池只收付费候选（2026-12-24 用户定案）', () => {
+    const virtuals = buildVirtualModels({
+      cline: [
+        { id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · 免费', isFree: true },
+        { id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', isFree: false },
+      ],
+      opencode: [
+        { id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', isFree: true },
+      ],
+      buddy: [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
+      ],
+    })
+    const paid = virtuals.find((v) => v.key === 'deepseek-v4-1-flash')
+    const free = virtuals.find((v) => v.key === 'deepseek-v4-1-flash-free')
+    expect(paid?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'buddy/deepseek-v4.1-flash',
+      'cline/cline-pass/deepseek-v4.1-flash',
+    ])
+    expect(free?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'cline/cline-free/deepseek-v4.1-flash',
+      'opencode/deepseek-v4.1-flash-free',
+    ])
+  })
+})
+
+describe('deepseek 的日期快照后缀（-1017 / -0813）：归到对应无后缀键', () => {
+  /**
+   * 实测来源（2026-11-16，**真发请求**，不是看名字推的）：
+   *
+   * | id | 结果 |
+   * | --- | --- |
+   * | `modelscope/…/DeepSeek-V4.1-Flash` | ❌ 502 ← 上游 400 `has no provider supported`（已下线） |
+   * | `modelscope/…/DeepSeek-V4.1-Flash-1017` | ✅ 200 |
+   * | `modelscope/…/DeepSeek-V4-Pro` | ❌ 502 ← 同上（已下线） |
+   * | `modelscope/…/DeepSeek-V4-Pro-0813` | ✅ 200 |
+   * | `codearts/deepseek-v4.1-flash` / `…-1017` | ✅ 两个都 200（两个独立条目，倍率不同） |
+   *
+   * ⚠️ 由此**不能**推出「无后缀 == 后缀」：modelscope 上无后缀已下线、后缀在服务；
+   *    codearts 上两者并存（旧版/新版），且 `-0813` 属 benefit 组
+   *    （`llm-adapter.ts` 实测「不能互相替代」）。
+   *    结论只是：**后缀那条是该渠道当前在服务的同一个模型** ⇒ 归到同一虚拟模型。
+   *
+   * 另一条独立依据（用户实例 `/v1/models` 全量目录，337 条）：
+   * - modelscope 同时给了 `…/DeepSeek-V4.1-Flash` 与 `…/DeepSeek-V4.1-Flash-1017`，
+   *   两者展示名**逐字相同**（`DeepSeek-V4.1-Flash (魔搭)`）；
+   * - opencode 的**无后缀** id 展示名就是 `DeepSeek V4.1 Flash 1017`；
+   * - 只有 codearts 把 `-1017` 当独立模型（x0.12 vs x0.09）。
+   *
+   * ⇒ `-1017` 是 V4.1-Flash 的**当前版本号**，不是另一个模型。
+   */
+  it('★ codearts 的 `…-1017` 归到 `deepseek-v4-1-flash`', () => {
+    const got = canonicalKeyFor('codearts', 'deepseek-v4.1-flash-1017', 'DeepSeek-V4.1-Flash-1017 · x0.12')
+    expect(got?.key).toBe('deepseek-v4-1-flash')
+    // 归属必须来自补丁（人工实测结论），不是 id 通道撞出来的
+    expect(got?.via).toBe('patch')
+    // 判据是「与同渠道无后缀版本同键」
+    expect(got?.key).toBe(canonicalKeyFor('codearts', 'deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash · x0.09')?.key)
+  })
+
+  it('★ modelscope 的带命名空间 id 也归到 `deepseek-v4-1-flash`', () => {
+    // ⚠️ 补丁表按 realId **原文**精确匹配 —— 这条用例就是钉住「别名必须写全命名空间」，
+    //    若有人把键简化成 `DeepSeek-V4.1-Flash-1017`，这里会变红。
+    const got = canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash (魔搭)')
+    expect(got?.key).toBe('deepseek-v4-1-flash')
+    expect(got?.via).toBe('patch')
+    expect(got?.key).toBe(canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash (魔搭)')?.key)
+  })
+
+  it('★ modelscope 的 `…/DeepSeek-V4-Pro-0813` 归到 `deepseek-v4-pro`', () => {
+    // 同型：modelscope 的 V4-Pro 只有 `-0813` 这条能调（无后缀那条实测 502/400 已下线），
+    // 不并的话主行里挂着一个必然失败的候选，而能用的那条单独成一列。
+    const got = canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4-Pro-0813', 'DeepSeek-V4-Pro-0813 (魔搭)')
+    expect(got?.key).toBe('deepseek-v4-pro')
+    expect(got?.via).toBe('patch')
+    expect(got?.key).toBe(canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4-Pro', 'DeepSeek-V4-Pro (魔搭)')?.key)
+  })
+
+  it('⚠️ 只合并**已登记**的后缀：未登记的（0731 / -official）仍是独立键', () => {
+    // 这条守卫钉的是「不许把补丁改写成通用剥 `-NNNN`」——
+    // `deepseek-v4-flash-0731` 目前**没有**登记（V4-Flash 的另一个 build，
+    // 是否并入等用户确认），一旦有人加通用剥离规则，这里会立刻变红。
+    expect(canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4-Flash-0731', 'DeepSeek-V4-Flash-0731 (魔搭)')?.key)
+      .toBe('deepseek-v4-flash-0731')
+    // 反过来：V4-Flash 无后缀那条仍然是它自己的键，没被 0731 拖走
+    expect(canonicalKeyFor('buddy', 'deepseek-v4-flash', 'Deepseek-V4-Flash · x0.17')?.key)
+      .toBe('deepseek-v4-flash')
+    // badge 型后缀同理（trae 的官方通道，倍率不同）
+    expect(canonicalKeyFor('trae', 'DeepSeek-V4-Pro-Official', 'DeepSeek-V4-Pro · x0.72→x0.36')?.key)
+      .toBe('deepseek-v4-pro-official')
+  })
+
+  it('⚠️ 新加坡区 `-sg` 仍是独立键（不许因为「都是 V4.1 Flash」而合并）', () => {
+    // workbuddy 的 `-sg` 展示名逐字也是 `Deepseek-V4.1-Flash`（只多了 ` · x0.11 SG`），
+    // 但它是**另一条区域通道** —— 模块头的反例就是它。
+    expect(canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash-sg', 'Deepseek-V4.1-Flash · x0.11 SG')?.key)
+      .toBe('deepseek-v4-1-flash-sg')
+    expect(canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash', 'Deepseek-V4.1-Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+  })
+
+  it('补齐的 3 个 DeepSeek 规范键拥有可读展示名且不改变归组', () => {
+    expect(canonicalDisplayName('deepseek-v4-pro-official')).toBe('DeepSeek V4 Pro Official')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-1214')).toBe('DeepSeek V4.1 Flash 1214')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-sg')).toBe('DeepSeek V4.1 Flash SG')
+
+    const traeProOfficial = canonicalKeyFor('trae', 'DeepSeek-V4-Pro-Official', 'DeepSeek-V4-Pro')
+    expect(traeProOfficial?.key).toBe('deepseek-v4-pro-official')
+    expect(canonicalDisplayName(traeProOfficial!.key)).toBe('DeepSeek V4 Pro Official')
+    expect(traeProOfficial?.key).not.toBe('deepseek-v4-pro')
+
+    const trae1214 = canonicalKeyFor('trae', 'deepseek-v4.1-flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(trae1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(trae1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+    expect(trae1214?.key).not.toBe('deepseek-v4-1-flash')
+
+    const modelscope1214 = canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(modelscope1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(modelscope1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+
+    const workbuddySg = canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash-sg', 'Deepseek-V4.1-Flash')
+    expect(workbuddySg?.key).toBe('deepseek-v4-1-flash-sg')
+    expect(canonicalDisplayName(workbuddySg!.key)).toBe('DeepSeek V4.1 Flash SG')
+    expect(workbuddySg?.key).not.toBe('deepseek-v4-1-flash')
+  })
+
+  // 已登记的 9 个 DeepSeek 规范键的展示名**精确值**回归锁（PR #281 双审补齐）。
+  // ⚠️ 这不是「全部可产出键」的枚举守卫：PR #281 文档实测的 28 个真实 id 里，
+  //    另有 5 个规范键尚未登记展示名（display === key，见下一条用例）。是否命名
+  //    需要产品决策，别顺手往 CANONICAL_NAMES 加条目；全量枚举守卫见 follow-up。
+  it('已登记的 9 个 DeepSeek 规范键展示名精确（非裸键）', () => {
+    const expected: ReadonlyArray<readonly [key: string, display: string]> = [
+      ['deepseek-v4-1-flash', 'DeepSeek V4.1 Flash'],
+      ['deepseek-v4-1-flash-1214', 'DeepSeek V4.1 Flash 1214'],
+      ['deepseek-v4-1-flash-sg', 'DeepSeek V4.1 Flash SG'],
+      ['deepseek-v4-flash', 'DeepSeek V4 Flash'],
+      ['deepseek-v4-flash-0731', 'DeepSeek V4 Flash 0731'],
+      ['deepseek-v4-flash-official', 'DeepSeek V4 Flash Official'],
+      ['deepseek-v4-pro', 'DeepSeek V4 Pro'],
+      ['deepseek-v4-pro-official', 'DeepSeek V4 Pro Official'],
+      ['deepseek-flash', 'DeepSeek Flash'],
+    ]
+    expect(expected).toHaveLength(9)
+    for (const [key, display] of expected) {
+      // 逐字相等（不是 startsWith / not.toBe key）：展示名漂移一个字即红。
+      expect(canonicalDisplayName(key), key).toBe(display)
+      // 自检：回归表里不允许出现「期望值就是裸键」的恒真行。
+      expect(display).not.toBe(key)
+    }
+  })
+
+  // 已知裸键集合的回归锁（PR #281 双审补齐，对应上一条的「不是全量」）。
+  // 数据源：docs/agent-notes/deepseek-model-fingerprints.md 实测的 28 个非聚合
+  // DeepSeek 真实 id（22 在库已采样〔含 2 个部分样本〕+ 3 库外排除 + 3 账号受限
+  // 未完成）。这 28 个 id 经
+  // canonicalKeyFor 收敛为 11 个规范键：6 个已登记展示名、5 个未命名（display === key）。
+  // ⚠️ 这是**文档快照**枚举：各渠道远端目录以后新增的模型不在这 28 条里，全量
+  //    枚举守卫见 follow-up。5 个裸键是否命名需要产品决策 —— 本用例只把「当前已知
+  //    的裸键恰是这 5 个」钉死：任一个裸键被命名（或已登记键丢了名字），
+  //    以及让这 11 个键集合发生变化的归组漂移，都会红。
+  it('PR #281 文档实测的 28 个 DeepSeek 真实 id：未登记裸键恰为已知 5 个', () => {
+    const ids: ReadonlyArray<readonly [provider: string, realId: string]> = [
+      // 一、在样本库内、已采样（22）
+      ['buddy', 'deepseek-v3-2-volc'],
+      ['buddy', 'deepseek-v4-flash'],
+      ['buddy', 'deepseek-v4-pro'],
+      ['buddy', 'deepseek-v4.1-flash'],
+      ['codearts', 'deepseek-v4.1-flash-1017'],
+      ['doubao', 'person-deepseek-v4-1-flash-261017'],
+      ['doubao', 'person-deepseek-v4-pro-ga-260813'],
+      ['lobsterai', 'deepseek-flash'],
+      ['lobsterai', 'deepseek-v4-flash'],
+      ['lobsterai', 'deepseek-v4-pro'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4-Pro-0813'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214'],
+      ['today', 'deepseek-v4.1-flash'],
+      ['todayintl', 'deepseek-v4.1-flash'],
+      ['trae', 'DeepSeek-V4-Flash'],
+      ['trae', 'DeepSeek-V4-Pro'],
+      ['trae', 'DeepSeek-V4-Pro-Official'],
+      ['trae', 'deepseek-v4.1-flash'],
+      ['trae', 'deepseek-v4.1-flash-1214'],
+      ['workbuddy', 'deepseek-v4.1-flash'],
+      ['workbuddy', 'deepseek-v4.1-flash-sg'],
+      // 二、不在参考库内（3）
+      ['trae', 'deepseek-V3'],
+      ['trae', 'deepseek-V3.1'],
+      ['lobsterai', 'deepseek-v4-flash-vision-exp'],
+      // 三、未完成采样（3，账号受限）
+      ['opencode', 'deepseek-v4.1-flash-free'],
+      ['opencode', 'deepseek-v4.1-flash'],
+      ['opencode', 'deepseek-v4-pro'],
+    ]
+    expect(ids).toHaveLength(28)
+    const keys = new Set<string>()
+    for (const [provider, realId] of ids) {
+      const got = canonicalKeyFor(provider, realId, realId)
+      expect(got, `${provider}/${realId} 应产出规范键`).toBeDefined()
+      keys.add(got!.key)
+    }
+    expect(keys.size).toBe(11)
+    const unnamed = [...keys].filter((key) => canonicalDisplayName(key) === key).sort()
+    expect(unnamed).toEqual([
+      'deepseek-v3',
+      'deepseek-v3-1',
+      'deepseek-v3-2-volc',
+      'deepseek-v4-1-flash-free',
+      'deepseek-v4-flash-vision-exp',
+    ])
+    // 其余 6 个键在上一条用例里已有精确值；这里锁住的是「这 28 个 id 落到的
+    // 已登记键集合恰好是这 6 个」（只钉集合，不钉逐 id 归组 —— 例如仅把 trae 的
+    // 1214 并进父键不会改变集合，那条由 PR 自带的 `补齐的 3 个…` 用例锁住）。
+    const named = [...keys].filter((key) => !unnamed.includes(key)).sort()
+    expect(named).toEqual([
+      'deepseek-v4-1-flash',
+      'deepseek-v4-1-flash-1214',
+      'deepseek-v4-1-flash-sg',
+      'deepseek-v4-flash',
+      'deepseek-v4-pro',
+      'deepseek-v4-pro-official',
+    ])
   })
 })

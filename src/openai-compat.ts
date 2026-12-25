@@ -34,12 +34,13 @@
  *   重试；正确做法是判 `max-tokens` 让 dsh 重试。
  */
 
-import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   createBlankReasoningSuppressor,
   createReasoningLoopDetector,
-  hasUsableToolName,
+  collapseRepeatedToolName, hasUsableToolName,
   classifyToolArguments,
   toolArgsInvalidBlocks,
   toolArgsInvalidIsSoleOutput,
@@ -60,6 +61,7 @@ import {
   toolArgsInvalidFailure,
 } from './sse.js'
 import { DsmlContentExtractor } from './dsml.js'
+import { readCacheTokenCount } from './cache-token-count.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { isBillingBusinessCode, looksLikeBillingError, parseQueueError, queueDelayMs } from './model-queue.js'
 
@@ -76,6 +78,60 @@ export function contentToText(content: unknown): string {
 
 /** 工具结果内嵌图片的载体文本（与 buddy / lobsterai 适配器同名同义）。 */
 export const TOOL_RESULT_IMAGE_TEXT = 'Attached image(s) from tool result:'
+
+/**
+ * 已折叠（`image/offload`）图片在模型请求里的占位文本。
+ *
+ * DSH 的 `dsh-compaction-image-offload` 折叠旧图片时只给 image 块打
+ * `offloaded: true`，块本身仍留在 messages 里；配套的截图清理会把这些截图的
+ * 字节从磁盘删掉（前提是「已折叠 = 不会再读字节」）。
+ *
+ * 因此适配器**必须**把这类块当文本下发，绝不能去读它的字节 ——
+ * 读已删对象会抛 `ATTACHMENT_NOT_FOUND` 让整轮对话失败。
+ *
+ * ⚠️ 只留一份实现：四份 `userContentParts` 各写一条文案必然漂移，
+ * 与 `TOOL_RESULT_IMAGE_TEXT` 同一条纪律。
+ */
+export const OFFLOADED_IMAGE_TEXT = '[image omitted to fit request image limits; ask the user to re-attach it if needed]'
+
+/**
+ * 内容块里是否出现**已折叠**（`offloaded: true`）的图片（递归下钻 `tool-result`）。
+ *
+ * ## ⚠️ 为什么需要它（P2-2：占位文本曾经是**死代码**）
+ *
+ * 四份 `serializeMessages` 的「有没有图」判据原先都是
+ * 「`imageUrls !== undefined`」（openai-compat 那份还多一条 `image_url` 内联块），
+ * 而调用方建 Map 的前提是 `collectImages` **真的收进了 ref** —— 而
+ * `collectImages` 对已折叠的图**刻意跳过**（见它的注释：字节可能已被清理）。
+ *
+ * ⇒ **整段历史的图全部被折叠**时：`imageRefs.size === 0` ⇒ 调用方传
+ * `imageUrls === undefined` ⇒ 序列化器直接走纯文本路径 ⇒
+ * `userContentParts` 里那条「已折叠 ⇒ 占位文本」的分支**永远执行不到**。
+ * 结果：图被**无痕丢弃**，模型连「有张图被省略了」都不知道 —— 违反本仓库
+ * 「绝不静默丢弃」的纪律（同一纪律的其他落点：`[image unavailable]` 占位符、
+ * `resultText` 不得落到 `(no output)`）。
+ *
+ * ⇒ 判据改成「有映射表 **或** 内容里本来就带 `image_url` 块 **或** 出现折叠图」。
+ *
+ * ⚠️ 判据用 `=== true`（**严格**）：`offloaded` 是 DSH 打的布尔标记，truthy
+ * 的字符串 `'true'` 不表示已折叠 —— 按 truthy 判会把**活图**当折叠图丢掉
+ * （那是比原来更糟的方向）。由 `offloaded-image-guard.spec.ts` 的严格性用例锁死。
+ *
+ * ⚠️ 必须**递归**下钻 `tool-result`：内层折叠图走的也是同一批占位分支，只扫
+ * 顶层会让「工具返回的截图被折叠」这一格仍然静默丢图。
+ */
+export function carriesOffloadedImage(content: readonly unknown[]): boolean {
+  for (const raw of content) {
+    if (typeof raw !== 'object' || raw === null) continue
+    const block = raw as { type?: unknown; offloaded?: unknown; content?: unknown }
+    if (block.type === 'image' && block.offloaded === true) return true
+    if (block.type === 'tool-result' && Array.isArray(block.content)
+      && carriesOffloadedImage(block.content)) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * 把 harness 内容块转成 OpenAI 多模态 parts。
@@ -109,6 +165,14 @@ export function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -157,6 +221,11 @@ export function collectImages(content: readonly unknown[], refs: Map<string, unk
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -278,7 +347,15 @@ export function serializeMessages(
     // ⇒ 判据改为「有映射表 **或** 内容里本来就带 `image_url` 块」。
     const carriesInlineImage = regular.some((block) =>
       typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'image_url')
-    const parts = imageUrls === undefined && !carriesInlineImage
+    /**
+     * ⚠️⚠️ **第三个条件 `carriesOffloadedImage` 不是等效冗余**（P2-2，独立对抗审计）。
+     *
+     * 全部图都被 `image/offload` 折叠时 `collectImages` 收不到任何 ref ⇒ 调用方传
+     * `imageUrls === undefined` ⇒ 只看前两个条件就会走纯文本路径，而
+     * `userContentParts` 里「折叠图 ⇒ 占位文本」的分支**永远执行不到** ⇒
+     * 图被**无痕丢弃**。判据说明见 {@link carriesOffloadedImage}。
+     */
+    const parts = imageUrls === undefined && !carriesInlineImage && !carriesOffloadedImage(regular)
       ? undefined
       : userContentParts(regular, imageUrls ?? new Map())
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点）：
@@ -308,8 +385,21 @@ export function serializeMessages(
       if (!keepResultIds.has(String(result.toolCallId))) continue
       // 内嵌图片挂起到其后的 user 消息；文本留在 tool 消息里。
       let resultText = '(no output)'
-      if (imageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, imageUrls)
+      /**
+       * ★★ **工具结果内层也要覆盖「全折叠」**（2026-12-11 独立对抗审计的残余缺口）。
+       *
+       * 修前判据只有 `imageUrls !== undefined`。而 `collectImages` 刻意**跳过**折叠图
+       * ⇒ 工具结果里的图**全部**被 `image/offload` 折叠时 `imageUrls` 是 `undefined`
+       * ⇒ 走的是下面那个 `contentToText` 分支 ⇒ 内层那条「折叠 ⇒ `OFFLOADED_IMAGE_TEXT`」
+       * 的分支（`userContentParts` 的递归）**永远执行不到** ⇒ 模型收到的是
+       * `(no output)`：它会回答「工具没有任何输出」，而真相是「输出里有一张图被省略了」。
+       *
+       * ⇒ 判据补上「内层出现折叠图」（与顶层的 `carriesOffloadedImage(regular)` 同口径）。
+       */
+      const resultCarriesOffloaded = Array.isArray(result.content)
+        && carriesOffloadedImage(result.content)
+      if ((imageUrls !== undefined || resultCarriesOffloaded) && Array.isArray(result.content)) {
+        const resultParts = userContentParts(result.content, imageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
@@ -884,7 +974,10 @@ export async function* consumeOpenAiSse(
           usage?: {
             prompt_tokens?: number
             completion_tokens?: number
-            prompt_tokens_details?: { cached_tokens?: number }
+            prompt_tokens_details?: {
+              cached_tokens?: number
+              cache_write_tokens?: number
+            }
             completion_tokens_details?: { reasoning_tokens?: number }
             prompt_cache_hit_tokens?: number
           }
@@ -1183,7 +1276,8 @@ export async function* consumeOpenAiSse(
           // 只允许非空名字覆盖：后续分片带空串 "" 会清空首个分片解析出的工具名，
           // 表现为 `unknown tool ""`。
           if (typeof call.function?.name === 'string' && call.function.name.length > 0) {
-            block.name = call.function.name
+            // ⚠️ 归一「同一段重复 N 次」的畸形名（GitHub #201，见 collapseRepeatedToolName）
+            block.name = collapseRepeatedToolName(call.function.name)
           }
           const fragment = call.function?.arguments ?? ''
           block.text += fragment
@@ -1229,18 +1323,24 @@ export async function* consumeOpenAiSse(
         if (data.usage) {
           const promptTokens = data.usage.prompt_tokens ?? 0
           // 缓存命中字段有多处来源，取首个有值的。
-          const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
-            ?? data.usage.prompt_cache_hit_tokens
-            ?? 0
+          const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
+            ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens)
+          const cacheWriteTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cache_write_tokens)
           const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens
+          // 上游 prompt_tokens 含 cache write，必须从 input 扣除（prompt_tokens_details 是 prompt 的 breakdown）。
+          const inputTokens = Math.max(0, promptTokens - (cachedTokens ?? 0) - (cacheWriteTokens ?? 0))
+          const outputTokens = data.usage.completion_tokens ?? 0
           yield {
             type: 'usage',
             usage: {
               // inputTokens 只计**未命中缓存**的部分，命中部分单列
               // cacheReadTokens，否则缓存命中率显示会偏大。
-              inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
-              outputTokens: data.usage.completion_tokens ?? 0,
-              ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+              inputTokens,
+              outputTokens,
+              // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+              totalTokens: inputTokens + outputTokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
+              ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
+              ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
               ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
             },
           }

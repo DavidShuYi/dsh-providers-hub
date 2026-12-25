@@ -8,12 +8,15 @@ import {
   candidateRowParts,
   candidateStateOf,
   candidateToggleAction,
+  createCopyFeedback,
   describeCandidateState,
   expiryLabel,
+  filterModelsForPanel,
   isAllCandidatesRejected,
   isRejected,
   moveCandidate,
   moveCandidateTo,
+  normalizeAggregateSearchKey,
   pendingOrderFromRoster,
   rankCandidatesForPanel,
   rejectionsFromCatalog,
@@ -25,6 +28,7 @@ import {
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
+  useCopyFeedback,
 } from '../../plugin-src/client/aggregate-panel-logic.js'
 // ⚠️ **值导入**宿主常量（测试里读宿主模块是本仓库既有做法，见 `expiry-runtime-parity.spec.ts`）：
 //    它是「哪些渠道已接入临期折算」的**唯一权威** —— 空态文案那份名单必须与它一致。
@@ -57,71 +61,38 @@ function model(canonicalId, name, candidates) {
   return { canonicalId, name, candidates }
 }
 
-describe('sortModelsForPanel：全局按候选渠道数降序（**不分组**）', () => {
-  // ⚠️ 用户 2026-10-07 明确要求**去掉厂商分组标题**：
-  //    「聚合模型中显示 8 个聚合模型下面不需要再显示渠道了，因为渠道在每个模型的
-  //      展开展示参与轮换的子列表中显示了」
-  //    ⇒ 面板不再显示「华为云 (2) / 腾讯 (5)」这类分组标题，模型直接平铺。
-  //    厂商信息仍可在每个模型展开后的子列表里逐条看到（那是渠道维度的信息）。
-  //
-  // ⚠️ 随之**删除了 `vendorOf` / `groupByVendor`**：去掉分组后它们**零调用者**，
-  //    而本仓库对死代码有明确红线（第 2 轮审计正是把 `AGGREGATE_TTL_MS` 死配置
-  //    列为 Important 缺陷）。需要时 git 历史里可找回。
-  it('★ 按候选渠道数降序（渠道多的在前 —— 冗余度高、最不容易挂）', () => {
-    const sorted = sortModelsForPanel([
-      model('few', 'Few', [candidate('buddy', 'x')]),
-      model('many', 'Many', [
-        candidate('buddy', 'x'), candidate('workbuddy', 'y'), candidate('buddy', 'z'),
-      ]),
-      model('mid', 'Mid', [candidate('buddy', 'x'), candidate('workbuddy', 'y')]),
+describe('sortModelsForPanel：自定义空组置顶，按标题自然排序', () => {
+  it('忽略大小写，数字按版本升序，候选数不影响相邻关系', () => {
+    const names = ['minimax-m4', 'GLM-10', 'MiniMax-M3.1-Flash', 'GLM-5.4', 'MiniMax-M3', 'GLM-5.2', 'GLM-5.3']
+    const input = names.map((name, i) => model(String(i), name, Array(i + 1).fill(candidate('buddy', 'm'))))
+    expect(sortModelsForPanel(input).map(m => m.name)).toEqual([
+      'GLM-5.2', 'GLM-5.3', 'GLM-5.4', 'GLM-10', 'MiniMax-M3', 'MiniMax-M3.1-Flash', 'minimax-m4',
     ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['many', 'mid', 'few'])
+    expect(input.map(m => m.name)).toEqual(names)
   })
 
-  it('★ 跨厂商也一起排（不因厂商不同而分段 —— 这正是去掉分组后的行为差异）', () => {
-    // ⚠️ 旧实现（`groupByVendor`）会先按厂商分段，于是「华为云 6 个候选」可能排在
-    //    「腾讯 2 个候选」**后面**（厂商名升序）。去掉分组后应**全局**降序。
-    const sorted = sortModelsForPanel([
-      model('tencent-two', 'T2', [candidate('buddy', 'x'), candidate('workbuddy', 'y')]),
-      model('huawei-six', 'H6', [
-        candidate('codearts', 'a'), candidate('codearts', 'b'), candidate('codearts', 'c'),
-        candidate('codearts', 'd'), candidate('codearts', 'e'), candidate('codearts', 'f'),
-      ]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['huawei-six', 'tencent-two'])
+  it('仅空自定义组置顶，组内自然排序，标题相同时按 ID 兜底', () => {
+    const empty = id => ({ ...model(id, '', []), customGroup: true })
+    const input = [model('b', ' Apple ', []), empty('z12'), model('a', 'apple', []), empty('z2'),
+      { ...empty('z1'), candidates: [candidate('buddy', 'm')] }]
+    expect(sortModelsForPanel(input).map(m => m.canonicalId)).toEqual(['z2', 'z12', 'a', 'b', 'z1'])
   })
 
-  it('候选数相同时按 canonicalId 升序（结果稳定，便于断言与面板顺序稳定）', () => {
-    const sorted = sortModelsForPanel([
-      model('zebra', 'Z', [candidate('buddy', 'x')]),
-      model('alpha', 'A', [candidate('buddy', 'y')]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['alpha', 'zebra'])
+  it('不改入参：返回新数组，原数组的元素顺序与引用都不动', () => {
+    // ⚠️ 这条必须**命名**存在（2026-12-19 双审 B4.6）：此前它只是上面两条用例里
+    //    顺带的一句断言，删掉「先 filter 再 sort」这一步也不会红 —— 而原地 sort
+    //    会让 React 拿到**同一个引用** ⇒ 点一下排序界面不动（本仓库最典型的一类 UI 缺陷）。
+    const input = [model('b', 'B', []), model('a', 'A', [candidate('buddy', 'm')])]
+    const snapshot = [...input]
+    const sorted = sortModelsForPanel(input)
+    expect(sorted).not.toBe(input)
+    expect(input).toEqual(snapshot)
+    expect(input.map(m => m.canonicalId)).toEqual(['b', 'a'])
+    expect(sorted.map(m => m.canonicalId)).toEqual(['a', 'b'])
   })
 
-  it('★ 纯函数：不得改动入参（React 依赖引用变化重渲染）', () => {
-    const input = [
-      model('few', 'Few', [candidate('buddy', 'x')]),
-      model('many', 'Many', [candidate('buddy', 'x'), candidate('buddy', 'y')]),
-    ]
-    const before = input.map((m) => m.canonicalId)
-    sortModelsForPanel(input)
-    expect(input.map((m) => m.canonicalId)).toEqual(before)
-  })
-
-  it('空输入 ⇒ 空数组（不抛错）', () => {
-    expect(sortModelsForPanel([])).toEqual([])
-    expect(sortModelsForPanel(undefined)).toEqual([])
-    expect(sortModelsForPanel(null)).toEqual([])
-  })
-
-  it('候选为空的模型不丢（仍列出，排在最后）', () => {
-    // ⚠️ 一个虚拟模型的候选可能全被过滤（理论上不该发生，但面板不该因此静默吞掉它）。
-    const sorted = sortModelsForPanel([
-      model('empty', 'Empty', []),
-      model('one', 'One', [candidate('buddy', 'x')]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['one', 'empty'])
+  it('空或畸形输入不抛错', () => {
+    for (const value of [null, undefined, {}, [], [null, 1, {}]]) expect(sortModelsForPanel(value)).toEqual([])
   })
 })
 
@@ -1156,11 +1127,17 @@ describe('★★ describeCandidateState（三态文案 + 已打开的未接入�
     expect(state.title).toMatch(/恢复/)
   })
 
-  it('★ default-rejected ⇒ 文案必须写明「无临期积分」与「默认不参与」', () => {
+  it('★★ default-rejected ⇒ 文案必须说真话：默认不参与、但**会作为末位后备被尝试**', () => {
+    // ⚠️⚠️ 2026-12-19 双审 F2：宿主 `candidatesFor` 的 `auto` 分支会把这类候选
+    //    （`WIRED_EXPIRY_PROVIDERS` 之外的 8 家）收进 `backup`，**常规候选都不可用
+    //    时真的会派发到它们**。旧文案只说「默认不参与轮换」⇒ 面板与真实行为矛盾。
+    //    ⇒ 断言**必须钉住「仅后备 / 末位后备」这层语义**，否则把文案改回去
+    //    （只说默认不参与）仍会绿 —— 那正是本条要防的回归。
     const state = describeCandidateState(cand({ state: 'default-rejected', expiryWired: false }))
-    expect(state.label).toContain('无临期积分')
-    expect(state.label).toContain('未参与')
+    expect(state.label, '★ label 必须标明它只当后备').toBe('无临期积分 · 仅后备')
     expect(state.title).toMatch(/默认不参与/)
+    expect(state.title, '★ title 必须写明「末位后备」').toMatch(/末位后备/)
+    expect(state.title, '★ title 必须写明触发条件「当常规候选都不可用」').toMatch(/当常规候选都不可用/)
     expect(state.pressed).toBe(false)
   })
 
@@ -1624,5 +1601,440 @@ describe('★★ 按临期重探定时器（第 5 条判据，此前零覆盖）
     expect(readmeHits, '★ README 必须复述间隔').toBeGreaterThanOrEqual(1)
     // ⚠️ 若将来改成非整分钟（如 90 秒），上面两条自检会因「枚举不到」而主动失败
     //    提醒改判据 —— 那是刻意的：复述文案在那种情况下必须重写成「每 N 秒」。
+  })
+})
+
+/**
+ * ★★ 聚合面板的「启用 / 关闭」开关（2026-11-20 用户要求）：
+ * 常驻侧边栏的 Jet Hub 里，聚合面板要能像普通供应商那样直接开关，
+ * 不必绕去「设置 → 打开供应商开关」弹窗。
+ *
+ * ⚠️ `AggregatePanel` 是闭包内组件、未导出，这里沿用本文件的源码切片模式。
+ * 判据尽量钉在**会真正影响行为**的三件事上（避免只断言一句文案）：
+ *   ① props 解构里必须拿到 `onToggleProvider`（否则点击是空转）；
+ *   ② 状态必须走 `providerSwitchState(providerStatuses?.['aggregate'])`
+ *      （与普通供应商同源判据，不能自己重写一份）；
+ *   ③ 点击里必须真的调 `onToggleProvider('aggregate', !switchState.checked)`。
+ */
+describe('★★ 聚合面板的启用/关闭开关（行为级接线，2026-11-20）', () => {
+  it('AggregatePanel 渲染开关且接线到页面级 provider.setEnabled 动作', async () => {
+    const fs = await import('node:fs/promises')
+    const path = await import('node:path')
+    const dir = fileURLToPath(new URL('.', import.meta.url))
+    const source = await fs.readFile(path.resolve(dir, '../../plugin-src/client/jet-hub.js'), 'utf8')
+    const start = source.indexOf('function AggregatePanel(')
+    expect(start, 'AggregatePanel 必须存在').toBeGreaterThan(0)
+    const end = source.indexOf('\nexport function ', start)
+    const body = source.slice(start, end > 0 ? end : undefined)
+    const code = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+
+    // ① props 解构含 onToggleProvider（少了它就是点击空转的假开关）。
+    expect(code, 'AggregatePanel 必须接收 onToggleProvider（否则开关点了没反应）')
+      .toMatch(/function\s+AggregatePanel\s*\(\s*\{[^}]*onToggleProvider/)
+    // ② 状态判据与普通供应商同源。
+    expect(code, "开关状态必须走 providerSwitchState(providerStatuses?.['aggregate'])")
+      .toMatch(/providerSwitchState\(\s*providerStatuses\?\.\[\s*'aggregate'\s*\]\s*\)/)
+    // ③ 真的渲染出 role="switch" 的开关。
+    expect(code, '必须渲染 role="switch" 的开关').toContain(`role: 'switch'`)
+    // ④ 点击真的调 onToggleProvider('aggregate', …)（不是只画个图标）。
+    expect(code, "点击必须调 onToggleProvider('aggregate', …)")
+      .toMatch(/onToggleProvider\?\.\(\s*'aggregate'\s*,/)
+
+    // ⑤ **调用点必须真的把 onToggleProvider 传进来**（否则组件内再正确也是空转）。
+    //    ⚠️ 判据必须落在整份源码里的 `React.createElement(AggregatePanel, { … })`
+    //    实参上，而不是组件体（组件体那道守卫看不出调用点漏传 —— 实测漏传后它仍绿）。
+    const callStart = source.indexOf('React.createElement(AggregatePanel,')
+    expect(callStart, '必须存在 AggregatePanel 的调用点').toBeGreaterThan(0)
+    const callEnd = source.indexOf('})', callStart)
+    const callArgs = source.slice(callStart, callEnd > 0 ? callEnd : undefined)
+    expect(callArgs, 'AggregatePanel 调用点必须传 onToggleProvider（否则开关点了没反应）')
+      .toMatch(/onToggleProvider\s*:/)
+    expect(callArgs, 'AggregatePanel 调用点必须传 providerStatuses（否则开关读数永远是默认）')
+      .toMatch(/providerStatuses\s*[,:]/)
+  })
+})
+
+describe('filterModelsForPanel / normalizeAggregateSearchKey：聚合模型搜索', () => {
+  it('normalizeAggregateSearchKey 把空格、点号、下划线和斜杠统一归一为连字符', () => {
+    expect(normalizeAggregateSearchKey('  GLM-5.3 ')).toBe('glm-5-3')
+    expect(normalizeAggregateSearchKey('DeepSeek V4.1 Flash')).toBe('deepseek-v4-1-flash')
+    expect(normalizeAggregateSearchKey('zai_glm/5.3')).toBe('zai-glm-5-3')
+    expect(normalizeAggregateSearchKey(null)).toBe('')
+  })
+
+  it('支持按展示名、canonicalId、归一化片段、aggregate/ 前缀与中文过滤，且不改原数组', () => {
+    const list = [
+      model('glm-5-3', 'GLM-5.3', [candidate('buddy', 'glm-5.3')]),
+      model('deepseek-v4-1-flash', 'DeepSeek V4.1 Flash', [candidate('codearts', 'deepseek-v4.1-flash')]),
+      model('doubao-2-1-pro', '豆包 2.1 Pro', [candidate('doubao', '5')]),
+      model('minimax-m4', 'minimax-m4', [candidate('minimax', 'MiniMax-M4')]),
+    ]
+    const snapshot = [...list]
+
+    expect(filterModelsForPanel(list, '')).toEqual(list)
+    expect(filterModelsForPanel(list, '   ')).toEqual(list)
+    expect(filterModelsForPanel(list, 'aggregate/')).toEqual(list)
+
+    expect(filterModelsForPanel(list, 'glm-5-3').map((m) => m.canonicalId)).toEqual(['glm-5-3'])
+    expect(filterModelsForPanel(list, 'deepseek-v4-1').map((m) => m.canonicalId)).toEqual(['deepseek-v4-1-flash'])
+    expect(filterModelsForPanel(list, 'doubao-2-1-pro').map((m) => m.canonicalId)).toEqual(['doubao-2-1-pro'])
+    expect(filterModelsForPanel(list, '豆包').map((m) => m.canonicalId)).toEqual(['doubao-2-1-pro'])
+    expect(filterModelsForPanel(list, 'aggregate/MiniMax-M4').map((m) => m.canonicalId)).toEqual(['minimax-m4'])
+    expect(filterModelsForPanel(list, 'minimax m4').map((m) => m.canonicalId)).toEqual(['minimax-m4'])
+    expect(filterModelsForPanel(list, 'not-exist')).toEqual([])
+
+    expect(filterModelsForPanel(null, 'glm')).toEqual([])
+    expect(filterModelsForPanel([null, model('glm-5', 'GLM-5', [])], 'glm').map((m) => m.canonicalId)).toEqual([
+      'glm-5',
+    ])
+    expect(list).toEqual(snapshot)
+  })
+})
+
+describe('聚合说明卡片重设计与搜索框接线守卫', () => {
+  it('AggregatePanel 使用结构化说明卡（无原始 ** 星号）与原生搜索框', () => {
+    const read = (rel) => readFileSync(resolve(here, '../..', rel), 'utf8')
+    const source = read('plugin-src/client/jet-hub.js')
+    const start = source.indexOf('function AggregatePanel(')
+    const end = source.indexOf('\nexport function ', start)
+    const body = source.slice(start, end > 0 ? end : undefined)
+    const code = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+
+    expect(code, '不得残留原始 Markdown 星号文案').not.toContain('**默认不参与轮换**')
+    expect(code, '必须存在规则说明折叠开关').toContain("className: 'dim-jh-aggRulesBtn'")
+    expect(code, '必须存在规则详情容器').toContain("className: 'dim-jh-aggRulesBox'")
+    expect(code, '必须调用 filterModelsForPanel 过滤模型').toContain('filterModelsForPanel(sortedModels, searchQuery)')
+    expect(code, '必须渲染搜索框').toContain("className: 'dim-jh-aggSearch'")
+    expect(code, '必须渲染搜索无结果空态').toContain("className: 'dim-jh-aggSearchEmpty'")
+
+    const styles = read('plugin-src/client/jet-hub-styles.js')
+    for (const dead of ['.dim-jh-aggIntroLine', '.dim-jh-aggIntroWarn']) {
+      expect(styles, `死样式 ${dead} 必须已清理`).not.toMatch(new RegExp(`^\\${dead}\\s*\\{`, 'm'))
+    }
+    for (const cls of [
+      '.dim-jh-aggSummary',
+      '.dim-jh-aggIntroMeta',
+      '.dim-jh-aggChip',
+      '.dim-jh-aggRulesBtn',
+      '.dim-jh-aggRulesBox',
+      '.dim-jh-aggSearch',
+      '.dim-jh-aggSearchEmpty',
+    ]) {
+      expect(styles, `缺少样式规则 ${cls}`).toContain(cls)
+    }
+  })
+})
+
+/**
+ * 「复制调用 ID」的反馈状态机。
+ *
+ * 修前这段逻辑内联在聚合组件里（单测环境没有 react ⇒ 看不到），对抗实测：
+ * `1500 → 999999`、删掉卸载 cleanup、永不复位「已复制」、失败不清 timer，
+ * 212 条测试全部仍然通过。⇒ 抽到 `createCopyFeedback` / `useCopyFeedback`
+ * 并用假定时器真跑每条状态转移。
+ */
+describe('★★ 复制调用 ID 的反馈状态机（假定时器真跑）', () => {
+  const deferred = () => {
+    let settle!: (value: boolean) => void
+    const promise = new Promise<boolean>((resolve) => { settle = resolve })
+    return { promise, resolve: settle }
+  }
+
+  /** 建立替身 state：`setCopiedId` 同时接受值 / 函数式更新，并记录每次落到的值。 */
+  const setup = (overrides: Record<string, unknown> = {}) => {
+    let copiedId: string | null = null
+    const states: Array<string | null> = []
+    const notices: Array<string | null> = []
+    const calls: unknown[][] = []
+    const feedback = createCopyFeedback({
+      copy: async (fullId: string) => { calls.push([fullId]); return true },
+      setCopiedId: (value: string | null | ((prev: string | null) => string | null)) => {
+        copiedId = typeof value === 'function' ? value(copiedId) : value
+        states.push(copiedId)
+      },
+      setNotice: (msg: string | null) => { notices.push(msg) },
+      ...overrides,
+    } as never)
+    return { feedback, getCopiedId: () => copiedId, states, notices, calls }
+  }
+
+  it('成功：立刻显示已复制，恰好 1500ms 后复位（未到点不得提前复位）；复制值是 aggregate/<id> 且不传选项', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId, notices, calls } = setup()
+      await feedback.copy('qwen3-8-flash')
+      expect(calls).toEqual([['aggregate/qwen3-8-flash']])
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      expect(notices).toEqual([])
+      vi.advanceTimersByTime(1499)
+      expect(getCopiedId(), '未到 1500ms 不得复位').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId(), '★ 到点必须恰好复位（1500 被改成 999999 会在这里红）').toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 连点同一 id：第 2 次尚未返回前就清掉旧 timer ⇒ 不在第 1 次的到点时刻提前复位', async () => {
+    vi.useFakeTimers()
+    try {
+      const second = deferred()
+      let round = 0
+      const { feedback, getCopiedId } = setup({
+        copy: () => { round += 1; return round === 1 ? Promise.resolve(true) : second.promise },
+      })
+      await feedback.copy('qwen3-8-flash')
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1000) // 第 1 次的 timer 还剩 500ms
+      const pending = feedback.copy('qwen3-8-flash') // 第 2 次还悬着
+      vi.advanceTimersByTime(500) // 第 1 次的到点时刻
+      expect(getCopiedId(), '★ 成功前必须已清旧 timer：旧回调不得提前复位').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(100) // 第 2 次仍未返回
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      second.resolve(true)
+      expect(await pending).toBe(true)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1499)
+      expect(getCopiedId(), '新 timer 从第 2 次成功起算 1500ms').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 连点两次都成功：第二次重新起算 1500ms，不在第一次的到点时刻复位', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId } = setup()
+      await feedback.copy('qwen3-8-flash')
+      vi.advanceTimersByTime(1000)
+      await feedback.copy('qwen3-8-flash')
+      vi.advanceTimersByTime(500) // 第一次的到点时刻
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(999)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ dispose：清掉 timer，之后推进时间不再 setState（幂等）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId, states } = setup()
+      await feedback.copy('qwen3-8-flash')
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      const before = states.length
+      feedback.dispose()
+      expect(() => feedback.dispose()).not.toThrow()
+      vi.advanceTimersByTime(10_000)
+      expect(states.length, 'dispose 后超时回调不得再 setState').toBe(before)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 卸载竞态：等 copyToClipboard 期间 dispose ⇒ resolve 后不 setState、不建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const pendingCopy = deferred()
+      const { feedback, states } = setup({ copy: () => pendingCopy.promise })
+      const pending = feedback.copy('qwen3-8-flash')
+      feedback.dispose()
+      pendingCopy.resolve(true)
+      expect(await pending).toBe(false)
+      expect(states).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(10_000)
+      expect(states).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 被新一次复制取代：A 的迟到结果不得覆盖 B 的「已复制」/ 不得建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const first = deferred()
+      const second = deferred()
+      const { feedback, getCopiedId, states } = setup({
+        copy: (fullId: string) => (fullId === 'aggregate/a' ? first.promise : second.promise),
+      })
+      const pa = feedback.copy('a')
+      const pb = feedback.copy('b')
+      first.resolve(true)
+      expect(await pa).toBe(false)
+      expect(states, 'A 已被取代 ⇒ 它的成功结果被丢弃').toEqual([])
+      expect(getCopiedId()).toBeNull()
+      second.resolve(true)
+      expect(await pb).toBe(true)
+      expect(getCopiedId()).toBe('b')
+      vi.advanceTimersByTime(1500)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 失败：清 copiedId + 清旧 timer + 提示完整 aggregate/<id>（先前成功过也一样）', async () => {
+    vi.useFakeTimers()
+    try {
+      let round = 0
+      const { feedback, getCopiedId, states, notices } = setup({
+        copy: async () => { round += 1; return round !== 2 },
+      })
+      await feedback.copy('a')
+      expect(getCopiedId()).toBe('a')
+      expect(vi.getTimerCount()).toBe(1)
+      await feedback.copy('b') // 失败
+      expect(getCopiedId(), '★ 失败必须清 copiedId（不能已复制 + 失败提示并存）').toBeNull()
+      expect(vi.getTimerCount(), '★ 失败必须清掉旧 timer').toBe(0)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toContain('aggregate/b')
+      const afterFail = states.length
+      vi.advanceTimersByTime(10_000)
+      expect(states.length, '旧 timer 已清 ⇒ 之后不得再 setState').toBe(afterFail)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ copy 抛出异常按失败处理（清旧状态 + 提示完整 ID），不把 reject 漏给点击方', async () => {
+    vi.useFakeTimers()
+    try {
+      let round = 0
+      const { feedback, getCopiedId, notices } = setup({
+        copy: async () => { round += 1; if (round === 2) throw new Error('denied'); return true },
+      })
+      await feedback.copy('a')
+      expect(await feedback.copy('b')).toBe(false)
+      expect(getCopiedId()).toBeNull()
+      expect(notices[0]).toContain('aggregate/b')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 超时回调只清自己那一条：A 的旧回调迟到时不得抹掉 B 的「已复制」', async () => {
+    const callbacks: Array<() => void> = []
+    const { feedback, getCopiedId } = setup({
+      schedule: (fn: () => void) => { callbacks.push(fn); return callbacks.length },
+      cancel: () => {},
+    })
+    await feedback.copy('a')
+    await feedback.copy('b')
+    expect(getCopiedId()).toBe('b')
+    expect(callbacks).toHaveLength(2)
+    callbacks[0]() // 模拟 A 的旧回调迟到（取消之外的兜底）
+    expect(getCopiedId(), '★ 旧回调 A 不得清掉 B 的已复制').toBe('b')
+    callbacks[1]()
+    expect(getCopiedId()).toBeNull()
+  })
+})
+
+describe('★★ useCopyFeedback 的 React 接线（真跑 effect cleanup）', () => {
+  const deferred = () => {
+    let settle!: (value: boolean) => void
+    const promise = new Promise<boolean>((resolve) => { settle = resolve })
+    return { promise, resolve: settle }
+  }
+
+  const mount = (options: { copy: (fullId: string) => Promise<boolean>; setNotice?: (msg: string | null) => void }) => {
+    const hookState: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const effects: Array<() => void | (() => void)> = []
+    const updates: unknown[] = []
+    const React = {
+      useState(initial: unknown) {
+        const i = hookState.length
+        if (hookState[i] === undefined) hookState[i] = initial
+        const set = (value: unknown) => {
+          const next = typeof value === 'function'
+            ? (value as (prev: unknown) => unknown)(hookState[i])
+            : value
+          hookState[i] = next
+          updates.push(next)
+        }
+        return [hookState[i], set]
+      },
+      useRef(initial: unknown) {
+        const i = refs.length
+        if (refs[i] === undefined) refs[i] = { current: initial }
+        return refs[i]
+      },
+      useEffect(fn: () => void | (() => void)) { effects.push(fn) },
+    }
+    const cleanups: Array<() => void> = []
+    const runEffects = () => {
+      for (const effect of effects) {
+        const cleanup = effect()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+    }
+    const rendered = useCopyFeedback(React as never, options)
+    runEffects()
+    return {
+      rendered,
+      getCopiedId: () => hookState[0],
+      updates,
+      cleanups,
+      unmount: () => { for (const cleanup of cleanups) cleanup() },
+      rerunEffects: runEffects,
+    }
+  }
+
+  it('★ 卸载 cleanup 真的停掉 timer：删掉 useEffect 的 dispose 会在这里红', async () => {
+    vi.useFakeTimers()
+    try {
+      const harness = mount({ copy: async () => true })
+      await harness.rendered.copy('qwen3-8-flash')
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      expect(harness.cleanups.length, 'effect 必须返回 cleanup').toBe(1)
+      const before = harness.updates.length
+      harness.unmount()
+      vi.advanceTimersByTime(10_000)
+      expect(harness.updates.length, '★ 卸载后超时回调不得再 setState（cleanup 必须 dispose）').toBe(before)
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('卸载时复制仍在等待：resolve 后不 setState、不建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const pendingCopy = deferred()
+      const harness = mount({ copy: () => pendingCopy.promise })
+      const pending = harness.rendered.copy('qwen3-8-flash')
+      harness.unmount()
+      pendingCopy.resolve(true)
+      expect(await pending).toBe(false)
+      expect(harness.updates).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('严格模式 mount→cleanup→mount：activate 重新武装后复制仍然生效', async () => {
+    vi.useFakeTimers()
+    try {
+      const harness = mount({ copy: async () => true })
+      harness.unmount() // 模拟 StrictMode 的第一次 cleanup
+      harness.rerunEffects() // StrictMode 的第二次 setup：activate 重新武装
+      expect(await harness.rendered.copy('qwen3-8-flash')).toBe(true)
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1500)
+      expect(harness.getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

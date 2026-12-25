@@ -28,10 +28,11 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 // ⚠️ `contentHasImage` 是**值导入**（`auto-adapter.ts` 同款）：带图判定必须与宿主
 // capability 判据**同一函数**（它含 tool-result 递归），自己写一遍必然漂移。
-import { LlmAdapter, LlmError, ProviderRequestId, ReasoningEffortId, contentHasImage } from '@deepseek-ai/dsh-llm'
-import type { LlmErrorOptions } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ProviderRequestId, ReasoningEffortId, contentHasImage } from '@deepseek-ai/dsh-llm'
+import type { LlmErrorOptions, LlmModelBadge } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -44,7 +45,10 @@ import type { AccountPool } from './account-pool.js'
 // ⚠️ 只导入**类型**（拒绝表的结构）—— 运行时读写由装配层注入的 `rejections()` 承担，
 // 适配器不直接碰 `state.json`（保持「适配器不持有持久化」的分层）。
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } from './jet-hub-store.js'
-import { buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
+import { sourceKey, type AggregateAliases, type GroupAction } from './aggregate-aliases.js'
+import type { RpcAggregateCatalogResponse } from './types.js'
+import { clearGatewayCatalogCache } from './openai-gateway/models.js'
+import { applyModelAliases, buildVirtualModels, type CatalogModel, type VirtualModel } from './aggregate-catalog.js'
 import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 // ⚠️ `NEVER` / `UNUSABLE` **必须**从这里导入（Task 3 的共享底座）。它们从不在
 // `auto-adapter.ts` 里 `export` —— 从那里导入会编译失败（Task 3 复审已确认）。
@@ -55,6 +59,7 @@ import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 import {
   NEVER,
   UNUSABLE,
+  interleaveByProvider,
   pickDiversified,
   rankCandidates,
   resolveCandidateGate,
@@ -286,6 +291,15 @@ export const AGGREGATE_COLD_CONTEXT_WINDOW = 131_072
 export const AGGREGATE_FALLBACK_CONTEXT_WINDOW = 200_000
 
 /**
+ * 「按会话的 activeProvider」表（{@link AggregateAdapter.activeProviderBySessionModel}）
+ * 的**容量上界**（超过就淘汰最久未写的一条）。
+ *
+ * ⚠️ 必须有上界：这张表按 `sessionId\0modelKey` 一条，进程生命周期内只增不减
+ *（每个会话 × 每个模型一条）⇒ 长期运行会无界增长（对抗审计 P5）。
+ */
+const AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT = 512
+
+/**
  * 一条候选（provider + realId）的**能力缓存**：窗口 / 档位 / 图片。
  *
  * ⚠️ 三项**共用同一次 `resolveModelInfo` 调用** —— 这是把窗口推导做成
@@ -338,7 +352,41 @@ interface ContextWindowEntry {
   degraded: boolean
 }
 
+/**
+ * 「候选序为空」的**成因** —— **只服务于错误文案**，不参与路由与选号。
+ *
+ * ## 为什么要有它（issue #180 第 ③ 项）
+ *
+ * `targets.length === 0` 原先只有一句话，把**两种互斥的原因**混在一起：
+ * 「候选都在限流中（等一会儿自己会好）」与「本来就没有候选 / 候选未参与轮换
+ *（要用户去面板开）」。用户拿着前者会去重登录，拿着后者会干等 —— 两种都是误导。
+ *
+ * ## ⚠️ 判据必须是「能证明」，不是「猜」
+ *
+ * 只有从账号池里**真的读到**该 `(provider, realId)` 上的未来解禁时刻才归
+ * `rate-limited`；读不到就退回原文案（`no-candidates` / `unusable` 走同一句），
+ * 宁可少区分，不可编造一个「最近解禁」时间（本仓库红线：绝不编造数字）。
+ */
+type EmptyCandidateCause =
+  | { kind: 'no-candidates' }
+  | { kind: 'rate-limited'; resetAt: number; providers: string[] }
+
+/**
+ * `listAllAccounts()` 在「成因判定」这条路径上需要的**三个字段**。
+ *
+ * ⚠️ 用结构最小集而不是 `ProviderAccountEntry`：本判据只读 `provider` /
+ * `enabled` / `modelRateLimits`，绑到完整条目类型会让单测桩被迫造一堆无关字段
+ *（本仓库既有做法：`availableByModel` 同样只收窄到它真正要用的那个方法）。
+ */
+interface RateLimitAccountView {
+  provider?: string
+  enabled?: boolean
+  modelRateLimits?: Readonly<Record<string, number>>
+}
+
 export interface AggregateAdapterOptions {
+  /** 对已缓存的候选也复查当前账号权限。无信息的渠道沿用账号池判定。 */
+  modelRoutable?: (provider: string, model: string) => boolean
   accountPool: AccountPool
   /** 注入的当前时刻（测试用）。 */
   now?: () => number
@@ -411,6 +459,7 @@ export interface AggregateAdapterOptions {
    *（这是用户 2026-10-15 选定的默认态；已接入渠道不受影响）。
    */
   allowed?: () => AggregateAllowedMap
+  aliases?: AggregateAliases
   /**
    * 读取**手工顺序**表（虚拟模型 id → 候选键数组）。
    *
@@ -423,12 +472,36 @@ export interface AggregateAdapterOptions {
    * ⚠️ 省略时视为 `'expiry'`（升级前行为）。
    */
   orderMode?: () => 'expiry' | 'manual'
+  /**
+   * 取某渠道**适配器自己的**目录（同步、零网络），用于并回宿主 `listModels` 丢掉的
+   * 扩展字段（目前只需 `isFree`）。
+   *
+   * ## ⚠️ 为什么必须有它
+   *
+   * 宿主 `LlmRuntime.listModels(provider)` 不是透传，而是按白名单逐条**重建**对象
+   * （只保留 provider/id/name/description/inputModalities/badge）⇒ 各适配器在
+   * `listModels` 条目上带的 `isFree` **到不了这里**。而免费/付费分池只认
+   * `isFree === true`（或 id 字面免费标识）；qoder 的 `qmodel_38max` / `qfmodel`
+   * 与 opencode 的 `big-pickle` 的 id 里没有免费字样 ⇒ 没有这次并回，它们会落进
+   * 付费池，`-free` 池永远空着。
+   *
+   * 由装配层注入（`index.ts` 的 `modelAdapters` 晚于本适配器构造，故用可变引用）。
+   * 读数只按 id 对齐、只取 `isFree === true`（`false`/缺失一律不动，绝不编造）。
+   * 省略或抛错 ⇒ 按宿主给出的原始目录处理（不阻断目录刷新）。
+   */
+  catalogModels?: (provider: string) => readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
 }
 
 /** 聚合适配器。 */
 export class AggregateAdapter extends LlmAdapter {
   /** 上次目录读取结果（面板与 listModels 共用一次推导）。 */
   private catalog: VirtualModel[] = []
+  private baseCatalog: VirtualModel[] = []
+  // 保存路由目录（已过滤账号权限和手动开关），以便只替换点了刷新的渠道。
+  private providerCatalogs: Record<string, readonly CatalogModel[]> = {}
+  private readonly manualVersions = new Map<string, number>()
+  private readonly baseGroups = new Map<string, VirtualModel>()
+  private aliasRevision = 0
   /** 上次推导时刻（目录缓存的判据）。 */
   private catalogAt = 0
   /**
@@ -475,6 +548,58 @@ export class AggregateAdapter extends LlmAdapter {
   private readonly choiceCache = new Map<string, { at: number; targets: DispatchTarget[] }>()
 
   /**
+   * 上一次 `candidatesFor` **实际追加**的后备候选条数（只服务于日志去重）。
+   *
+   * ⚠️ 为什么需要：`candidatesFor` 在 `choiceCache` 未命中时每 60 秒跑一次，
+   * 而健康部署里后备条数是**恒定**的 ⇒ 若每次建池都打一行，日志会被这条淹没
+   * （与 `terminalWarned` 同因：稳定的信息不该按周期重复）。
+   *
+   * ⚠️ 只记「非零」的那次：条数回到 0 时**不清零**（回到 0 是常规候选够用了，
+   * 下一次再追加同样条数时不必再打一遍）。已知的微小代价：若条数在 0 与 N 之间
+   * 反复震荡，N 只在第一次出现时留痕 —— 这是**刻意**的取舍（这条日志是诊断辅助，
+   * 不是审计流水）。
+   */
+  private lastFallbackCount = 0
+
+  /**
+   * 「上一次 `candidatesFor` 为空」的**成因**（键 = 虚拟模型 id）。
+   *
+   * ⚠️ 只服务于**错误文案**（{@link AggregateAdapter.emptyCandidatesMessage}），
+   * **不参与路由、不参与选号** —— 读它的只有 `prepareCall` 的
+   * `targets.length === 0` 分支。故意做成「旁路记录」而不是给 `candidatesFor`
+   * 换返回值：那个返回值是候选序本身，改形状会波及 `dispatch` 与全部既有用例，
+   * 而本条需求只是「让报错说真话」。
+   *
+   * ⚠️ 必须**按模型**分别记（不能一个字段）：`prepareCall` 可能并发（多会话同时
+   * 发消息），共用一格会让 A 模型的成因盖掉 B 模型的。
+   *
+   * ⚠️ 非空时**删除**该键（不是留着）：留着会让「上次为空」的成因去解释一个
+   * 已经恢复的模型 —— 而空候选不进 `choiceCache`（见那里的注释），下一次调用
+   * 必然重算，故删掉不会丢信息。
+   */
+  private readonly emptyCandidateCause = new Map<string, EmptyCandidateCause>()
+
+  /**
+   * **跨会话的 provider 占用表**（用户报障：多个任务同时用同一提供商被风控）。
+   *
+   * `provider → (占用它的会话 id → 该会话当前的在飞占用数)`。同一时刻，**不同会话**
+   * 不应同时打同一个 provider（否则并发集中在一家、触发风控）；**同一会话**的并发
+   * 请求（主回复 + 标题 + 压缩）则允许共用。
+   *
+   * ⚠️ 必须是**可计数**的（`Map<provider, Map<sessionId, number>>`）而不是
+   * `Set<sessionId>`：同会话两个并发请求里先结束的那个**只能扣掉自己那一份**，
+   * 否则它会顺手清掉另一个仍在飞的请求的占用 ⇒ 互斥形同虚设。计数归零才删键。
+   *
+   * ⚠️ **进程内、不落盘、重启归零**：本表是「此刻谁在用谁」的瞬时状态，与
+   * `dispatchLoad`（账号级负载窗口）互补 —— 后者管「同 provider 内多账号摊开」，
+   * 本表管「跨会话的 provider 互斥」。
+   *
+   * ⚠️ **仅用于聚合路由**（在多个 provider 之间选一个时生效）；直连是用户明确
+   * 指定的 provider，不参与互斥。
+   */
+  private readonly providerClaims = new Map<string, Map<string, number>>()
+
+  /**
    * 「上次**实际**转发成功的渠道」——按虚拟模型分别记录（P3，供用量徽标显示）。
    *
    * ## ⚠️ 语义是**真实历史**，不是预测
@@ -492,6 +617,21 @@ export class AggregateAdapter extends LlmAdapter {
    * 本表记录的是**实际结果**（已发生）——两者不可互相推导。
    */
   private readonly activeProviderByModel = new Map<string, string>()
+
+  /**
+   * **按会话**的「上次实际转发成功的渠道」：键 `${sessionId}\u0000${modelKey}`。
+   *
+   * ## 为什么必须按会话分开（用户报障 2026-12-18）
+   *
+   * 用户截图里胶囊显示 `Loomy (讯飞) · 4909积分`，而他当前会话实际用的不是 Loomy。
+   * 根因：`activeProviderByModel` 是**全局**的（只按模型键记），多个会话同时用
+   * `aggregate/auto` 时，A 会话最后成功走的是 Loomy ⇒ B 会话的徽标也显示 Loomy。
+   *
+   * ⇒ 徽标问「**这个会话**上次实际用的渠道」时按会话键查；`sessionId` 缺省
+   *（老客户端 / 非会话调用）仍退回旧的按模型键语义，行为不变。
+   * ⚠️ 与 `activeProviderByModel` 一样：进程内、不落盘、重启归零。
+   */
+  private readonly activeProviderBySessionModel = new Map<string, string>()
 
   /**
    * 每个候选（`provider\0realId`）的**能力**缓存：窗口 / 档位 / 图片。
@@ -643,6 +783,27 @@ export class AggregateAdapter extends LlmAdapter {
    * @returns 应拒绝的 `provider\u0000realId` 集合（**已展开为渠道级**，若降级发生）
    */
   rejectedFor(virtual: { key: string; candidates: readonly { provider: string; realId: string }[] }): ReadonlySet<string> {
+    if (!this.baseGroups.size) return this.baseRejections(virtual)
+    // 按原分组计算 id 漂移降级，否则拆出一条被拒候选会连带拒绝留在原组的同渠道候选。
+    const checked = new Map<VirtualModel, ReadonlySet<string>>()
+    const out = new Set<string>()
+    for (const candidate of virtual.candidates) {
+      const key = sourceKey(candidate)
+      const group = this.baseGroups.get(key)
+      if (!group) continue
+      const rejected = checked.get(group) ?? this.baseRejections(group)
+      checked.set(group, rejected)
+      if (rejected.has(key)) out.add(key)
+    }
+    return out
+  }
+
+  /** 分组变动仅改变入口，读写候选开关始终使用同一持久化键。 */
+  gateKey(canonicalId: string, provider: string, realId: string): string {
+    return this.baseGroups.get(sourceKey({ provider, realId }))?.key ?? canonicalId
+  }
+
+  private baseRejections(virtual: { key: string; candidates: readonly { provider: string; realId: string }[] }): ReadonlySet<string> {
     const table = this.options.rejections?.() ?? {}
     const byProvider = table[virtual.key]
     const out = new Set<string>()
@@ -739,13 +900,37 @@ export class AggregateAdapter extends LlmAdapter {
    *   **插入顺序**而非「最近写入顺序」（覆盖已存在的键**不改变**其位置）。
    *   ⚠️ 故这里**显式维护一个「最近写入」指针**，而不是依赖迭代顺序
    *   （否则「切回一个之前用过的渠道」时顺序会错，徽标显示旧渠道）。
+   * @param sessionId - **当前会话 id**（可选，2026-12-18 加，用户报障：胶囊显示的
+   *   provider 与实际不一致）。给了就优先查「这个会话 + 这个模型」的记录；
+   *   该会话还没有记录时回落到按模型键的旧语义（不返回 `null`，避免老会话首帧空白）。
    * @returns 渠道 id；无历史时 `null`（调用方据此**不渲染**徽标）。
    */
-  activeProvider(canonicalId?: string): string | null {
+  activeProvider(canonicalId?: string, sessionId?: string): string | null {
+    if (typeof sessionId === 'string' && sessionId.length > 0
+      && typeof canonicalId === 'string' && canonicalId.length > 0) {
+      const bySession = this.activeProviderBySessionModel.get(`${sessionId}\u0000${canonicalId}`)
+      if (bySession !== undefined) return bySession
+    }
     if (typeof canonicalId === 'string' && canonicalId.length > 0) {
       return this.activeProviderByModel.get(canonicalId) ?? null
     }
     return this.lastActiveProvider
+  }
+
+  /**
+   * 记一条「按会话」的 activeProvider，并按**容量上界**裁剪（LRU，靠 Map 的插入序）。
+   *
+   * ⚠️ 上界见 {@link AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT}（512）：每写一条先
+   *    delete 再 set（把它刷到「最近写入」的位置），超限就删最久未写的那条。
+   */
+  private rememberSessionActiveProvider(key: string, provider: string): void {
+    this.activeProviderBySessionModel.delete(key)
+    this.activeProviderBySessionModel.set(key, provider)
+    while (this.activeProviderBySessionModel.size > AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT) {
+      const oldest = this.activeProviderBySessionModel.keys().next().value
+      if (oldest === undefined) break
+      this.activeProviderBySessionModel.delete(oldest)
+    }
   }
 
   /** 最近一次（任意虚拟模型）实际转发成功的渠道；无历史时 `null`。 */
@@ -838,26 +1023,22 @@ export class AggregateAdapter extends LlmAdapter {
    *   ⚠️ 只有**用户显式点刷新**时才传 `true`：`listModels` 等高频路径必须继续走缓存，
    *   否则每次打开模型选择器都会重推整个目录。
    */
-  async describeCatalog(force = false, signal?: AbortSignal): Promise<{
-    models: Array<{
-      canonicalId: string
-      name: string
-      candidates: Array<{
-        provider: string
-        realId: string
-        realName: string
-        price: number
-        viaPatch: boolean
-        rejected: boolean
-        state: CandidateGate
-        expiryWired: boolean
-      }>
-      order: string[]
-    }>
-    orderMode: 'expiry' | 'manual'
-  }> {
+  async describeCatalog(force = false, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse> {
     const catalog = await this.refreshCatalog(force, signal)
-    const models = catalog.map((virtual) => {
+    /**
+     * 面板的「刷新」是**真的重读了渠道目录** ⇒ 路由缓存必须跟着失效：否则
+     * `choiceCache`（60 秒）里仍留着刷新前的候选序，紧接着的请求仍会打到
+     * 已被替换掉的旧候选（双审 B 实测：目录已变、`candidatesFor` 仍返回旧候选）。
+     * 只在 force 时清 —— 普通读目录不需要也不应该动路由缓存。
+     */
+    if (force) this.resetRoutingAfterRefresh()
+    const store = this.options.aliases
+    const metadata = (key: string) => ({
+      defaultName: canonicalDisplayName(key),
+      hasCustomName: store?.names.has(key) === true,
+      customGroup: store?.groups.has(key) === true,
+    })
+    const models: RpcAggregateCatalogResponse['models'] = catalog.map((virtual) => {
       // ⚠️ 用 `rejectedFor`（含 D4 的 id 漂移降级）的**信息**，但三态判定统一走
       //    `gateOf`（唯一判据）—— 两者读的是同一张拒绝表，`gateOf` 内部用
       //    「该键在不在降级后的集合里」表达，故不会出现第二套判据。
@@ -882,6 +1063,16 @@ export class AggregateAdapter extends LlmAdapter {
           price: candidate.price,
           // ⚠️ 面板据此标 `⚠️补丁`（规格 §7.1）—— 补丁条目是人工核查的重点。
           viaPatch: candidate.via === 'patch',
+          // ⚠️ `defaultKey` **必须**条件展开（对抗审计建议 7）：写成
+          //    `{ defaultKey: candidate.defaultKey }` 会给每条**没被覆盖过**的候选
+          //    留一个「存在但 undefined」的自有键，而 `JSON.stringify` 在 RPC 边界上
+          //    又把它丢掉 ⇒ 宿主内存里的目录与面板拿到的目录在 `toEqual` /
+          //    `Object.hasOwn` 两类判据上分叉（`via` 是必有的，不必条件展开）。
+          //    口径与 `applyModelAliases` 一致：`defaultKey` 只对覆盖过的候选存在。
+          ...(this.options.aliases && {
+            via: candidate.via,
+            ...(candidate.defaultKey === undefined ? {} : { defaultKey: candidate.defaultKey }),
+          }),
           // ⚠️ 语义收窄：本字段现在等于「当前不参与轮换」（含默认不参与）。
           rejected: state !== 'allowed',
           state,
@@ -894,6 +1085,7 @@ export class AggregateAdapter extends LlmAdapter {
       const order = (this.options.order?.() ?? {})[virtual.key]?.filter((key) => currentKeys.has(key)) ?? []
       return {
         canonicalId: virtual.key,
+        ...(store && metadata(virtual.key)),
         name: this.nameOf(virtual),
         candidates,
         order,
@@ -902,7 +1094,20 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ `orderMode` **由宿主下发**（不是让客户端从「顺序表非空」推导：用户可以切到
     //    手工模式却一条都没拖过 ⇒ 面板会显示成「按临期」，与宿主实际用的一致但**不是
     //    用户选的那个**，下次切换就会「跳」）。
-    return { models, orderMode: this.options.orderMode?.() === 'manual' ? 'manual' : 'expiry' }
+    // 空组只补在管理视图，绝不进入运行目录、关闭快照或 auto 候选池。
+    if (store) {
+      const live = new Set(catalog.map(m => m.key))
+      for (const id of store.groups) {
+        if (!live.has(id)) models.push({
+          canonicalId: id, name: store.names.get(id) ?? canonicalDisplayName(id),
+          ...metadata(id), candidates: [], order: [],
+        })
+      }
+    }
+    return {
+      models, orderMode: this.options.orderMode?.() === 'manual' ? 'manual' : 'expiry',
+      ...(store && { aliases: [...store.entries.values()], customNames: Object.fromEntries(store.names), aliasWarning: store.warning }),
+    }
   }
 
   /**
@@ -932,7 +1137,7 @@ export class AggregateAdapter extends LlmAdapter {
     return resolveCandidateGate({
       // ⚠️ 用**降级后**的集合（D4：渠道级拒绝也算该候选被拒）。
       rejected: rejectedSet.has(`${provider}\u0000${realId}`),
-      allowed: (this.options.allowed?.() ?? {})[canonicalId]?.[provider]?.[realId] === true,
+      allowed: (this.options.allowed?.() ?? {})[this.gateKey(canonicalId, provider, realId)]?.[provider]?.[realId] === true,
       expiryWired: WIRED_EXPIRY_PROVIDERS.includes(provider),
     })
   }
@@ -968,6 +1173,7 @@ export class AggregateAdapter extends LlmAdapter {
     //   （那才是语义）。
     const orderParts = Object.keys(order).sort().map((key) => `${key}=${order[key]!.join(',')}`)
     return [
+      String(this.aliasRevision),
       enabledKeys(this.options.rejections?.() ?? {}).join('\u0001'),
       enabledKeys(this.options.allowed?.() ?? {}).join('\u0001'),
       orderParts.join('\u0002'),
@@ -984,6 +1190,13 @@ export class AggregateAdapter extends LlmAdapter {
    *
    * ⚠️ 未排在数组里的候选返回 `undefined` ⇒ `rankCandidates` 把它们按
    *    **临期↑ → 倍率↑** 追加在已排过的**之后**（新增候补因此不会消失）。
+    *
+    * ⚠️ **已知限制：本函数对 `auto` 的后备候选不生效**（`candidatesFor` 的
+    *    `backup`）。原因：`auto` 恒为 `undefined`（上一条取舍），且后备是在
+    *    `rankCandidates` **之后** concat 的 —— 它的先后 = `this.catalog` 的遍历序。
+    *    影响面很小：后备本来就排在全部常规候选之后，用户拖拽表达的是「常规里
+    *    谁先」，与后备的相对位置无关。**不打算实现**（面板也没有给后备候选的拖拽
+    *    入口）；这里登记，避免下一个人把它当成缺陷重新排查。
    */
   private manualRankOf(model: string): ((candidate: RankedCandidate) => number | undefined) | undefined {
     if (model === AGGREGATE_AUTO_MODEL) return undefined
@@ -1050,14 +1263,15 @@ export class AggregateAdapter extends LlmAdapter {
     //    ⚠️ 与模块头铁律一致：「中止 **立刻抛 `AbortError`**，绝不折算」。
     signal?.throwIfAborted()
 
+    const versions = new Map(this.manualVersions)
     const providers = this.providerIds()
-    const catalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+    const catalogs: Record<string, readonly CatalogModel[]> = {}
     for (const provider of providers) {
       try {
         // ⚠️ `LlmRuntime.listModels(provider)` 只接受一个参数、**没有 signal 通道**
         //   （`dsh-llm/lib/index.js:1471`），故无法把 signal 透传下去；中止靠
         //    下面 catch 里的 `isAbortLike` 与循环开头的 `throwIfAborted` 兜住。
-        catalogs[provider] = await this.ctx.llm.listModels(provider)
+        catalogs[provider] = this.mergeDirectoryFreeFlags(provider, await this.ctx.llm.listModels(provider))
       } catch (error) {
         // ⚠️ **中止不得被吞成 warn**（本函数此前正是这样：把「用户取消」记成
         //    「读目录失败」并继续，且把截断结果缓存 60 秒）。
@@ -1097,10 +1311,115 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⚠️ `auto` **不参与**任何过滤（它不在 `this.catalog` 里，由 `listModels` /
     //    `listAllModels` 单独合成）。
-    //
+    // 较早发起的整表读取不能覆盖期间手动刷新的渠道。
+    for (const provider of providers) {
+      if (versions.get(provider) !== this.manualVersions.get(provider)) {
+        catalogs[provider] = this.providerCatalogs[provider] ?? []
+      }
+    }
+    this.providerCatalogs = catalogs
+    this.baseCatalog = buildVirtualModels(catalogs)
+    return this.applyCatalog(now)
+  }
+
+  /** 聚合页刷新重算目录。子渠道刷新只替换它的快照，不延长其它渠道的 TTL。 */
+  async refreshForPanel(): Promise<void> {
+    await this.refreshCatalog(true)
+    this.resetRoutingAfterRefresh()
+  }
+
+  /**
+   * 把适配器目录里的 `isFree: true` 按 id 并回宿主重建过的条目。
+   *
+   * ⚠️ 必须同时在 `refreshCatalog`（`ctx.llm.listModels`）与 `updateProviderCatalog`
+   * （手动刷新，RPC 传的也是 `llm.listModels` 的结果）两处调用：只并一处会让
+   * 「手动刷新后免费模型掉回付费池」。
+   */
+  private mergeDirectoryFreeFlags<T extends { id: string }>(provider: string, models: readonly T[]): (T & { isFree?: boolean })[] {
+    let raw: readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
+    try {
+      raw = this.options.catalogModels?.(provider)
+    } catch (error) {
+      this.ctx.logger?.warn?.(`[aggregate] 读取 ${provider} 适配器目录失败（按宿主目录处理）：${String(error)}`)
+      raw = undefined
+    }
+    if (!Array.isArray(raw) || raw.length === 0) return [...models]
+    const freeIds = new Set<string>()
+    for (const item of raw) {
+      if (item?.isFree === true && typeof item.id === 'string' && item.id.length > 0) freeIds.add(item.id)
+    }
+    if (freeIds.size === 0) return [...models]
+    return models.map((model) => (freeIds.has(model.id) ? { ...model, isFree: true } : model))
+  }
+
+  async updateProviderCatalog(provider: string, models: readonly { id: string; name?: string }[]): Promise<void> {
+    if (!this.providerIds().includes(provider)) return
+    this.manualVersions.set(provider, (this.manualVersions.get(provider) ?? 0) + 1)
+    this.providerCatalogs[provider] = this.mergeDirectoryFreeFlags(provider, models)
+    if (this.catalogAt !== 0) {
+      this.baseCatalog = buildVirtualModels(this.providerCatalogs)
+      await this.applyCatalog(this.catalogAt)
+    }
+    this.resetRoutingAfterRefresh()
+  }
+
+  private resetRoutingAfterRefresh(): void {
+    // 与别名更新同样隔离在途请求，避免旧候选在清缓存后被写回。
+    this.aliasRevision++
+    this.clearChoiceCache()
+    clearGatewayCatalogCache(this.ctx.llm)
+  }
+
+  private editingAliases = false
+
+  async setAlias(payload: unknown): Promise<void> {
+    return this.editAliases('setAlias', payload)
+  }
+
+  async editAliases(action: GroupAction | 'setAlias', payload: unknown): Promise<void> {
+    const store = this.options.aliases
+    if (!store) throw new Error('当前环境不支持保存映射')
+    if (this.editingAliases) throw new Error('正在更新映射，请稍后重试')
+    this.editingAliases = true
+    try {
+      if (!this.catalogAt && action !== 'setAlias') await this.refreshCatalog()
+      if (action === 'setAlias') store.update(payload, this.baseCatalog)
+      else {
+        const { order, commit } = store.planGroup(action, payload, this.baseCatalog, this.catalog)
+        // ⚠️⚠️ **改名必须整批迁移 `state.json` 里的两份用户状态**（2026-12-19 双审 B1）：
+        //    手工顺序表 + 模型级关闭位。判据是 `order`（`planGroup` 只在
+        //    「`renameGroup` 且 from ≠ to」时给出它），**不是**「顺序表里有没有 from」——
+        //    原先只在有顺序时进迁移，于是「关掉 qwen4-max → 改名」会把关闭位丢在旧 ID 上
+        //    ⇒ 新 ID **静默重新开启**，且旧 ID 的关闭记录永久残留（将来同 ID 新组天生隐藏）。
+        if (order) await this.options.accountPool.migrateAggregateIdentity(AGGREGATE_PROVIDER, order.from, order.to, commit)
+        else commit()
+      }
+      await this.aliasesChanged()
+    } finally {
+      this.editingAliases = false
+    }
+  }
+
+  private async aliasesChanged(): Promise<void> {
+    // 复用上次渠道快照，不延长其 TTL。版本号隔离修改前仍在途的选型请求。
+    this.aliasRevision++
+    this.clearChoiceCache()
+    this.activeProviderByModel.clear()
+    this.activeProviderBySessionModel.clear()
+    await this.applyCatalog(this.catalogAt)
+    clearGatewayCatalogCache(this.ctx.llm)
+  }
+
+  private async applyCatalog(now: number): Promise<VirtualModel[]> {
     // ⚠️ 先记下**上一次**推导出的全量目录（下面的判据要用它判断「用户关的是整个 provider」）。
     const previousIds = [AGGREGATE_AUTO_MODEL, ...this.catalog.map((m) => m.key)]
-    const derived = buildVirtualModels(catalogs)
+    const derived = applyModelAliases(this.baseCatalog, this.options.aliases?.entries, this.options.aliases?.names)
+    this.baseGroups.clear()
+    if (derived !== this.baseCatalog) {
+      for (const group of this.baseCatalog) {
+        for (const c of group.candidates) this.baseGroups.set(sourceKey(c), group)
+      }
+    }
     // ⚠️ 判断「目录是否真的变了」用的是**推导结果**而不是「这次是否真读了上游」
     //   （`refreshCatalog` 也会被 `force` 或 TTL 过期触发，而重推的可能是同一份目录）。
     const changed = !this.sameCatalogAs(derived)
@@ -1121,6 +1440,9 @@ export class AggregateAdapter extends LlmAdapter {
     this.contextWindowCache.clear()
     this.capabilityFailureCache.clear()
     this.capabilityInFlight.clear()
+    // ⚠️ 空候选成因也随目录失效：它记的是「上一次为什么没有候选」，而目录一变
+    //    候选表就换了（这正是 `prepareCall` 报错文案要解释的东西）。
+    this.emptyCandidateCause.clear()
     // ⚠️⚠️ **维持「整个 provider 已关闭」的语义**（真实缺陷，实测复现）。
     //
     // ## 机制（本适配器的**动态目录**与宿主「一键关闭」的**快照**假设相撞）
@@ -1206,7 +1528,7 @@ export class AggregateAdapter extends LlmAdapter {
         const ca = a.candidates[j]!
         const cb = b.candidates[j]!
         if (ca.provider !== cb.provider || ca.realId !== cb.realId) return false
-        if (ca.realName !== cb.realName || ca.price !== cb.price || ca.via !== cb.via) return false
+        if (ca.realName !== cb.realName || ca.price !== cb.price || ca.via !== cb.via || ca.defaultKey !== cb.defaultKey) return false
       }
     }
     return true
@@ -1344,7 +1666,8 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。决定「在不在候选表里」的是
     //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS` —— 而 qiniu **刻意不进
     //    那张表**：七牛云**没有余额端点**（用量只在控制台可见）⇒ 折算恒
-    //    `UNUSABLE`，与 cline / raccoon / gemini 同格。它已登记在
+    //    `UNUSABLE`，与 cline / gemini / opencode / codely / qurwork 同格
+    //    （raccoon **已于 2026-12-19 接入**，不再是同格样本）。它已登记在
     //    `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED` 豁免表里，
     //    由「豁免理由被验证」那条用例钉住。
     'qiniu',
@@ -1375,6 +1698,54 @@ export class AggregateAdapter extends LlmAdapter {
     // 永远不可见（**静默**）。它是 `x-api-key: sk-…` 的按量付费网关，
     // 与 MonkeyCode 两站的 oma_ 凭据/每日额度完全无关，只是同源上游。
     'baizhi',
+    // QuWork（2026-12-08）：`channel: true` ⇒ 必须进本清单，否则它的模型
+    // **永不进聚合目录、静默不可见**。
+    //
+    // ⚠️ 本数组只是第一道门（模型层归并）。QuWork **未接入**
+    //    `WIRED_EXPIRY_PROVIDERS`（没有可用的到期/重置时刻端点）⇒ 候选层仍会
+    //    被那张表剔掉，与 qiniu 同格；它登记在 `expiry-runtime-parity.spec.ts`
+    //    的 `NOT_EXPIRY_WIRED` 豁免表里。
+    'qurwork',
+    // DevEco Code（2026-12-12）：`channel: true` ⇒ 必须进本清单，否则它的模型
+    // （GLM-5.3 / DeepSeek-V4.1-Flash-1017）**永不进聚合目录、静默不可见**。
+    //
+    // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。第二道门是
+    //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`（决定「在不在候选表里」）
+    //    —— 本家**已接入**（2026-12-19，PR #266）：折算原语 `devecoExpiry`，
+    //    口径与 modelscope / autoclaw / marvis **同格** ——
+    //    **无逐包到期时间 ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE`**。
+    //
+    //    📌 **它有余额端点**（registry 里 `credits: { balance: true, dailyCheckin: false }`，
+    //    `src/deveco-credits.ts` 的 `fetchDevecoCreditBalance` 真的接了
+    //    `/codeGenie/credit/query` + 配额回退），缺的**只是逐包临期档的数据源**：
+    //    积分端点只回三个聚合标量（`availableCredit` / `totalUsedCredit` /
+    //    `totalGrantedCredit`），配额回退端点只有**窗口级** `nextResetTime`
+    //    （映射为包的 `cycleEndTime`）—— 两者都**没有逐包到期 / 永久锁定元数据**。
+    //    ⇒ **窗口级重置时刻不得当逐包扣费截止**（那会把长期积分误判成「马上作废」，
+    //    轻则排到最前、重则在重置瞬间被整渠道剔除），故按「有余额即长期、
+    //    烧光即剔除」折算。
+    //    ⚠️ 已知代价（用户已知并接受）：烧光时不会被提前剔出轮换，会先失败一次再换号。
+    //
+    //    ⚠️⚠️ **不要按旧注释把它加回豁免表**：这段注释在 2026-12-12 曾写「本家
+    //    **不接**临期折算 / `expiryOf('deveco')` 恒 `undefined` / 登记在
+    //    `NOT_EXPIRY_WIRED` / **也别把它加进 `WIRED_EXPIRY_PROVIDERS`**」——
+    //    那是**反向指令**，照做会把 PR #266 的修复整块撤掉，症状是用户再次报障
+    //    「有额度却进不了候选池」且**零报错零日志**。清单与豁免表**重叠**本身就是
+    //    「豁免是假的」那条不变式的失败形态（清单才是真的）。
+    //    ⚠️ 三处必须同改：本数组 + `aggregate-expiry.ts` 的清单 + `provider-expiry.ts`
+    //    的条目（客户端 `AGG_WIRED_CHANNEL_IDS` 也要集合相等，有 spec 守着）。
+    'deveco',
+    // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
+    //    它的模型**永不进聚合、静默不可见**。
+    //    ⚠️⚠️ 本数组只是**第一道门**；决定候选表可见性的是
+    //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS` —— 两站都已登记
+    //    （`agnescodeExpiry`：有余额即 `NEVER`、烧光即 `UNUSABLE`，因为订阅池
+    //    只给两个标量桶、没有任何逐笔日期）。
+    //    该陷阱（只改本数组、忘了那张表 ⇒ 候选层被静默剔掉）已复发 7 次。
+    'agnescode',
+    'agnescodeintl',
+    'today',
+    'todayintl',
     // officeace（2026-10-12）：华为 MaaS 云端直连渠道，`channel: true`
     // ⇒ 必须进聚合目录，否则它的模型**永不进聚合、静默不可见**。
     // ⚠️ 本数组**只是第一道门**（模型层归并）。真正决定「在不在候选表里」的是
@@ -1462,6 +1833,10 @@ export class AggregateAdapter extends LlmAdapter {
     //    （折算原语 `marvisExpiry`，属「有余额但不下发到期时间」那一类：
     //    有余额即 `NEVER`、烧光即 `UNUSABLE`）。
     'marvis',
+    // ⚠️ 豆包（doubao，2026-11-28）：已接入模型目录、余额与临期折算，三处同改
+    //    （本数组 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
+    'doubao',
+    'qwenwork', 'qwenworkintl',
   ])
 
   /**
@@ -1523,6 +1898,24 @@ export class AggregateAdapter extends LlmAdapter {
     //（冷启动时那次推导要打全部渠道的上游，纯属浪费）。
     if (this.options.accountPool.providerClosedFor?.(AGGREGATE_PROVIDER) === true) return []
     const models = await this.catalogForListModels()
+    /**
+     * ⚠️⚠️ **关闭态记录的是「那个模型 ID」，不是「那条来源」** —— 这是**有意的**
+     * 语义，不是漏继承（双审 B1 定案，别改成「新组继承 base 组的关闭位」）。
+     *
+     * 黑名单（`disabledModelsFor`）按**目标组 key**（= 对外的模型 ID）过滤，
+     * 而候选级的 `allowed` / `rejected` 走 `gateKey`（**原**分组 key）。于是：
+     *
+     * | 操作 | 结果 |
+     * |---|---|
+     * | 关闭 `qwen4-max` | 该 ID 从选择器消失 |
+     * | 再把一条候选拆到新组 `separate` | `separate` **以 allowed 出现**（原 ID 仍隐藏） |
+     *
+     * 理由：拆分产生的是**新 ID**，而用户做这件事的目的正是「拿到一个干净入口」；
+     * 若新 ID 继承 base 组的关闭位，拆出来仍旧不可用 ⇒ 「拆分」功能自相矛盾。
+     * 「关闭」记的是 ID 的话，新 ID 默认开启才合乎 id 语义（用户要关就单独关它）。
+     * 行为由 `tests/unit/aggregate-aliases.spec.ts` 的「关闭的是模型 ID」一条钉住，
+     * README 的「模型映射」一节也写明了这句。
+     */
     const disabled = this.options.accountPool.disabledModelsFor(AGGREGATE_PROVIDER)
     const entries: LlmModelInfo[] = []
     if (!disabled.has(AGGREGATE_AUTO_MODEL)) entries.push(this.autoModelInfo())
@@ -1537,10 +1930,13 @@ export class AggregateAdapter extends LlmAdapter {
        * 未命中就不声明（与「未知」同义，不猜）。
        */
       const contextWindow = this.cachedContextWindowOf(model.key)
+      // ★ issue #100：倍率走 `badge`，`name` 只承担模型身份（维护者拍板的那一条）。
+      const badge = this.pickerBadgeOf(model)
       const entry: LlmModelInfo & { contextWindow?: number } = {
         provider,
         id: model.key,
-        name: this.pickerNameOf(model),
+        name: this.nameOf(model),
+        ...(badge === undefined ? {} : { badge }),
         inputModalities: ['text', 'image'],
         ...contextWindow === undefined ? {} : { contextWindow },
       }
@@ -1703,7 +2099,7 @@ export class AggregateAdapter extends LlmAdapter {
   listAllModels(): readonly { id: string; name: string }[] {
     return [
       { id: AGGREGATE_AUTO_MODEL, name: this.autoModelInfo().name },
-      ...this.catalog.map((model) => ({ id: model.key, name: this.pickerNameOf(model) })),
+      ...this.catalog.map((model) => ({ id: model.key, name: this.nameOf(model) })),
     ]
   }
 
@@ -1844,7 +2240,24 @@ export class AggregateAdapter extends LlmAdapter {
    * ⚠️ 只用于 `listModels` / `listAllModels`（选择器与设置页「显示列表」）。
    * **不得**用于 `resolveModel` / `describeCatalog` —— 见 {@link nameOf} 的注释。
    */
-  private pickerNameOf(model: VirtualModel): string {
+  /**
+   * 虚拟模型在选择器里的**倍率徽标**（issue #100，维护者拍板的那一条）。
+   *
+   * ## 为什么倍率从 `name` 挪到 `badge`
+   *
+   * 原实现把倍率拼进展示名（`GLM-5.3 · 最低 x0.045`），维护者在 issue #100 里
+   * 逐字写「**这是本提案里最该做的一条**」：模型名应当只承担**身份**，倍率是
+   * 另一维信息 —— 拼在一起既让名字不可选（用户搜不到纯模型名），又让同一模型
+   * 在不同渠道组合下改名。
+   *
+   * ⚠️ 但**不能**直接把倍率丢掉（维护者同句：「去掉之后要另开一条通路显示倍率，
+   * 否则是信息丢失」）⇒ 走宿主 `LlmModelInfo.badge`（`dsh-llm` 0.2.2 起的通道，
+   * 本仓 `agnescode-product.ts` 也记过「选择器只有 description / badge 两条通道」）。
+   *
+   * ⚠️ 措辞**必须带「最低」**：见下面 `best` 的判据注释 —— 它是**下界**，
+   * 不是「本次就用这个价」。这条语义原本锁在用例里，现在锁在 badge 上。
+   */
+  private pickerBadgeOf(model: VirtualModel): LlmModelBadge | undefined {
     // ⚠️ 降级集合**算一次**（`rejectedFor` 含 D4 的 id 漂移降级，逐候选重算纯属浪费）。
     const rejected = this.rejectedFor(model)
     const prices = model.candidates
@@ -1854,18 +2267,19 @@ export class AggregateAdapter extends LlmAdapter {
       //    未接入候选**真的会参与**（赋 `NEVER`），它的价格该算进去。
       //
       // ⚠️ 若这里保留「已接入」判据：用户手工打开一个更便宜的未接入候选后，选择器里的
-      //    「· 最低 x0.03」会**说谎** —— 正是本方法头警告的那类误导。
+      //    「最低 x0.03」会**说谎** —— 正是本方法头警告的那类误导。
       //
       // ⚠️ `gateOf` 是同步、零网络的（只读注入的三张表）⇒ 本方法「同步 + 零网络」的
       //    契约不变（`listModels` / `listAllModels` 的渲染路径不能打网络）。
       .filter((candidate) => this.gateOf(model.key, candidate.provider, candidate.realId, rejected) === 'allowed')
       .map((candidate) => candidate.price)
       .filter((price) => Number.isFinite(price))
-    if (prices.length === 0) return model.name
+    if (prices.length === 0) return undefined
     const best = Math.min(...prices)
     // ⚠️ 「最低」二字不可省：见方法头那段实测 —— 省掉会让用户以为本次就用这个价。
-    return `${model.name} · 最低 ${best === 0 ? '免费' : `x${best}`}`
+    return { text: `最低 ${best === 0 ? '免费' : `x${best}`}`, tone: 'neutral' }
   }
+
 
   /**
    * 解析一个虚拟模型 —— **目录已有就用它；目录为空时立刻回保守元数据、绝不等待**。
@@ -1930,12 +2344,35 @@ export class AggregateAdapter extends LlmAdapter {
   ): Promise<LlmResolvedModelInfo> {
     // ⚠️ 中止必须在最前面查（理由见方法头最后一段）。
     signal?.throwIfAborted()
-    // ⚠️⚠️ **目录为空 ⇒ 冷帧**：立刻回保守元数据 + 触后台读取，**不 await**。
+    // ⚠️⚠️ **目录为空 ⇒ 冷帧 / 降级态**：立刻回保守元数据 + 触后台读取，**不 await**。
     //    这条判据（`this.catalog.length === 0`）与 `ensureCatalog` 的短路判据
     //    **逐字同源** ⇒ 「已有目录」的两条路径不会给出两套答案。
+    //    ⚠️ 此时**无法**区分「该 ID 是空组」与「它的候选全挂在离线渠道上」⇒ 只对
+    //    自定义组保留降级期的专属提示，其余回保守元数据（见 {@link coldModelInfo}）。
     if (this.catalog.length === 0) {
+      if (this.catalogAt !== 0 && this.options.aliases?.groups.has(model)) {
+        throw new LlmError('空分组尚未添加候选', 'INVALID_REQUEST')
+      }
       this.startBackgroundCatalogRefresh()
       return this.coldModelInfo(provider, model)
+    }
+    // ⚠️⚠️ **空分组的专用文案**（真实缺陷，2026-12-19 双审 B3）：判据必须是
+    //    「**该 ID** 在 `aliases.groups` 里、但不在**运行目录**里」。
+    //
+    //    原判据写的是 `this.catalog.length === 0`（= **整个目录为空**，那是降级态），
+    //    于是这句文案**只在降级态可达** —— 正常情况（其它组有候选、目录非空）
+    //    永远走下面的「未知模型」通用报错。用户建了个空组、选中它发消息，看到的是
+    //    「未知模型「solo」。当前可用：auto…」，完全读不出「这是你自己建的空组，
+    //    加个候选就能用」。用例原先也只断言 `rejects.toThrow()`（走的是通用路径）⇒
+    //    「文案是否可达」零覆盖。
+    //
+    //    ⚠️ 与面板的 `isEmptyGroup`（`customGroup === true && candidates.length === 0`）
+    //    **同口径**：候选全在离线渠道上时，面板也把该组显示成空分组。
+    if (this.options.aliases?.groups.has(model) && !this.catalog.some((entry) => entry.key === model)) {
+      throw new LlmError(
+        `空分组「${model}」尚未添加候选，加入候选后才会进入运行目录`,
+        'INVALID_REQUEST',
+      )
     }
     if (model === AGGREGATE_AUTO_MODEL) {
       const info = this.autoModelInfo()
@@ -2002,7 +2439,7 @@ export class AggregateAdapter extends LlmAdapter {
       id: model,
       // ⚠️ `auto` 用它自己的那个名字（它不是虚拟模型，`canonicalDisplayName('auto')`
       //    会把键原样返回成 `auto`，与热路径的「Auto（聚合 · 跨渠道）」不一致）。
-      name: model === AGGREGATE_AUTO_MODEL ? this.autoModelInfo().name : canonicalDisplayName(model),
+      name: model === AGGREGATE_AUTO_MODEL ? this.autoModelInfo().name : this.options.aliases?.names.get(model) ?? canonicalDisplayName(model),
       inputModalities: ['text', 'image'],
       context: { contextWindow: AGGREGATE_COLD_CONTEXT_WINDOW },
     }
@@ -2109,12 +2546,22 @@ export class AggregateAdapter extends LlmAdapter {
       //    用户会把它读成「我明明登录了渠道却报没账号」（本仓库反复修的误导性报错）。
       //    ⚠️ 错误码保持 `MISSING_CREDENTIAL` **不变**：改码会翻转宿主的错误分类与既有用例，
       //    本处要的只是让 message 说真话。
+      //
+      // ⚠️⚠️ **2026-12-15（issue #180 ③）：先分清「限流中」与「本来就没有候选」。**
+      //
+      //    原先这里一律报「没有任何可用候选（渠道被关闭、模型被关、所有渠道都无可用
+      //    账号，或未参与轮换）」。但两个**互斥**的成因被混成一句，用户会走错路：
+      //
+      //    | 真实成因 | 用户该做什么 | 原文案给出的暗示 |
+      //    | --- | --- | --- |
+      //    | 候选**都在限流中**（会自己好） | 等解禁 / 换别的模型 | 「去面板检查、去重登录」❌ |
+      //    | 候选**本来就没有**（未接入/被用户拒绝） | 去面板打开候选 | 干等 ❌ |
+      //
+      //    现在：能**证明**是限流（账号池里真有该 `(provider, realId)` 的未来解禁时刻）
+      //    就报「候选都在限流中 + 最近解禁 HH:MM（约 N 分钟后）」；证明不了就**原样**
+      //    保留上面那句。⚠️ 只改可观测性：错误码、候选序、选号逻辑一个字都没动。
       throw new LlmError(
-        `aggregate: 「${model}」当前没有任何可用候选（渠道被关闭、模型被关、`
-        + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换）。'
-        + '请在 Jet Hub 设置页的「聚合」面板里检查各候选是否参与轮换'
-        + '（无临期积分的候选默认不参与，可逐条打开），'
-        + '或换用「聚合（跨渠道临期优先）」分组下的其它模型、或直连对应渠道使用该模型。',
+        this.emptyCandidatesMessage(model),
         'MISSING_CREDENTIAL',
       )
     }
@@ -2199,23 +2646,55 @@ export class AggregateAdapter extends LlmAdapter {
     //    ⚠️ `auto` 分支的拒绝键是**空串**（`auto` 不是虚拟模型，没有自己的拒绝表）——
     //    这不代表「auto 不受拒绝影响」：`auto` 的池是**所有虚拟模型的候选并集**，
     //    故下面在遍历每个 virtual 时**按那个 virtual 的键**取拒绝集。
+    // ⚠️⚠️ `auto` 分支并行构建**两张池**：
+    //   - `pool`（常规）：只纳入 `gateOf === 'allowed'` 的候选。
+    //   - `autoFallbackPool`：纳入 `gateOf !== 'rejected'` 的候选（allowed + default-rejected），
+    //     即所有**未被用户显式拒绝**的候选，含未接入临期折算、默认不参与轮换的渠道。
+    //     用途：作为后备排在常规候选之后，让「探测说有余额、推理额度不足」的候选失败后
+    //     dispatch 仍有下一家可切，而不是把 QUOTA 抛给整个 run 或报「无供应商可用」。
+    //     ⚠️⚠️ **判据是「常规填不满 `limit` 时才填兜底」，不是「常规刚好 = limit」**：
+    //     常规候选先按原算法（`pickDiversified` / `interleaveByProvider`）取满，
+    //     只有`primary.length < limit` 时兜底才补**剩下的空位**（见下方 `picked`）。
+    //     反例（本 PR 初版即误在此）：把兜底先 concat 进 `ranked` 再一起
+    //     `pickDiversified` —— 兜底会在**第一轮**就按 provider 配额占位，而常规的
+    //     「第 3+ 名」要等补齐轮 ⇒ 不是「排在常规之后」，而是「排在常规前 quota 个之后」，
+    //     实测 `limit=5/7/12` 都会挤掉常规候选（`limit=12` 时 ranked 长度正好 == limit
+    //     仍被挤掉 6 条）。
+    //   **不**改 `resolveCandidateGate` 默认态——那会推翻既有门控语义，影响面板展示。
+    const isAuto = model === AGGREGATE_AUTO_MODEL
     const pool: RankedCandidate[] = []
-    if (model === AGGREGATE_AUTO_MODEL) {
+    let autoFallbackPool: RankedCandidate[] | undefined
+    if (isAuto) {
+      autoFallbackPool = []
       for (const virtual of this.catalog) {
         const rejected = this.rejectedFor(virtual)
         for (const candidate of virtual.candidates) {
+          const gate = this.gateOf(virtual.key, candidate.provider, candidate.realId, rejected)
           // ⚠️⚠️ **门控必须在建池阶段**（早于 `availableByModel` 与探针）：
           //    ① 被排除的候选不该触发账号池查询与上游余额请求（纯浪费）；
           //    ② 与既有「显式拒绝」的过滤位置**同处**，避免出现两套时序。
           //    判据 = `resolveCandidateGate`（显式拒绝 > 显式允许 > 默认；
           //    未接入临期折算的渠道**默认不参与**，可手工打开）。
-          if (this.gateOf(virtual.key, candidate.provider, candidate.realId, rejected) !== 'allowed') continue
-          pool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          if (gate === 'allowed') {
+            pool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          }
+          // ⚠️ 兜底池收「未被显式拒绝」的候选；显式拒绝的永不进入。
+          // ⚠️ 这里的 `expiry: NEVER` 只是**类型占位**（`RankedCandidate` 要求该字段）：
+          //    兜底候选**不参与** `rankCandidates` 的排序（它是在排序结果之后 concat 的），
+          //    故全程不需要再给它赋/重算 `expiry`（早先那行赋值是**死代码**）。
+          if (gate !== 'rejected') {
+            autoFallbackPool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          }
         }
       }
     } else {
       const virtual = this.catalog.find((entry) => entry.key === model)
-      if (virtual === undefined) return []
+      if (virtual === undefined) {
+        // ⚠️ 记成因只为错误文案（#180 ③）：模型在**当前目录**里根本不存在
+        //    ⇒ 属于「本来就没有候选」，绝不能报成「候选都在限流中」。
+        this.emptyCandidateCause.set(model, { kind: 'no-candidates' })
+        return []
+      }
       // ⚠️ `rejectedFor`（含 D4 漂移降级）—— 这是**建池**路径，用户拒绝的候选必须真的不进池。
       const rejected = this.rejectedFor(virtual)
       for (const candidate of virtual.candidates) {
@@ -2243,10 +2722,19 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⇒ 判据必须落到 `expiry` 上（那才是 `rankCandidates` 读的字段）。
     const available = await this.availableByModel(pool, signal)
+    /**
+     * 被 `availableByModel` 判为「该候选自己的模型上没有可用账号」的候选。
+     *
+     * ⚠️ 只用于**错误文案的成因判定**（#180 ③）：它们的 `expiry` 随后被置
+     * `UNUSABLE`，若最终候选序为空，说明「候选存在但都被剔除」—— 这时再去账号池
+     * 读一次 `modelRateLimits`，能证明是限流就把解禁时刻报给用户。
+     */
+    const removed: RankedCandidate[] = []
     const usable = pool.filter((candidate) => {
       if (available.get(candidate) !== false) return true
       // ⚠️ 关键一行：显式标记为不可用，否则它会以 `NEVER` 的身份留在候选序里。
       candidate.expiry = UNUSABLE
+      removed.push(candidate)
       return false
     })
 
@@ -2303,6 +2791,51 @@ export class AggregateAdapter extends LlmAdapter {
     signal?.throwIfAborted()
 
     const ranked = rankCandidates(pool, this.manualRankOf(model))
+    // ⚠️⚠️ **auto 后备候选**（修复「额度耗尽后报无供应商可用 / 探测有余额但推理额度
+    //   不足的末位候选把 QUOTA 抛给整个 run」）：
+    //
+    // 常规 `pool` 只纳入 `gateOf === 'allowed'` 的候选。常用渠道额度耗尽后被剔除；
+    // 但探测与实际推理存在漂移，池里可能只剩一两个额度将尽的候选，它失败后
+    // `dispatch` 无处可切 ⇒ `QUOTA_EXCEEDED` 抛给整个 run。
+    //
+    // 修法：`auto`（仅 auto）把 `autoFallbackPool`（所有未被显式拒绝的候选）收成
+    // `backup`，**只在常规没填满 `limit` 时补空位**（见下方 `picked`）：只保留有
+    // 可用账号的、按 `provider\0realId` 去重。
+    //
+    // 边界：① 只对 auto 生效（具名模型是用户明确指定的）；② 显式拒绝的永不进兜底；
+    // ③ 已在常规候选序（`ranked`）里的不重复追加（否则 `targets` 里会出现同一
+    //   `provider|realId` 两次）；④ 后备不重复探针（`NEVER` = 可用但无临期信息）；
+    // ⑤ 兜底的先后 = `this.catalog` 的遍历序 ⇒ **`manualRank` 对它不生效**
+    //   （已知限制，登记在 `manualRankOf` 的注释里；它本来就排在常规之后）。
+    let backup: RankedCandidate[] = []
+    if (isAuto && autoFallbackPool !== undefined && autoFallbackPool.length > 0) {
+      // ⚠️ **复用常规候选的可用性结果**（本次修复的 F5）：兜底池是常规池的**超集**
+      //    （allowed ⊆ 非 rejected）⇒ 若整池重查，常规候选的 `getAvailableAccount`
+      //    会被查**两遍**（实测 auto 场景 42 次 = 常规 12 + 兜底 30）。按
+      //    `provider\0realId` 把常规那一轮的结果迁过来，只对常规里没有的候选新查。
+      const knownAvailable = new Map<string, boolean>()
+      for (const [candidate, ok] of available) knownAvailable.set(sourceKey(candidate), ok)
+      const fallbackAvailable = await this.availableByModel(autoFallbackPool, signal, knownAvailable)
+      const seenKeys = new Set(ranked.map((candidate) => sourceKey(candidate)))
+      for (const candidate of autoFallbackPool) {
+        const key = sourceKey(candidate)
+        if (seenKeys.has(key)) continue
+        seenKeys.add(key)
+        if (fallbackAvailable.get(candidate) === false) continue
+        backup.push(candidate)
+      }
+      // ⚠️ 日志级别 **info**（不是 `warn`）：这是健康路径的常态（每 60 秒建池一次），
+      //    用 `warn` 会让它成为日志里最响的一条。且**同 N 不重复打**
+      //    （`lastFallbackCount`）—— 稳定的信息按周期重复只会把有用信息埋掉
+      //    （与 `terminalWarned` 同因）。
+      if (backup.length > 0 && this.lastFallbackCount !== backup.length) {
+        this.lastFallbackCount = backup.length
+        this.ctx.logger?.info?.(
+          `[aggregate] auto 追加 ${backup.length} 个后备候选（未显式拒绝、只填空位）：`
+          + `${backup.map((c) => `${c.provider}/${c.realId}`).join('、')}。`,
+        )
+      }
+    }
     // 尝试上限 = **所有虚拟模型里最长候选表的长度**。
     //
     // ## 为什么这个值同时满足两个看似矛盾的要求
@@ -2358,7 +2891,27 @@ export class AggregateAdapter extends LlmAdapter {
     //   `src/aggregate-catalog.ts` 的 `buildVirtualModels` 明文保留同渠道的重复候选；
     //   真正的原因是**候选数本来就不超过名额**（`limit = maxAttemptsFor(catalog)` 是
     //   「最长候选表的长度」）⇒ `slice` 一个都不截断，两条分支逐字节等价。
-    const picked = model === AGGREGATE_AUTO_MODEL ? pickDiversified(ranked, limit) : ranked.slice(0, limit)
+    // ⚠️ **具名模型也交错**（真实报障：池里有别的可用渠道，却只盯着同一家的模型轮询）。
+    //    原 `ranked.slice(0, limit)` 只按临期/价格排序，同一家会连续出现 ⇒ `dispatch`
+    //    的前几次切换全在同一家内部打转，别的可用渠道一个都没轮到。
+    //    `interleaveByProvider` 让不同渠道交叉排布（组内保序、纯函数、一家时退化为原序）。
+    //    `auto` 仍走 `pickDiversified`（名额配额：一家最多 `quota` 个、给别家留名额）。
+    //
+    // ⚠️⚠️ **兜底只填「剩余名额」**（本 PR 的核心判据，别写成「常规刚好 = limit」）：
+    //    - `primary` = **只按常规候选** `ranked` 取前 `limit` 个，算法与改前逐字相同
+    //      ⇒ 常规够用时 `targets` 与改前**逐字节相同**（兜底一个都不进来）；
+    //    - 只有 `primary.length < limit`（常规填不满：候选本来就少，或都被判不可用）
+    //      时，才用 `backup` 补**剩下的空位**，且**永远排在常规之后**。
+    //    反例（本 PR 初版）：把兜底先 concat 进待排序数组再一起 `pickDiversified`
+    //    ⇒ 兜底在第一轮就按 provider 配额占位，而常规的「第 3+ 名」要等补齐轮，
+    //      实测 `limit=5/7/12` 都会挤掉常规候选（`limit=12` 时 ranked 长度正好
+    //      == limit 仍被挤 6 条）。
+    const primary = isAuto
+      ? pickDiversified(ranked, limit)
+      : interleaveByProvider(ranked).slice(0, limit)
+    const picked = primary.length >= limit
+      ? primary
+      : [...primary, ...backup.slice(0, limit - primary.length)]
     const capabilities = await Promise.all(
       picked.map((candidate) => this.capabilityOf(candidate.provider, candidate.realId, signal)),
     )
@@ -2372,8 +2925,112 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ 只在**非空**时写缓存：空候选通常意味着「所有渠道都不可用」——那是**瞬时**
     // 状态（如额度刚好用尽、账号正在限流），缓存 60 秒会让用户在这期间即使恢复了
     // 也仍报「没有任何可用候选」。
-    if (targets.length > 0) this.choiceCache.set(cacheKey, { at: now, targets })
+    if (targets.length > 0) {
+      this.choiceCache.set(cacheKey, { at: now, targets })
+      // ⚠️ 非空 ⇒ 成因作废（别拿上次的「限流中」去解释一个已经恢复的模型）。
+      this.emptyCandidateCause.delete(model)
+    } else {
+      // ⚠️ 只记成因**文案**（#180 ③）：路由与选号的判据一个字都没改 ——
+      //    `targets` 仍是空数组，`prepareCall` 仍会在此处抛错。
+      this.emptyCandidateCause.set(model, await this.describeEmptyCandidates(pool, removed, now))
+    }
     return targets
+  }
+
+  /**
+   * 把「候选序为空」的成因折算成**错误文案**（#180 ③）。
+   *
+   * ## 两句话的分工（这是本方法的全部价值）
+   *
+   * - **限流中**：候选**存在**、只是账号池里带着未来解禁时刻 ⇒ 用户该做的是
+   *   「等 / 换模型」，不是去面板翻开关、也不是重登录；
+   * - **本来就没有**：`pool` 为空（模型未接入、被用户拒绝、或候选默认不参与轮换）
+   *   ⇒ **原样保留**旧文案，它要引导用户去面板逐条打开。
+   *
+   * ⚠️ 旧文案**逐字保留**（不改写、不合并）：既有用例按
+   * `/没有任何可用候选/` 断言，而那句话对「未参与轮换」这一格仍然准确。
+   *
+   * ⚠️ 时间按**本机时区**渲染（`getHours`/`getMinutes`）：用户看到的「最近解禁」
+   * 必须是他自己墙上钟的时刻，不是 UTC。
+   */
+  private emptyCandidatesMessage(model: string): string {
+    const cause = this.emptyCandidateCause.get(model)
+    if (cause?.kind === 'rate-limited') {
+      const now = this.options.now?.() ?? Date.now()
+      // ⚠️ `Math.max(1, …)`：解禁时刻刚好落在「这一秒」时不该报「约 0 分钟后」。
+      const minutes = Math.max(1, Math.ceil((cause.resetAt - now) / 60_000))
+      const at = new Date(cause.resetAt)
+      const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+      return `aggregate: 「${model}」的候选当前都在限流中（${cause.providers.join(' / ')}），`
+        + `最近解禁 ${hhmm}（约 ${minutes} 分钟后）。`
+        + '解禁后重新发送即可；也可以换用「聚合（跨渠道临期优先）」分组下的其它模型、'
+        + '或直连对应渠道使用该模型。'
+    }
+    // ⚠️ 第 4 种原因在「auto 有后备候选」之后必须**说全**：未接入临期折算的渠道
+    //    默认不参与轮换，但**会作为末位后备被尝试**（见 `candidatesFor` 的 `backup`）
+    //    ⇒ 只说「未参与轮换」会与真实行为矛盾（用户以为它永不被试）。
+    return `aggregate: 「${model}」当前没有任何可用候选（渠道被关闭、模型被关、`
+      + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换、'
+      + '或未接入临期折算（仅后备））。'
+      + '请在 Jet Hub 设置页的「聚合」面板里检查各候选是否参与轮换'
+      + '（无临期积分的候选默认不参与，可逐条打开），'
+      + '或换用「聚合（跨渠道临期优先）」分组下的其它模型、或直连对应渠道使用该模型。'
+  }
+
+  /**
+   * 判定「候选序为空」的**成因**：只在**能证明是限流**时返回 `rate-limited`。
+   *
+   * ## 判据（两步，缺一不可）
+   *
+   * 1. `pool` 非空 —— 候选**存在**过（被用户拒绝 / 未参与轮换的候选在建池时就
+   *    被剔掉了 ⇒ `pool` 为空 ⇒ 归 `no-candidates`，文案保持原文案，因为它要
+   *    引导用户去面板打开候选）；
+   * 2. 账号池里**真的**有一条仍有效的 `modelRateLimits[realId]`（未来时刻）。
+   *
+   * ⚠️ 只问 `(provider, realId)` 这一对 —— 各家「额度耗尽/限流」都是**逐模型**
+   * 记账的（`account-pool.ts` 的 `candidateAccounts` 按 `modelRateLimits[modelId]`
+   * 过滤），问错了模型就会把「A 模型限流」报成「B 模型限流」。
+   *
+   * ⚠️ 读不到就**不编**（返回 `no-candidates`，走原文案）：本仓库红线是「绝不编造
+   * 数字」，一个凭空猜的「最近解禁」比不区分更糟。
+   *
+   * ⚠️ 复用 `listAllAccounts()`（同步内存副本，无凭据解析、无上游请求）——
+   * 这里只需要 `provider` / `enabled` / `modelRateLimits` 三个字段。
+   * 单测桩常常不实现它 ⇒ 必须 `typeof` 守卫（同 {@link AggregateAdapter.availableByModel}）。
+   */
+  private async describeEmptyCandidates(
+    pool: readonly RankedCandidate[],
+    removed: readonly RankedCandidate[],
+    now: number,
+  ): Promise<EmptyCandidateCause> {
+    if (pool.length === 0 || removed.length === 0) return { kind: 'no-candidates' }
+    const accountPool = this.options.accountPool as unknown as {
+      listAllAccounts?: () => Promise<ReadonlyArray<RateLimitAccountView>>
+    }
+    if (typeof accountPool.listAllAccounts !== 'function') return { kind: 'no-candidates' }
+    let accounts: ReadonlyArray<RateLimitAccountView>
+    try {
+      accounts = await accountPool.listAllAccounts()
+    } catch {
+      // 读池异常不该把「一次报错」升级成「报错内容也错了」：退回原文案。
+      return { kind: 'no-candidates' }
+    }
+    let resetAt: number | undefined
+    const providers = new Set<string>()
+    for (const candidate of removed) {
+      for (const account of accounts) {
+        if (account.provider !== candidate.provider) continue
+        // 停用账号不参与选号（`candidateAccounts` 只看 `enabled`）⇒ 它的限流标记
+        // 与「这次为什么没候选」无关，算了会报一个错的解禁时刻。
+        if (account.enabled === false) continue
+        const until = account.modelRateLimits?.[candidate.realId]
+        if (typeof until !== 'number' || !Number.isFinite(until) || until <= now) continue
+        providers.add(candidate.provider)
+        if (resetAt === undefined || until < resetAt) resetAt = until
+      }
+    }
+    if (resetAt === undefined) return { kind: 'no-candidates' }
+    return { kind: 'rate-limited', resetAt, providers: [...providers].sort() }
   }
 
   /**
@@ -2427,10 +3084,17 @@ export class AggregateAdapter extends LlmAdapter {
    * - ⚠️ 查询失败（抛错）时**保留该候选**：一次池查询异常不该让渠道整体消失。
    * - ⚠️ **中止必须原样逃逸**（与 `candidatesFor` / `capabilityOf` 同一口径，
    *   本仓库已在该缺陷上复发三次）。
-   */
+   * - ⚠️ **`known` 里已有的候选不重查**（`candidatesFor` 的兜底池是常规池的
+   *   **超集**，不复用就会把常规候选查两遍 —— 实测 auto 场景 42 次
+   *   `getAvailableAccount` = 常规 12 + 兜底 30，其中 12 次是纯重复）。键是
+   *   `sourceKey`（`provider\0realId`），值与上一轮同判据。
+   *
+   * @param known - 可选：已经查过的「候选键 → 是否可用」，命中即复用、**不再查池**。
+    */
   private async availableByModel(
     pool: readonly RankedCandidate[],
     signal?: AbortSignal,
+    known?: ReadonlyMap<string, boolean>,
   ): Promise<Map<RankedCandidate, boolean>> {
     const out = new Map<RankedCandidate, boolean>()
     const accountPool = this.options.accountPool as unknown as {
@@ -2439,6 +3103,15 @@ export class AggregateAdapter extends LlmAdapter {
     if (typeof accountPool.getAvailableAccount !== 'function') return out
     for (const candidate of pool) {
       signal?.throwIfAborted()
+      if (this.options.modelRoutable?.(candidate.provider, candidate.realId) === false) {
+        out.set(candidate, false)
+        continue
+      }
+      const reused = known?.get(sourceKey(candidate))
+      if (reused !== undefined) {
+        out.set(candidate, reused)
+        continue
+      }
       try {
         const available = await accountPool.getAvailableAccount(candidate.provider, candidate.realId)
         out.set(candidate, available !== null && available !== undefined)
@@ -2449,6 +3122,111 @@ export class AggregateAdapter extends LlmAdapter {
       }
     }
     return out
+  }
+
+  /**
+   * **请求期间**重查单个候选当前是否还有可用账号。
+   *
+   * ## 为什么需要（真实报障：傻傻轮询所有提供商不管可用不可用）
+   *
+   * `candidatesFor` 的可用性是**建池那一刻**判定的（`availableByModel`），之后
+   * 候选被缓存进 `choiceCache`（TTL 默认 60s）。但**请求进行中**某个候选可能已经
+   * 变得不可用（该账号的该模型被限流 / 额度耗尽，或账号被封）—— 而 `dispatch`
+   * 的切换循环**从不重查**，于是失败后仍会把它当有效候选逐个试，直到全部失败。
+   *
+   * ## 口径与 {@link availableByModel} **逐字同构**（同一份判据，不另开一套）
+   *
+   * - 池未实现 `getAvailableAccount` ⇒ 视为可用（保留，不误剔）；
+   * - 查询抛错（非中止）⇒ 视为可用（一次查询异常不该让渠道消失）；
+   * - **中止必须原样逃逸**（本仓该缺陷已复发三次）。
+   *
+   * ⚠️ 与 `availableByModel` 一样走 `getAvailableAccount`（会触发选号与负载记账），
+   *    这是**既有口径**：建池与请求期间用同一条判据，避免两套时序分叉。
+   */
+  private async targetAvailableNow(
+    target: DispatchTarget,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const accountPool = this.options.accountPool as unknown as {
+      getAvailableAccount?: (provider: string, modelId: string) => Promise<unknown>
+    }
+    if (this.options.modelRoutable?.(target.provider, target.realId) === false) return false
+    if (typeof accountPool.getAvailableAccount !== 'function') return true
+    try {
+      const available = await accountPool.getAvailableAccount(target.provider, target.realId)
+      return available !== null && available !== undefined
+    } catch (error) {
+      if (isAbortLike(error, signal)) throw error
+      return true
+    }
+  }
+
+  /**
+   * 该 provider 是否已被**其他会话**占用（用户报障：多会话同打一家被风控）。
+   *
+   * ⚠️ 占用表里**只有当前 sessionId**（同一会话的并发请求）⇒ 不算「被其他会话占用」，
+   *    返回 `false`（同会话允许共用）。表为空或只有当前会话 ⇒ 未占用。
+   */
+  private isProviderClaimedByOther(provider: string, sessionId: string): boolean {
+    const claimants = this.providerClaims.get(provider)
+    if (claimants === undefined || claimants.size === 0) return false
+    for (const claimant of claimants.keys()) {
+      if (claimant !== sessionId) return true
+    }
+    return false
+  }
+
+  /**
+   * 尝试占用某 provider（当前会话）。
+   *
+   * - 若已被**其他会话**占用 ⇒ 返回 `false`（不占用，调用方应跳过/换别家）；
+   * - 否则把当前 sessionId 的计数 +1、返回 `true`。
+   *
+   * ⚠️ **可计数**：同一会话重复占用同一 provider（并发请求）**计数 +1**、不拒绝；
+   *    每次 `claimProvider` 都必须配对一次 `releaseProvider`（−1，归零才删键）。
+   */
+  private claimProvider(provider: string, sessionId: string): boolean {
+    if (this.isProviderClaimedByOther(provider, sessionId)) return false
+    let claimants = this.providerClaims.get(provider)
+    if (claimants === undefined) {
+      claimants = new Map<string, number>()
+      this.providerClaims.set(provider, claimants)
+    }
+    claimants.set(sessionId, (claimants.get(sessionId) ?? 0) + 1)
+    return true
+  }
+
+  /** 释放某 provider 上当前会话的一份占用（计数 −1，归零才删键）。 */
+  private releaseProvider(provider: string, sessionId: string): void {
+    const claimants = this.providerClaims.get(provider)
+    if (claimants === undefined) return
+    const count = claimants.get(sessionId) ?? 0
+    if (count <= 1) claimants.delete(sessionId)
+    else claimants.set(sessionId, count - 1)
+    if (claimants.size === 0) this.providerClaims.delete(provider)
+  }
+
+  /**
+   * 把候选序按「未被其他会话占用」优先重排：未被占用的按原序在前，
+   * 被其他会话占用的按原序在后。
+   *
+   * ⚠️ **退化安全**：若**全部**候选都被其他会话占用，本函数不改变顺序
+   *    （调用方据此回退到不互斥，避免「所有候选都跳过 ⇒ 请求无法发出」的死锁）。
+   *
+   * @returns 重排后的候选；`false` 表示「没有任何候选未被占用」（应回退不互斥）。
+   */
+  private reorderByProviderClaim(
+    targets: readonly DispatchTarget[],
+    sessionId: string,
+  ): { ordered: DispatchTarget[]; hasUnclaimed: boolean } {
+    const unclaimed: DispatchTarget[] = []
+    const claimed: DispatchTarget[] = []
+    for (const target of targets) {
+      if (this.isProviderClaimedByOther(target.provider, sessionId)) claimed.push(target)
+      else unclaimed.push(target)
+    }
+    if (unclaimed.length === 0) return { ordered: [...targets], hasUnclaimed: false }
+    return { ordered: [...unclaimed, ...claimed], hasUnclaimed: true }
   }
 
   /**
@@ -2871,6 +3649,14 @@ export class AggregateAdapter extends LlmAdapter {
     return (async function* () {
       let lastError: unknown
       /**
+       * 本轮**是否真的有过一次上游尝试**。
+       *
+       * ⚠️ 全候选都在 `targetAvailableNow` / `claimProvider` 处被 `continue` 掉时，
+       * 一次上游都没发 ⇒ 结尾不能沿用「所有候选都失败」（那是假话，且 `SERVER`
+       * 可重试 ⇒ 宿主白重试整轮）。见结尾的判据。
+       */
+      let attempted = false
+      /**
        * 已透出的 `block-start` 块（`index → blockType`），**跨候选累积**。
        *
        * ⚠️ 为什么需要它（真实缺陷，对抗审计用真实 `BlockAssembler` 实测证伪）：
@@ -2884,10 +3670,42 @@ export class AggregateAdapter extends LlmAdapter {
        * ⇒ 记录类型，切换前判定（`text` 是安全类型，因为它最可能就是下一个候选要开的）。
        */
       const openedBlocks = new Map<number, string>()
-      for (let index = 0; index < targets.length; index += 1) {
-        const target = targets[index]!
+      // ⚠️ **跨会话 provider 互斥**（用户报障：多个任务同时用同一提供商被风控）。
+      //
+      // `sessionId` 为空（本地网关等不带会话标识）⇒ 无法区分会话，不互斥。
+      // 有未被其他会话占用的候选 ⇒ **强制互斥**（被其他会话占用的候选沉底/跳过）；
+      // **全部**被其他会话占用 ⇒ 回退不互斥（避免「所有候选都跳过 ⇒ 请求发不出去」的死锁）。
+      //
+      // ⚠️ 只影响**聚合路由**的候选序；直连是用户明确指定的 provider，不参与。
+      const sessionId = typeof options.sessionId === 'string' ? options.sessionId : ''
+      const claimInfo = sessionId.length > 0
+        ? self.reorderByProviderClaim(targets, sessionId)
+        : { ordered: [...targets], hasUnclaimed: true }
+      const orderedTargets = claimInfo.ordered
+      const enforceClaim = claimInfo.hasUnclaimed
+      for (let index = 0; index < orderedTargets.length; index += 1) {
+        const target = orderedTargets[index]!
+        // ⚠️ **请求期间重查当前候选是否还可用**（真实报障：傻傻轮询所有提供商不管可用不可用）。
+        //
+        // `candidatesFor` 的可用性是**建池那一刻**的快照，且候选被 `choiceCache` 缓存
+        // （TTL 默认 60s）。但**请求进行中**该候选可能已经变得不可用（账号的该模型被
+        // 限流 / 额度耗尽 / 账号被封）—— 不重查就会把它当有效候选继续试，直到全部失败。
+        //
+        // ⚠️ 重查与建池**同口径**（`targetAvailableNow`，见其注释的三档取舍与中止逃逸）；
+        //    不可用则**跳过、不消耗一次上游尝试**，直接进入下一个候选。
+        if (!(await self.targetAvailableNow(target, options.signal))) {
+          self.ctx.logger?.warn?.(
+            `[aggregate] ${target.provider}（${target.realId}）在尝试前已无可用账号，跳过该候选`,
+          )
+          continue
+        }
+        // ⚠️ 占用状态必须**在 `try` 之前声明、在 `finally` 里释放**（见下方 `finally`）：
+        //    消费者在 `yield` 处 `return()`（早关流）时只跑 `finally`、不跑 `catch` ——
+        //    只在 `try` 末尾 / `catch` 里 release 会泄漏（被取消的请求永久占住该 provider）。
+        let claimed = false
         // 该候选是否已经产出过内容（决定失败时能否安全切换，见上方长注释）。
         let emitted = false
+        let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
         /**
          * 本候选「已产出可见内容 ⇒ 待定记录」的渠道（`undefined` = 没产出过内容）。
          *
@@ -2895,7 +3713,40 @@ export class AggregateAdapter extends LlmAdapter {
          * 的「只在成功时写」）—— 见产出内容处的注释与流结束后的提交处。
          */
         let pendingProvider: string | undefined
+        /**
+         * **幂等**提交「本轮实际服务的渠道」到徽标数据源。
+         *
+         * 两处调用：`finish` 帧交出**之前**（主路径，防下游提前 `return()` 截断）与
+         * 流正常结束处（保底，`finish` 帧缺失的形态）。重复调用无副作用。
+         */
+        const commitActiveProvider = (): void => {
+          if (pendingProvider === undefined) return
+          // ⚠️ 是**实际发往**的 `target.provider`，不是候选序第一个（带图改道时可能不同）。
+          // ⚠️ 同时更新「最近一次」指针：`Map` 的迭代顺序是**插入顺序**，
+          //    覆盖已存在的键**不改变**其位置 ⇒ 不能靠它取「最近」。
+          self.activeProviderByModel.set(modelKey, pendingProvider)
+          self.lastActiveProvider = pendingProvider
+          // ⚠️ 同时记「本会话 + 本模型」的渠道（用户报障 2026-12-18：胶囊显示的
+          //    provider 与实际不一致）。`sessionId` 为空时不写（无法区分会话）。
+          if (sessionId.length > 0) {
+            self.rememberSessionActiveProvider(`${sessionId}\u0000${modelKey}`, pendingProvider)
+          }
+        }
         try {
+          // ⚠️ **跨会话 provider 互斥**：该 provider 已被其他会话占用 ⇒ 跳过，不发请求。
+          //    同一会话的并发请求（主回复 + 标题 + 压缩）不算「其他会话」，可共用。
+          //    全部候选都被占用时 `enforceClaim` 为 false ⇒ 不互斥（回退，防死锁）。
+          //    占用在 `finally` 里释放（`claimed` 为 true 才 release）—— 成功 / 失败 /
+          //    中止 / 早关流四条路都必然走到 `finally`。
+          if (enforceClaim && sessionId.length > 0) {
+            if (!self.claimProvider(target.provider, sessionId)) {
+              self.ctx.logger?.warn?.(
+                `[aggregate] ${target.provider}（${target.realId}）已被其他会话占用，跳过（跨会话互斥）`,
+              )
+              continue
+            }
+            claimed = true
+          }
           // ⚠️ 派发必须带上「聚合调用」标记（见 `aggregate-dispatch-context.ts`）：
           //    渠道据此把「暂时排队」改判为「本候选失败」，让这里能切到下一个候选，
           //    而不是被 qoder 的排队等待锁死（2026-11-14 生产故障）。
@@ -2915,6 +3766,20 @@ export class AggregateAdapter extends LlmAdapter {
           //    最后一个候选没有退路，「等」总比「死」好；用户显式设
           //    `DSH_QODER_QUEUE_WAIT_MODE=fast` 时仍会立即失败 —— 那是用户的选择，
           //    由 `resolveQueueWaitMode()` 负责，与本标记无关。
+          // ⚠️ 走到这里才是**真的有一次上游尝试**（前面 `continue` 掉的都不算）。
+          attempted = true
+          // ⚠️⚠️ **`auto` 有后备候选之后，这一格的语义变宽了**（本次修复的 F6，
+          //    行为变化已由 `aggregate-auto-fallback.spec.ts` 的「hasNextCandidate」
+          //    用例钉住 —— 别把它当同义反复删掉）：
+          //
+          //  `hasNextCandidate = index + 1 < targets.length` 里，`targets` 现在可能
+          //  = 常规候选 + 后备候选 ⇒「**最后一个常规候选**」也会判成 `true`（以前是
+          //  `false`，因为后面没有候选了）。后果：该候选上的 qoder 排队从「等」变成
+          //  「快速失败、切兜底」。
+          //  ⚠️ 这**不是**让 qoder 的排队失效，而是「**后面确实还有一家可用**」——
+          //  标记的语义就是「有退路才把排队判成本候选失败」；有后备 = 有退路。
+          //  真正的「无退路」仍是：`targets` 的**最后一个**元素（可能是后备）——
+          //  那时本判据为 `false`，排队照旧等待。
           const hasNextCandidate = index + 1 < targets.length
           const stream = hasNextCandidate
             ? bindAggregateDispatch(() => self.streamThrough(target, options))
@@ -3048,8 +3913,16 @@ export class AggregateAdapter extends LlmAdapter {
             if (chunk.type === 'block-start') {
               openedBlocks.set(chunk.index, chunk.blockType)
             }
+            if (!emitted && chunk.type === 'usage') {
+              pendingUsage = chunk
+              continue
+            }
             if (isVisibleContent(chunk)) {
               emitted = true
+              if (pendingUsage !== undefined) {
+                yield pendingUsage
+                pendingUsage = undefined
+              }
               // ⚠️ **先记「待定」渠道，不立刻写进 Map**（真实缺陷，对抗审计实测证伪）。
               //
               // 规格 §6.3 P3 的原文是「**只在成功时写** —— 写失败候选会让徽标指向一个
@@ -3061,16 +3934,27 @@ export class AggregateAdapter extends LlmAdapter {
               //   （即候选真的把整轮跑完）才提交进 Map。见下方 `return` 之前的提交处。
               pendingProvider = target.provider
             }
+            /**
+             * ⚠️⚠️ **提交必须发生在 `finish` 帧交出之前**（GitHub #214 的衍生缺陷）。
+             *
+             * 下游只要有「拿到 `finish` 就收工」的中间件（`dsh-model-fallback-queue` 就是），
+             * 它会对本生成器调 `return()` —— 那是**正常结束**，于是下面 `for await`
+             * 之后的收尾代码**永不执行** ⇒ `activeProviderByModel` 不写 ⇒
+             * 用量徽标永远停在「聚合 · 待首次请求」（请求其实是成功的，静默错）。
+             *
+             * ⚠️ 不能靠 `finally` / `return()` 回调补救：`return()` 会跳到 `finally`、
+             * **跳过 `return` 之前的收尾语句**；而这里需要的是「已经成功的证据」——
+             * `finish` 帧本身就是那个证据（错误帧在上面已处理、不会走到这里）。
+             */
+            if ((chunk as { type?: unknown }).type === 'finish') {
+              if (pendingProvider !== undefined) commitActiveProvider()
+            }
             yield chunk
           }
+          if (pendingUsage !== undefined) yield pendingUsage
           // ⚠️ 走到这里 = 该候选的流**正常结束**（没有抛错、没有失败帧）⇒ 提交「实际选中」。
-          if (pendingProvider !== undefined) {
-            // ⚠️ 是**实际发往**的 `target.provider`，不是候选序第一个（带图改道时可能不同）。
-            // ⚠️ 同时更新「最近一次」指针：`Map` 的迭代顺序是**插入顺序**，
-            //    覆盖已存在的键**不改变**其位置 ⇒ 不能靠它取「最近」。
-            self.activeProviderByModel.set(modelKey, pendingProvider)
-            self.lastActiveProvider = pendingProvider
-          }
+          // 保底提交（主路径已在 `finish` 帧交出前提交过；`finish` 缺失时靠这里）
+          commitActiveProvider()
           return
         } catch (error) {
           lastError = error
@@ -3157,7 +4041,22 @@ export class AggregateAdapter extends LlmAdapter {
               `[aggregate] ${target.provider}（${target.realId}）失败，切换下一个候选：${String(error)}`,
             )
           }
+        } finally {
+          // ⚠️ 成功 / 失败 / 中止 / 早关流（`return()` 在 `yield` 处注入 return completion）
+          //    **四条路都必然走到这里** ⇒ 占用一定会释放（只在 `try` 末尾 / `catch` 里
+          //    release 会漏掉早关流那条）。
+          if (claimed) self.releaseProvider(target.provider, sessionId)
         }
+      }
+      if (!attempted) {
+        // ⚠️ 一次上游都没发 ⇒ 不能沿用「所有候选都失败」（那是假话：没有一次失败），
+        //    且 `SERVER` 在 `DEFAULT_RETRYABLE_CODES` 里 ⇒ 宿主会白重试整轮。
+        //    「此刻没有可用账号」是瞬时态，与 `prepareCall` 空候选同码
+        //    （`MISSING_CREDENTIAL`，不可重试）；绝不能用 `SERVER`。
+        throw new LlmError(
+          'aggregate: 此刻没有可用账号（所有候选在尝试前都不可用）',
+          'MISSING_CREDENTIAL',
+        )
       }
       throw lastError ?? new LlmError('aggregate: 所有候选都失败', 'SERVER')
     })()
@@ -3172,7 +4071,7 @@ export class AggregateAdapter extends LlmAdapter {
     if (target.efforts.length === 0) {
       return this.ctx.llm.stream({ ...base, reasoningEffort: undefined })
     }
-    const mapped = translateReasoningEffort(requestedEffort, target.efforts)
+    const mapped = translateReasoningEffort(requestedEffort, target.efforts, target.provider)
     if (mapped.kind === 'exact') return this.ctx.llm.stream(base)
     if (mapped.kind === 'mapped') {
       return this.ctx.llm.stream({

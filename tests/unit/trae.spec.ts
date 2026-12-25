@@ -46,6 +46,7 @@ import {
   parseTraeSSELine,
   parseTraeUserInfoResponse,
   readActivityDiscount,
+  readTraeOffPeakDiscount,
   readBooleanField,
   readConsumptionRate,
   readNumberField,
@@ -1175,15 +1176,15 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
   /** 第 2 次（同前缀复用）：实测原始报文，命中 4864。 */
   const REUSED = { ...COLD, completion_tokens: 2, total_tokens: 4896, cache_read_input_tokens: 4864, reasoning_tokens: 0 }
 
-  it('★ 命中时上报 cacheReadTokens（缺陷的直接回归）', () => {
+  it('★ 命中时上报 cacheReadTokens 与 totalTokens（#288）', () => {
     const usage = traeUsageFromTokenUsage(REUSED)
     expect(usage.cacheReadTokens).toBe(4864)
+    expect(usage.totalTokens).toBe(4896)
   })
 
-  it('★ 未命中（0）时省略字段，不写成 0', () => {
-    // 省略与写 0 的区别在 DSH 侧会被 `?? 0` 抹平，但**契约上**省略才是
-    // 「没有缓存命中」的诚实表示（与 recordTokenUsage 的约定一致）。
-    expect(traeUsageFromTokenUsage(COLD)).not.toHaveProperty('cacheReadTokens')
+  it('保留明确上报的 0，未上报时省略缓存计数', () => {
+    expect(traeUsageFromTokenUsage(COLD)).toHaveProperty('cacheReadTokens', 0)
+    expect(traeUsageFromTokenUsage({ prompt_tokens: 4894, completion_tokens: 118 })).not.toHaveProperty('cacheReadTokens')
   })
 
   it('★ prompt_tokens 含缓存 ⇒ 必须做减法（否则命中率偏小）', () => {
@@ -1209,6 +1210,44 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
     expect(usage.cacheReadTokens).toBe(200)
     expect(usage.cacheWriteTokens).toBe(300)
     expect(usage.inputTokens).toBe(1000 - 200 - 300)
+    expect(usage.totalTokens).toBe(1010)
+  })
+
+  it('cache_creation_input_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', () => {
+    // 守卫 M20e：去掉 `> 0` 门会让 0 被输出。
+    for (const extra of [{ cache_read_input_tokens: 200 }, {}] as Array<{ cache_read_input_tokens?: number }>) {
+      const usage = traeUsageFromTokenUsage({
+        prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 0, ...extra,
+      })
+      expect(usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage.inputTokens).toBe(1000 - (extra.cache_read_input_tokens ?? 0))
+      expect(usage.totalTokens).toBe(1010)
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除', () => {
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 5,
+    })
+    expect(usage).toEqual({
+      inputTokens: 995,
+      outputTokens: 10,
+      cacheWriteTokens: 5,
+      totalTokens: 1010,
+    })
+    expect(usage).not.toHaveProperty('cacheReadTokens')
+  })
+
+  it('read + write > prompt 时 total 必须用钳位后的 input（X5）', () => {
+    // 若 total 写成 prompt + output 会得到 110；钳位后应为 0 + 10 + 80 + 50 = 140。
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 100, completion_tokens: 10,
+      cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+    })
+    expect(usage.inputTokens).toBe(0)
+    expect(usage.totalTokens).toBe(140)
+    expect(usage.totalTokens).toBe(usage.inputTokens + usage.outputTokens
+      + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0))
   })
 
   it('上游字段矛盾（命中 + 写入 > 总量）时钳到 0，不下发负数', () => {
@@ -1219,11 +1258,11 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
   })
 
   it('字段缺失/非法时按 0 兜底且不抛错', () => {
-    expect(traeUsageFromTokenUsage({})).toEqual({ inputTokens: 0, outputTokens: 0 })
+    expect(traeUsageFromTokenUsage({})).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
     const usage = traeUsageFromTokenUsage({
       prompt_tokens: 'x', completion_tokens: null, cache_read_input_tokens: Number.NaN, reasoning_tokens: -5,
     })
-    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0 })
+    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
     expect(usage).not.toHaveProperty('reasoningTokens')
   })
 
@@ -1354,6 +1393,164 @@ describe('TRAE 计费字段解析（display_contact_config）', () => {
     })
   })
 
+  describe('readTraeOffPeakDiscount（闲时折扣：本仓此前从未读过的那一支）', () => {
+    /**
+     * 真机原样（2026-11-17，scripts/probe-trae-promo.mjs，DeepSeek-V4-Flash）：
+     * current 说的是「没有活动」，而折后价**只**写在 off_peak 里。
+     */
+    /** dc() 包的是**整份 config**，所以要再套一层 activity_discount。 */
+    const entry = (discount: unknown): Record<string, unknown> => dc({ activity_discount: discount })
+
+    const REAL = {
+      enable: true,
+      subKey: 'off_peak_discount',
+      data: {
+        current: { discount_type: 'none', before_consumption_rate: 0.2, consumption_rate: 0.2, discount: 100 },
+        off_peak: {
+          before_consumption_rate: 0.2,
+          after_consumption_rate: 0.1,
+          discount: 50,
+          time_windows: [
+            { weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute: 0, end_minute: 480 },
+            { weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute: 1320, end_minute: 1440 },
+          ],
+        },
+      },
+    }
+
+    it('真机形状：折后价与窗口全部读出，且**不**被 current.type=none 挡掉', () => {
+      // 这条是本 PR 的存在理由：readActivityDiscount 对同一份报文返回 undefined。
+      expect(readActivityDiscount(entry(REAL), 1_789_905_263)).toBeUndefined()
+      expect(readTraeOffPeakDiscount(entry(REAL))).toEqual({
+        beforeRate: 0.2,
+        rate: 0.1,
+        discountPercent: 50,
+        subKey: 'off_peak_discount',
+        windows: [
+          { startMinute: 0, endMinute: 480, weekdays: [1, 2, 3, 4, 5, 6, 7] },
+          { startMinute: 1320, endMinute: 1440, weekdays: [1, 2, 3, 4, 5, 6, 7] },
+        ],
+        // 「上游声明过 time_windows」这一位是**承重**的：没有它，展示层分不清
+        // 「没声明时段」（= 全天）与「声明了却一条都读不懂」（= 规则看不清，不许画）。
+        windowsDeclared: true,
+      })
+    })
+
+    it('⚠️ 上游没写 time_zone ⇒ 该键**缺席**（26/32 行如此），兜底由展示层按同值补', () => {
+      const parsed = readTraeOffPeakDiscount(entry(REAL))!
+      expect(parsed).not.toHaveProperty('timeZone')
+      const declared = {
+        ...REAL,
+        data: { ...REAL.data, off_peak: { ...REAL.data.off_peak, time_zone: 'Asia/Shanghai' } },
+      }
+      expect(readTraeOffPeakDiscount(entry(declared))!.timeZone).toBe('Asia/Shanghai')
+    })
+
+    it('end_minute 1440 原样带出（**不**换算成次日 0 分：归属哪一天由展示层判）', () => {
+      const parsed = readTraeOffPeakDiscount(entry(REAL))!
+      expect(parsed.windows[1]!.endMinute).toBe(1440)
+    })
+
+    it('缺 after_consumption_rate / before ⇒ undefined（不猜 0，也不当免费）', () => {
+      const noRate = {
+        ...REAL,
+        data: { ...REAL.data, off_peak: { before_consumption_rate: 0.2, time_windows: [] } },
+      }
+      expect(readTraeOffPeakDiscount(entry(noRate))).toBeUndefined()
+      const noBefore = {
+        ...REAL,
+        data: { ...REAL.data, off_peak: { after_consumption_rate: 0.1, time_windows: [] } },
+      }
+      expect(readTraeOffPeakDiscount(entry(noBefore))).toBeUndefined()
+    })
+
+    it('enable=false 不算；没有 off_peak 分支（subsidy / member / limited 型）一律 undefined', () => {
+      expect(readTraeOffPeakDiscount(entry({ ...REAL, enable: false }))).toBeUndefined()
+      expect(readTraeOffPeakDiscount(entry({ ...REAL, data: { current: REAL.data.current } }))).toBeUndefined()
+      // member / subsidy 是**另一条付费路径的对比价**，没有「此刻生效」的判据：
+      // 把它们当折扣画会凭空多打一折（两条路不叠加）。
+      expect(readTraeOffPeakDiscount(entry({
+        enable: true,
+        data: {
+          current: { discount_type: 'subsidy', before_consumption_rate: 0.4, consumption_rate: 0.2 },
+          member: { before_consumption_rate: 0.4, after_consumption_rate: 0.1, discount: 25 },
+          subsidy: { before_consumption_rate: 0.4, after_consumption_rate: 0.2 },
+        },
+      }))).toBeUndefined()
+    })
+
+    it('⚠️ display_contact_config 是**一个 JSON 字符串**：直接给对象不认（与倍率同陷阱）', () => {
+      expect(readTraeOffPeakDiscount({ activity_discount: REAL })).toBeUndefined()
+      expect(readTraeOffPeakDiscount({ display_contact_config: 'not json' })).toBeUndefined()
+      expect(readTraeOffPeakDiscount({ display_contact_config: '[1,2]' })).toBeUndefined()
+      expect(readTraeOffPeakDiscount({})).toBeUndefined()
+    })
+
+    it('窗口里的非法项**原样带出**，换算与丢弃只发生在展示层（两层各判一次必漂移）', () => {
+      const messy = {
+        ...REAL,
+        data: {
+          ...REAL.data,
+          off_peak: {
+            ...REAL.data.off_peak,
+            time_windows: [
+              { weekdays: [1], start_minute: 600, end_minute: 600 },
+              'not an object',
+              { start_minute: 0, end_minute: 480 },
+            ],
+          },
+        },
+      }
+      const parsed = readTraeOffPeakDiscount(entry(messy))!
+      expect(parsed.windows).toHaveLength(2) // 字符串那条连字段都读不出，其余两条照带
+      expect(parsed.windows[0]).toEqual({ startMinute: 600, endMinute: 600, weekdays: [1] })
+      expect(parsed.windows[1]).not.toHaveProperty('weekdays')
+    })
+
+    it('★ 会员 / 补贴子键一律不产规则（真机 6/32 条是会员行，当折扣画就多打一折）', () => {
+      // PR #106 对抗审计 P1：模块注释与文档都写「member / subsidy 不产候选」，
+      // 而实现原先只看 `data.off_peak` 存在与否、**从不看子键** ⇒ 真机那 6 条
+      // `off_peak_member_discount_18_9` 照样产候选。判据必须打在子键上。
+      for (const subKey of [
+        'off_peak_member_discount_18_9',
+        'subsidy_member_discount',
+        'OFF_PEAK_MEMBER_DISCOUNT_18_9',
+        'member',
+        'Subsidy',
+      ]) {
+        // ⚠️ 子键在 `activity_discount` 这一层（= REAL 自己），**不在** `off_peak` 下。
+        expect(readTraeOffPeakDiscount(entry({ ...REAL, subKey })), subKey + ' 必须不产规则').toBeUndefined()
+      }
+      // 上游也可能把子键写在 `sub_key` 下（两种写法都实测见过）。
+      // ⚠️ `REAL` 自带 camelCase 的 `subKey`，而实现是 `subKey ?? sub_key` ⇒ 先摘掉它，
+      // 否则命中的是那条已知子键，测不到 snake_case 那一支（我第一版就这么写错了）。
+      const { subKey: camelSubKey, ...withoutSubKey } = REAL
+      void camelSubKey
+      expect(readTraeOffPeakDiscount(entry({ ...withoutSubKey, sub_key: 'off_peak_member_discount_18_9' }))).toBeUndefined()
+    })
+
+    it('未知子键放行：上游新增形态时宁可多画，也不要静默吞掉', () => {
+      const parsed = readTraeOffPeakDiscount(entry({ ...REAL, subKey: 'off_peak_discount_v2' }))!
+      expect(parsed.subKey).toBe('off_peak_discount_v2')
+      expect(parsed.windows).toHaveLength(2)
+    })
+
+    it('★★ windowsDeclared：缺键 / null / 空数组 = 没声明；非空数组 / 非数组 = 声明了', () => {
+      // 这一位是 PR #106 正向审计 P1-1 的修法支点：只给 `windows: []` 时展示层
+      // 分不清「上游没给时段」（= 全天）与「给了但一条都读不懂」（= 不许画）。
+      const withWindows = (timeWindows: unknown) => {
+        const data = { ...REAL.data, off_peak: { ...REAL.data.off_peak, time_windows: timeWindows } }
+        return readTraeOffPeakDiscount(entry({ ...REAL, data } as never))
+      }
+      expect(withWindows(undefined)?.windowsDeclared, '缺键 ⇒ 没声明').toBe(false)
+      expect(withWindows(null)?.windowsDeclared, 'null ⇒ 没声明').toBe(false)
+      expect(withWindows([])?.windowsDeclared, '空数组 ⇒ 上游主动说没有时段').toBe(false)
+      expect(withWindows(REAL.data.off_peak.time_windows)?.windowsDeclared, '非空数组 ⇒ 声明了').toBe(true)
+      expect(withWindows('not-an-array')?.windowsDeclared, '非数组 ⇒ 声明了但看不懂').toBe(true)
+      expect(withWindows({ start_minute: 0 })?.windowsDeclared, '对象 ⇒ 同理').toBe(true)
+      expect(withWindows([{ bad: 1 }])?.windowsDeclared, '元素全读不懂 ⇒ 仍是声明了').toBe(true)
+    })
+  })
   describe('readActivityDiscount', () => {
     const NOW = 1_789_905_263
     const limited = {
@@ -1478,5 +1675,73 @@ describe('模块导出面', () => {
   it('积分余额端点常量由 trae.ts 定义（供 trae-credits.ts 导入，单一真相源）', () => {
     // 端点变更只改一处会让语义分叉且无测试失败，故锁住它的导出位置。
     expect(traeModule).toHaveProperty('TRAE_ENT_USAGE_PATH')
+  })
+})
+
+/**
+ * ★★★ **SOLO 请求体的两处必填语义**（GitHub issue #218）。
+ *
+ * ## ① `session_id` 必须在**请求体**里
+ *
+ * 上游对零费率新用户促销模型要求 body 带 `session_id`，否则对每个 function 恒定回
+ * `{"code":2001,"message":"missing new user promo request identity"}` 且**永不自愈**。
+ * ⚠️ 本仓库一直只把它放在**请求头** `Vscode-Sessionid` —— 头/体互不替代，
+ * 于是这条一直是坏的，而网页端能用，用户只会认为「插件坏了」。
+ *
+ * ## ② `parameters` 必须是 `type:'object'` 的 JSON Schema
+ *
+ * 原实现只 `JSON.stringify`：无 `parameters` / `{}` / 缺 `type` 但有 `properties` /
+ * `type:'array'` 全被上游 4027 拒，且**藏在流内、HTTP 是 200**（只看状态码会误判成
+ * 「成功但没内容」）。报错里的 `tools.22` 不代表第 22 个工具，只是位置。
+ */
+describe('★★★ SOLO 请求体：session_id 与 tools.parameters（issue #218）', () => {
+  const bodyOf = (openai: Record<string, unknown>, sessionId?: string) =>
+    transformToSOLOBody(openai, undefined, undefined, sessionId)
+
+  it('★★★ 调用方没给 body.session_id ⇒ 用传入的会话 id', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [] }, 'sess-abc')
+    expect(b.session_id).toBe('sess-abc')
+  })
+
+  it('★★★ 两处都没给 ⇒ 兜底一个非空 uuid（上游要求字段**存在**）', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [] })
+    expect(typeof b.session_id).toBe('string')
+    expect((b.session_id as string).length).toBeGreaterThan(10)
+  })
+
+  it('★★ 调用方 body 里已有 session_id ⇒ **保留**，不被覆盖', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [], session_id: 'keep-me' }, 'sess-abc')
+    expect(b.session_id).toBe('keep-me')
+  })
+
+  const toolsOf = (parameters: unknown) => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [], tools: [{ type: 'function', function: { name: 'f', parameters } }] })
+    const t = (b.tools as Array<{ function: { parameters: string } }>)[0]!
+    return JSON.parse(t.function.parameters) as Record<string, unknown>
+  }
+
+  it('★★★ `parameters: {}` ⇒ 补成 `type:object` + `properties:{}`（原样发 `{}` 必 4027）', () => {
+    const p = toolsOf({})
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★★ **缺 `type` 但有 `properties` ⇒ 补 `type` 且保留原 properties**（兜底不得丢掉参数定义）', () => {
+    const p = toolsOf({ properties: { x: { type: 'string' } }, required: ['x'] })
+    expect(p.type).toBe('object')
+    expect((p.properties as Record<string, unknown>).x).toBeDefined()
+    expect(p.required).toEqual(['x'])
+  })
+
+  it('★★★ `parameters` 缺失（`undefined`）⇒ 兜底成 object schema，而不是让字段缺失', () => {
+    const p = toolsOf(undefined)
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★ type:array 的 schema ⇒ 不被当成合法 object 放行（必须归一成 object schema）', () => {
+    const p = toolsOf({ type: 'array' })
+    // trae 要求根级 object ⇒ 实测实现会归一成 object schema
+    expect(p.type).toBe('object')
   })
 })

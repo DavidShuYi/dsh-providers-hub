@@ -8,14 +8,15 @@
  * 模型列表：静态默认（对齐 /v3/config craft agent models）+ 登录后的动态拉取
  */
 
+import { createHmac, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import {
   attributionHeaders,
   CONTEXT_WINDOW_EXCEEDED_CODE,
   isContextWindowExceededError,
-  LlmAdapter, LlmError,
-  ReasoningEffortId,
+  LlmAdapter, ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
@@ -36,14 +37,20 @@ import {
   HTTP_HEADER_DOMAIN,
   HTTP_HEADER_PRODUCT,
   HTTP_HEADER_PRODUCT_CODE,
+  buddyModelBadge,
+  buddyPromotionCandidateRows,
   credentialExpiresAtMs,
   formatCreditsRate,
+  nextBuddyPromotionEdgeMs,
 } from './buddy.js'
+// ⚠️ 悬停候选行的类型与展示层**共用一份**（`promotion-tooltip.ts` 零 DOM、零网络）,
+//    服务端一套、客户端一套必然漂移。
+import type { PromotionCandidateRow } from './promotion-tooltip.js'
 import type { BuddyCredential, BuddyRemoteModel } from './buddy.js'
 import { CODEBUDDY, resolveUserAgent, type BuddyFallbackModel, type BuddyProduct } from './product.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
-import { createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, classifyToolArguments, toolArgsInvalidBlocks, toolArgsInvalidIsSoleOutput, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled, toolArgsInvalidFailure } from './sse.js'
+import { collapseRepeatedToolName, createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, classifyToolArguments, toolArgsInvalidBlocks, toolArgsInvalidIsSoleOutput, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled, toolArgsInvalidFailure } from './sse.js'
 import {
   registerAdapterIdempotent,
 } from './llm-register-compat.js'
@@ -58,7 +65,14 @@ import { planSessionTitleThinking } from './session-title.js'
 import { rewriteTencentContentFingerprints } from './openai-gateway/tencent-fingerprint.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import {
+  carriesOffloadedImage,
+  detailFieldText,
+  OFFLOADED_IMAGE_TEXT,
+  TOOL_RESULT_IMAGE_TEXT,
+} from './openai-compat.js'
+import { getChannelFetcher } from './channel-http-client.js'
+import { readCacheTokenCount } from './cache-token-count.js'
 // ⚠️ 原生搜索的错误码与错误类型从**契约文件**取（`native-search-contract.ts`）：
 //    取数虽已下沉到本适配器，但「同一种失败在任何渠道报同一个码」这条不能破 ——
 //    否则排查时会把「无账号」误判成「上游故障」。
@@ -93,6 +107,33 @@ function isDeepSeekModel(model: string): boolean {
  * 本常量只表示 CodeBuddy 那一份取值，不再代表所有产品。
  */
 export const PROVIDER = 'buddy'
+
+// #234 模块重新求值时生成新密钥。仅重挂插件、复用模块缓存时密钥不变。
+const conversationKey = randomBytes(32)
+
+function conversationHeader(
+  product: BuddyProduct,
+  options: GenerateOptions,
+  accountId: string | undefined,
+  userId: string | undefined,
+  requestId: string,
+): string {
+  const { model, sessionId, purpose } = options
+  if (process.env.BUDDY_STABLE_CONV === '0'
+    || !product.sessionConversationModels?.includes(model)
+    || (purpose && purpose !== 'conversation')
+    || typeof sessionId !== 'string' || !sessionId.trim()
+    || (!accountId && !userId)) return requestId
+
+  // 换号重试时使用本次发送的账号。单凭据路径可用用户 ID，两个标识都缺失时不跨请求复用。
+  const id = createHmac('sha256', conversationKey)
+    .update(JSON.stringify([product.id, accountId || '', userId || '', sessionId]))
+    .digest().subarray(0, 16)
+  // 沿用 32 位无连字符 UUID 的版本位和变体位。
+  id[6] = (id[6] & 0x0f) | 0x40
+  id[8] = (id[8] & 0x3f) | 0x80
+  return id.toString('hex')
+}
 
 /** 静态默认模型（对齐 /v3/config 返回的 craft agent models；动态拉取失败时的兜底）。 */
 const DEFAULT_MODELS: readonly string[] = [
@@ -258,6 +299,10 @@ export interface BuddyAdapterOptions {
     target: ImageRequestTarget,
   ) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  fetchFor?: (accountId: string) => typeof fetch
+  /** 无 accountPool 场景（如账号重测探针）显式指定的账号 ID。 */
+  accountIdOverride?: string
   /** 多账号池（用于限流时切换账号） */
   accountPool?: AccountPool
   /**
@@ -339,7 +384,7 @@ function contentToText(content: unknown): string {
  */
 const LEADING_SYSTEM_PLACEHOLDER = 'You are a helpful assistant.'
 
-function serializeMessages(
+export function serializeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls: ReadonlyMap<string, string> | undefined,
   provider: string,
@@ -482,9 +527,18 @@ function serializeMessages(
     // 图片静默消失；只有部分失败时（map 非空）才会出现占位符 —— 同一故障两种
     // 表现。保留空 Map 可让 `userContentParts` 统一产出占位符。
     const regularImageUrls = imageUrls
-    const parts = regularImageUrls === undefined
+    /**
+     * ⚠️⚠️ **第二个条件 `carriesOffloadedImage` 不是等效冗余**（P2-2，独立对抗审计）。
+     *
+     * 整段历史的图**全部**被 `image/offload` 折叠时，`collectImages` 一个 ref 都
+     * 收不到（它刻意跳过折叠图）⇒ `imageUrls === undefined` ⇒ 只看第一个条件就会
+     * 走纯文本路径，而 `userContentParts` 里「折叠图 ⇒ 占位文本」的分支
+     * **永远执行不到** ⇒ 图被**无痕丢弃**（模型连「有张图被省略」都不知道）。
+     * 判据与说明见 `openai-compat.ts` 的 `carriesOffloadedImage`。
+     */
+    const parts = regularImageUrls === undefined && !carriesOffloadedImage(regular)
       ? undefined
-      : userContentParts(regular, regularImageUrls)
+      : userContentParts(regular, regularImageUrls ?? new Map())
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点）：
     //
     // | 本条形态                | 处置                                                  |
@@ -554,8 +608,22 @@ function serializeMessages(
       // 图片挂起到其后的 user 消息 —— 与原实现相比，这里补上了递归分支，
       // 否则图片会被 contentToText 静默丢弃（只留元数据文本）。
       let resultText = '(no output)'
-      if (regularImageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, regularImageUrls)
+      if (
+        (regularImageUrls !== undefined
+          || (Array.isArray(result.content) && carriesOffloadedImage(result.content)))
+        && Array.isArray(result.content)
+      ) {
+        /**
+         * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+         *
+         * `regularImageUrls` 就是 `imageUrls`（见上方赋值处），而 `collectImages`
+         * 刻意跳过折叠图 ⇒ 工具结果里的图**全部**折叠时它是 `undefined`
+         * ⇒ 内层「折叠 ⇒ 占位文本」的分支（`userContentParts` 的递归）永远执行不到
+         * ⇒ 模型收到 `(no output)`，真相是「输出里有一张图被省略」。
+         *
+         * 与共享实现（`openai-compat.ts`）及 `lobsterai` / `trae` 三处**同口径**。
+         */
+        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
@@ -809,11 +877,9 @@ function isContentRejection(body: string): boolean {
  * `200→400→200` 来回可切足以排除「**账号封禁**」，但**排除不了**
  * 「**同一账号 + 同一个 Conv 头值重复使用**时被拒」这类**状态粘性** ——
  * 实测每轮的 `200→400→200` 里，三枚头都是**新值**，从未复用过同一个值。
- * ⇒ 本档「不写冷却」的结论**依赖**「每次 `send()` 都 `crypto.randomUUID()` 生成
- * 新的三头」（见 `send()` 里那三行）。⚠️ **若有人改成会话级复用同一个 Conv 头值**，
- * 该结论的前提就没了，而症状（每轮 400、换号也无益）**与账号封禁同形** ⇒
- * 届时应重新评估本档，并补一组「同值连发 N 次」的 e2e 断言。
- * 本轮**不**补该e2e：它是「上游行为」的未知面，且现状（逐请求换新值）恒不触发。
+ * #234 仅在 CodeBuddy Flash 主对话复用会话头。请求和消息头仍逐次刷新，换号时会话头也变。
+ * 同一会话头能否连续使用由 buddy-flash-conversation.e2e.spec.ts 验证。有限样本不能
+ * 推广到所有账号，仍按逐请求失败处理，避免一次请求失败导致整个账号冷却。
  *
  * ## ⚠️ 单账号 + **不注册 accountPool** + HTTP 400 时，本档**不生效**（既有旧洞）
  *
@@ -1716,6 +1782,183 @@ function errorDetail(body: string): string {
 const GATEWAY_PROMPT_TOO_LONG = /\bprompt\s+is\s+too\s+long\b[\s\S]{0,40}?\b\d[\d,]*\s+tokens?\s*>/i
 
 /**
+ * ★★★ **还原网关 JSON 的 HTML 转义**（GitHub issue #212）。
+ *
+ * 腾讯网关是 Go 服务，`json.Marshal` 默认把 `<` `>` `&` 转义成 `\u003c` `\u003e` `\u0026`。
+ * 原始响应体里那条报文实际长这样（注意是**转义序列**，不是字面 `>`）：
+ *
+ *     {"code":11115,"msg":"prompt is too long: 100001 tokens \u003e 100000 maximum"}
+ *
+ * 而 `GATEWAY_PROMPT_TOO_LONG` 要求**字面 `>`** ⇒ 不命中 ⇒ 归成 `INVALID_REQUEST`。
+ * 后果不对称（见 `httpErrorCode` 的注释）：会话每轮报废，用户只能换 provider。
+ *
+ * ⚠️ 用户看到的提示却像是溢出 —— `errorDetail()` 走 `JSON.parse`，`\u003e` 会被解回 `>`。
+ * 「提示像溢出、系统当非法请求」是最容易把排查带偏的一格。
+ */
+export function unescapeGatewayJson(body: string): string {
+  if (!body.includes('\\u00')) return body
+  return body
+    .replace(/\\u003c/gi, '<')
+    .replace(/\\u003e/gi, '>')
+    .replace(/\\u0026/gi, '&')
+}
+
+/**
+ * 带**上限数字**的溢出报文 —— 用来区分「上下文窗口溢出」与「图片预算超限」。
+ *
+ * ⚠️ 必须在 `unescapeGatewayJson()` **之后**匹配（见上一条）。
+ */
+const GATEWAY_TOO_LONG_WITH_LIMIT = /\bprompt\s+is\s+too\s+long\b[\s\S]{0,40}?\b\d[\d,]*\s+tokens?\s*>\s*([\d,]+)\s*maximum/i
+
+/**
+ * 腾讯网关**单次请求的图片视觉 token 预算**（不是上下文窗口）。
+ *
+ * 依据：同一会话纯文本 prompt 到 345,687 token 仍被接受，而 `src/product.ts` 给该模型声明
+ * 1,000,000 窗口 ⇒ `100000` 只能是**图片侧预算**；`100001` 是 `limit + 1` 的常量哨兵。
+ *
+ * ⚠️ **不要从 `@deepseek-ai/dsh-llm` import `IMAGE_OFFLOAD_REQUIRED_CODE`**：
+ * 本仓 peer 允许 `^0.1.2`，那些版本没有该导出，而 **ESM 命名导入缺失是加载期 SyntaxError**
+ * （整个 jet hub 挂掉）。跨版本协议常量**写死**更安全。
+ */
+export const IMAGE_REQUEST_BUDGET_TOKENS = 100_000
+
+/** 与宿主协议对齐的字面量（写死理由见上一条注释）。 */
+const IMAGE_OFFLOAD_REQUIRED_CODE = 'IMAGE_OFFLOAD_REQUIRED'
+
+/**
+ * 折叠后**保留**的安全图片张数。
+ *
+ * 推导：单张按 `DEFAULT_IMAGE_PIXEL_BUDGET / 410`（最坏折算）≈ 1561 视觉 token
+ * ⇒ 10 万预算约 64 张；折半取 32 留文本侧余量，下限 8 张。
+ * ⇒ 每次折叠后 `retained` 必然**下降**（收敛，不会无限重试）。
+ */
+const IMAGE_SAFE_COUNT = 32
+
+/** 统计历史里**仍然存在**的图片块（按 `attachmentId` 去重，与 `collectImages` 同口径）。 */
+function retainedImageCount(messages: readonly unknown[]): number {
+  const seen = new Set<string>()
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) continue
+    for (const raw of content) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown } }
+      if (block.type !== 'image') continue
+      /**
+       * ⚠️⚠️ **已折叠的图不算「还会发出去」**（issue #212 作者真机实测，seq 17024-17038）。
+       *
+       * 图片折叠插件(`dsh-compaction-image-offload`)折一张图的方式是**给块打
+       * `offloaded: true`**，块本身**仍留在 messages 里**（DSH 在下发前用
+       * `projectOffloadedImages` 换成占位文本）。若这里不跳过它：
+       *
+       * | seq | 事件 | 上报 retained | 折叠 |
+       * |---|---|---|---|
+       * | 17025 | 失败 | 45 | — |
+       * | 17026 | offload | — | 折 13 |
+       * | 17028 | 失败 | **仍 45** | — |
+       * | 17029 | offload | — | 又折 13 |
+       *
+       * ⇒ **数字纹丝不动 ⇒ 反复折同一批图，直到重试预算耗尽**。实测累计折了 47 张、数字没变。
+       *
+       * 一般化纪律：**「还要折几张」的判据必须与「DSH 实际下发的内容」一致**，
+       * 不能与「事件里的原始块」一致。
+       */
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
+      const id = block.attachment?.attachmentId
+      if (typeof id === 'string') seen.add(id)
+    }
+  }
+  return seen.size
+}
+
+/**
+ * ★★★ **11133 的子原因之一：会话历史里的工具配对坏了**（GitHub issue #213）。
+ *
+ * ## 为什么必须单独认出来
+ *
+ * 报障者用真实凭据实测，`11133` 至少有**三个成因完全不同**的子原因：
+ *
+ * | 上游 msg | 真因 | 处置 |
+ * |---|---|---|
+ * | **`Invalid request parameters`** | **历史里 tool 配对坏了**（孤儿 tool 结果 / `tool_call_id` 不匹配 / 多轮中夹着孤儿） | **改历史（新建会话）** |
+ * | `the request parameters were rejected by the model provider` | `tool_calls[].function.name` 为空串 | 修序列化 |
+ * | `extError.code = model_param_invalid` | `reasoning_effort` 枚举非法 | 改参数 |
+ *
+ * ⇒ **不可合并判据**：前者的修法是「新建会话」，后两者改历史毫无用处。
+ * 故这里**只认五个词 `Invalid request parameters`**，不泛化到 11133 全体。
+ *
+ * ## 危害（作者的既有记录）
+ *
+ * 坏块一旦落进历史，**之后每轮都被拒**（历史每轮重放），而 `INVALID_REQUEST`
+ * 不在 `DEFAULT_RETRYABLE_CODES`、也不触发压缩 ⇒ 会话每轮报废，
+ * 用户看到的是上游原话「Invalid request parameters」⇒ 会去反复改代理、重登账号、换模型，**全是错方向**。
+ *
+ * ⇒ 本判据**不改变错误码**（`INVALID_REQUEST` 是对的：重试与压缩都救不了），
+ * 只把文案换成**可行动的**（新建会话 + 说明为什么每轮都会复发）。
+ */
+function historyCorruptFailure(productId: string, status: number, body: string): LlmError | undefined {
+  if (status !== 400) return undefined
+  const text = unescapeGatewayJson(body)
+  if (!/\b11133\b/.test(text)) return undefined
+  // ⚠️ 只看这五个词：另外两支（name:'' / model_param_invalid）文案不同，处置也不同
+  if (!/Invalid request parameters/i.test(text)) return undefined
+  return new LlmError(
+    `${productId}: 会话历史里的工具调用记录不完整（工具结果找不到对应的调用），本轮请求被上游拒绝。`
+    + '请**新建会话**后重试 —— 原会话的坏记录会在每轮重放时再次触发，改配置/换账号都无效。',
+    'INVALID_REQUEST',
+    { status },
+  )
+}
+
+/**
+ * ★★★ **图片预算超限**必须走 `IMAGE_OFFLOAD_REQUIRED`，不能混进压缩（issue #212）。
+ *
+ * 三条恢复通道各自的门禁：
+ *
+ * | 通道 | 门禁 |
+ * |---|---|
+ * | 自动重试 | `DEFAULT_RETRYABLE_CODES`（不含本码）|
+ * | 溢出压缩 `dsh-compaction-basic` | `code === CONTEXT_WINDOW_EXCEEDED` |
+ * | 图片折叠 `dsh-compaction-image-offload` | `code === IMAGE_OFFLOAD_REQUIRED` **且**带 `failure.offloadImages` |
+ *
+ * ⇒ 归成 `CONTEXT_WINDOW_EXCEEDED` 也救不了：窗口是 1M，压的却是那 10 万图片预算。
+ * ⇒ 无图（`retained === 0`）时返回 `undefined`，交给调用方按溢出处理 —— 至少让压缩试一次。
+ */
+function imageOffloadFailure(
+  productId: string,
+  status: number,
+  body: string,
+  messages: readonly unknown[],
+): LlmError | undefined {
+  if (status !== 400) return undefined
+  const matched = GATEWAY_TOO_LONG_WITH_LIMIT.exec(unescapeGatewayJson(body))
+  if (matched === null) return undefined
+  const limit = Number(String(matched[1]).replace(/,/g, ''))
+  if (limit !== IMAGE_REQUEST_BUDGET_TOKENS) return undefined
+  const retained = retainedImageCount(messages)
+  /**
+   * ⚠️⚠️ **到了安全线就停手，不要叠着折**（issue #212 作者真机实测）。
+   *
+   * 第一版写成「超了就砍到 32，已在阈值内则折半」⇒ 45 张一路折成 32→16→8→4→2→1→**0**，
+   * **视觉上下文全废、请求仍然失败**。折叠**不是无损**：被折的图对模型**永久不可见**，
+   * 只剩一段带本地路径的占位文本。
+   *
+   * ⇒ 只处理「明显超预算」；真到安全线以内还被拒，说明问题不在图片（多半是文本侧），
+   * 此时归 `CONTEXT_WINDOW_EXCEEDED` 交压缩才是对的。
+   */
+  if (retained <= IMAGE_SAFE_COUNT) return undefined
+  const offloadImages = retained - IMAGE_SAFE_COUNT
+  return new LlmError(
+    `${productId}: 本会话历史里还有 ${retained} 张图片，超出网关单次请求的图片预算`
+    + `（${IMAGE_REQUEST_BUDGET_TOKENS} 视觉 token，与上下文窗口无关）。`
+    + `请先折叠 ${offloadImages} 张再重试（/compact，或让图片折叠插件自动处理）。`,
+    IMAGE_OFFLOAD_REQUIRED_CODE as never,
+    { status, offloadImages } as never,
+  )
+}
+
+/**
  * 漏判为什么必须修（后果是**不对称**的）：
  *
  * - `INVALID_REQUEST` **不在** harness 的 `DEFAULT_RETRYABLE_CODES`
@@ -1733,7 +1976,10 @@ function httpErrorCode(status: number, body: string): string {
   if (status === 400) {
     // 先判上下文超限，再退回通用 INVALID_REQUEST。
     // 两条判据：harness 的通用分类器 + 本仓库补的网关措辞（见上）。
-    if (isContextWindowExceededError(body) || GATEWAY_PROMPT_TOO_LONG.test(body)) {
+    // ⚠️ 必须用**还原转义后**的报文：网关把 `>` 转义成 `\u003e`，对原始 body 跑正则恒不命中
+    // （issue #212 实测：字面 `>` → true、`\u003e` → false）⇒ 溢出被误报成 INVALID_REQUEST。
+    const unescaped = unescapeGatewayJson(body)
+    if (isContextWindowExceededError(body) || GATEWAY_PROMPT_TOO_LONG.test(unescaped)) {
       return CONTEXT_WINDOW_EXCEEDED_CODE
     }
     return 'INVALID_REQUEST'
@@ -1856,6 +2102,14 @@ function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -1912,6 +2166,11 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -2075,8 +2334,30 @@ export class BuddyAdapter extends LlmAdapter {
    * @param credential - `resolveCredentialFor` 的返回值（本方法自己收窄）。
    * @param signal - 取消信号（调用方传多 query 的 batch signal）。
    */
+  /** 按账号取 fetch：显式单测 `fetchImpl` 优先 > `fetchFor(accountId)` > 渠道隔离直连 `channelFetch`。 */
+  private fetcherForAccount(accountId?: string): typeof fetch {
+    if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
+    const effectiveAccountId = accountId ?? this.options.accountIdOverride ?? ''
+    if (this.options.fetchFor !== undefined) {
+      return this.options.fetchFor(effectiveAccountId)
+    }
+    return getChannelFetcher(this.product.id, effectiveAccountId)
+  }
+
+  /** @deprecated 请优先通过 `fetcherForAccount` 使用；保留字段兼容单测内部访问。 */
   async searchOnce(query: string, credential: unknown, signal: AbortSignal): Promise<NativeSource[]> {
-    return await performBuddySearch(query, credential, signal, this.product)
+    let searchAccountId = this.options.accountIdOverride ?? ''
+    if (searchAccountId === '' && this.options.fetchFor !== undefined && this.options.accountPool !== undefined) {
+      const token = typeof (credential as BuddyCredential | undefined)?.access_token === 'string'
+        ? (credential as BuddyCredential).access_token
+        : ''
+      if (token.length > 0) {
+        searchAccountId = await this.options.accountPool
+          .findAccountIdByCredential(this.product.id, token)
+          .catch(() => '')
+      }
+    }
+    return await performBuddySearch(query, credential, signal, this.product, this.fetcherForAccount(searchAccountId))
   }
 
   /**
@@ -2123,6 +2404,25 @@ export class BuddyAdapter extends LlmAdapter {
     if (meta === undefined) return false
     const isZeroRate = (rate: string | undefined): boolean => rate === 'x0' || rate === '免费'
     return isZeroRate(meta.creditsRate) || isZeroRate(meta.discountedCreditsRate)
+  }
+
+  /**
+   * 下一个会**改变徽标**的时刻（epoch 毫秒）；没有排定边界时 undefined。
+   *
+   * 供接线层的「徽标保鲜」定时器排程（见 src/promotion-edge-broadcast.ts）。
+   *
+   * ⚠️ **同步**且**不打网络**：只读已落地的远端目录。编译期兜底表**没有**活动
+   * 字段（活动是运行时事实），因此离线路径返回 undefined —— 那意味着「没有
+   * 已知的窗口边界」，而不是「一切都好」。
+   */
+  nextPromotionEdgeAt(nowMs?: number): number | undefined {
+    // ⚠️ 时钟源必须与 `toCatalogEntry` 同源：那边用的是
+    // `this.options.now?.() ?? Date.now()`（见本文件 `:2597` 的 `buddyModelBadge(...)`）。
+    // 原先这里写默认参数 `Date.now()` ⇒ **假时钟单测里两处不同源**：徽标按注入时钟算、
+    // 边界按真时钟算，测试要么测不到边界、要么 flaky。
+    // Qoder 侧 `nextPromotionEdgeAt` 用的是 `this.nowImpl()`，本来是**一致**的。
+    const at = nowMs ?? this.options.now?.() ?? Date.now()
+    return nextBuddyPromotionEdgeMs(this.remoteModels ?? [], at)
   }
 
   /**
@@ -2223,6 +2523,21 @@ export class BuddyAdapter extends LlmAdapter {
       // 拿不到判定时退回「完整」（= 旧行为），避免把「判不出」当成残缺
       // 而让 provider 反复重拉。
       this.remoteComplete = this.options.catalogComplete?.() ?? true
+      /**
+       * ★ **落盘（SWR 的写盘那一半）** —— 2026-11-20，用户要求「重启后无感加载」。
+       *
+       * ⚠️⚠️ **必须判 `remoteComplete`**：残缺目录落盘会被固化成「上次的好缓存」，
+       * 下次启动读到它 ⇒ 缺失的模型**永久消失**（只能删缓存文件才能恢复）。
+       * 这与 `RemoteCatalogGate` 只按 `complete` 清冷却是同一条语义。
+       *
+       * ⚠️ 写在**赋值之后**：`rememberForDisk` 要把刚落地的目录写到磁盘，
+       * 早于赋值会写到上一版。
+       *
+       * ⚠️ 可选成员（`?.`）：单测替身没有它时零行为变化。
+       */
+      if (this.remoteComplete) {
+        this.catalog.rememberForDisk?.(this.catalogEntries(reconciled))
+      }
       return { got: true, complete: this.remoteComplete }
     })
   }
@@ -2375,6 +2690,12 @@ export class BuddyAdapter extends LlmAdapter {
         ...remote?.discountedCreditsRate !== undefined
           ? { discountedCreditsRate: remote.discountedCreditsRate }
           : {},
+        // ★ 活动候选（issue #101）：**本函数是白名单式重建**，不显式搬运就会
+        // 静默丢弃 ⇒ 徽标整条失效而**零报错**（本文件上方那条注释讲的正是这件事：
+        // 「新增远端字段时必须同步加一行，否则 listModels 看不到它」）。
+        // ⚠️ 兜底表**没有** promos：它是编译期快照，活动是运行时事实（红线：
+        // 静态表必然腐坏）。远端缺席 ⇒ 该条不写徽标，而不是猜一枚。
+        ...remote?.promos !== undefined ? { promos: remote.promos } : {},
       }
     })
     // ⚠️ 追加「被 agent 引用但不在兜底表」的模型（见本方法注释的例外说明）。
@@ -2539,12 +2860,44 @@ export class BuddyAdapter extends LlmAdapter {
    *    ⚠️ 与 `options.refresh`（HTTP 401 后的**凭据**重取）**不是同一件事**，
    *    两者同名纯属巧合，**不得合并**。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 冷却只能在**这里**解除：`RemoteCatalogGate.retryAt` 的 30 秒失败冷却
+   * 仍必须保护后台 20 分钟刷新器与普通读取路径，不得把 `reset()` 塞进 `refresh()`。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了**完整**的可信远端目录
+   * （`catalogAt !== 0 && remoteComplete`）。残缺 / 兜底结果不覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await this.refresh()
+    return this.catalogAt !== 0 && this.remoteComplete
+  }
+
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
   }
 
   listAllModels(): readonly { id: string; name: string }[] {
     return this.catalog.listAllModels()
+  }
+
+  /**
+   * ★ 本家目录里的**未决**活动候选（方案 A：选择器悬停的数据来源）。
+   *
+   * ⚠️ 读的是 `remoteModels`，**不是** `listAllModels()` 那份骨架目录：骨架条目
+   * 只带**挑定的徽标**（`badge`），候选表在装配后就丢了；而悬停要的是「按此刻
+   * 重算」的原料。同一份 `promos` 也是 `nextBuddyPromotionEdgeMs` 的输入 ——
+   * 两条腿读同一个数组，不另开取数点。
+   *
+   * ⚠️ 兜底表没有 promos（编译期快照，红线「静态表必然腐坏」）⇒ 离线路径返回**空**,
+   * 与「上游没有活动」同形；客户端因此回落到宿主自己的徽标数据面。
+   *
+   * ⚠️ **同步、零网络**：`remoteModels` 是已落缓存的那份。
+   */
+  promotionCandidates(): readonly PromotionCandidateRow[] {
+    return buddyPromotionCandidateRows(this.remoteModels ?? [])
   }
 
   /**
@@ -2568,6 +2921,12 @@ export class BuddyAdapter extends LlmAdapter {
    * 「全都没查到」，后者返回 `undefined` ⇒ 这里**省略该字段**交给宿主判断。
    */
   private toCatalogEntry(model: BuddyRemoteModel, all: readonly BuddyRemoteModel[]): CatalogEntry {
+    // ★ 徽标在**装配时刻**求值（issue #101）：目录条目里的 promos 是**未决**候选表，
+    // 挑哪一枚由「此刻」决定。⚠️ 时钟必须**只读一次**并存进局部量 ——
+    // 「有没有」与「是哪一枚」各读一次的话，跨过窗口边界那一分钟会得到
+    // 前者 undefined、后者一枚徽标，写进对象字面量就是一个 badge: undefined 键
+    // （三态被破坏，宿主那条路的白名单更严）。
+    const badge = buddyModelBadge(model.promos, this.options.now?.() ?? Date.now())
     const contextWindow = this.remoteContextWindows.get(model.id)
       ?? this.productFallbackContextWindows.get(model.id)
       ?? CONTEXT_WINDOWS.get(model.id)
@@ -2591,6 +2950,9 @@ export class BuddyAdapter extends LlmAdapter {
       ...modalities !== undefined ? { inputModalities: modalities } : {},
       ...contextWindow !== undefined ? { contextWindow } : {},
       ...maxOutputTokens !== undefined ? { maxTokens: maxOutputTokens } : {},
+      // ⚠️ 兜底表**没有** promos ⇒ 离线路径不写徽标（与「上游没有活动」同形，如实；
+      // 红线「静态表必然腐坏」，不许在这里编一枚）。
+      ...badge === undefined ? {} : { badge },
       ...efforts.length > 0
         ? {
             reasoning: {
@@ -2843,7 +3205,27 @@ export class BuddyAdapter extends LlmAdapter {
       function: {
         name: tool.name,
         description: tool.description,
-        parameters: tool.parameters,
+        /**
+         * ★★★ **发上游之前必须 sanitize**（issue #138，2026-11-23）。
+         *
+         * 腾讯系（`copilot.tencent.com` / `www.workbuddy.ai`）对 `parameters` 做**严格
+         * JSON Schema 校验**，任一条不合规就把**整个请求** 400 `11129
+         * invalid function call parameters` —— 而且错误里**不带工具名**，
+         * 用户看到的是「换个模型就好了」（宽松模型不校验）这种假象。
+         *
+         * 四类实测形态（issue 作者真机 A/B，同一凭据/模型/SSE 重放）：
+         * 1. 根级 `{type:'object'}` 缺 `properties`（`analyzeImage` 曾踩过）；
+         * 2. 嵌套层残缺：`{}` / 裸 `{description}`（`codegraph` 踩过）；
+         * 3. 根级 `$schema` / `$id`（OpenAI function calling 子集不含这些）；
+         * 4. **`pattern` 含 `\0` 转义**（`apple-mail` 的 `^[^\r\n\0]*$`，就是本次真凶）。
+         *
+         * ⚠️ `\0` 不是合法的正则空字符转义写法，腾讯校验器**直接拒收**；
+         *    而 `\^@`（caret notation，语义完全相同）**通过** ⇒ 改写而不是删字段。
+         *
+         * ⚠️ **必须递归**：违规可能藏在 `properties.*`、`items`、`anyOf`/`oneOf`/`allOf`
+         *    任意一层；只查根级等于没修（历史三次都踩在不同层）。
+         */
+        parameters: sanitizeToolSchema(tool.parameters),
       },
     }))
 
@@ -2858,7 +3240,7 @@ export class BuddyAdapter extends LlmAdapter {
       //   不带该字段 → prompt_tokens=8027, prompt_cache_hit_tokens=0,    credit=0.34
       //   带该字段   → prompt_tokens=8027, prompt_cache_hit_tokens=7808, credit=0.02
       // 仅此一个字段的差异，费用差约 17 倍。同 key 重复请求稳定命中同一前缀。
-      prompt_cache_key: this.sessionId,
+      prompt_cache_key: options.sessionId ?? this.sessionId,
     }
     if (tools !== undefined && tools.length > 0) bodyObj.tools = tools
     if (options.temperature !== undefined) bodyObj.temperature = options.temperature
@@ -2934,7 +3316,7 @@ export class BuddyAdapter extends LlmAdapter {
     const body = JSON.stringify(bodyObj)
 
     // 4. 发送请求（401/403 时刷新当前账号一次，仍失败则换号重试）
-    let response = await this.send(credential, body, options)
+    let response = await this.send(credential, body, options, currentAccountId)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       // ⚠️ 腾讯侧的安全策略拦截（`code:11140`）**也回 HTTP 403**。实测确认它是
       // **账号级**拦截（同一请求体在池里 7 个账号上「2 通 4 拦 1 限流」），因此
@@ -3049,7 +3431,7 @@ export class BuddyAdapter extends LlmAdapter {
       }
       if (refreshedCredential !== undefined && refreshedCredential.access_token.length > 0) {
         credential = refreshedCredential
-        response = await this.send(credential, body, options)
+        response = await this.send(credential, body, options, currentAccountId)
         if (response.ok) {
           yield* this.consumeSse(response, options, currentAccountId)
           return
@@ -3086,7 +3468,7 @@ export class BuddyAdapter extends LlmAdapter {
           rotated = true
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3304,7 +3686,7 @@ export class BuddyAdapter extends LlmAdapter {
             triedPolicy.add(next.entry.id)
             credential = next.credential
             currentAccountId = next.entry.id
-            response = await this.send(credential, body, options)
+            response = await this.send(credential, body, options, currentAccountId)
             if (response.ok) {
               yield* this.consumeSse(response, options, currentAccountId)
               return
@@ -3478,7 +3860,7 @@ export class BuddyAdapter extends LlmAdapter {
             + `—— 不换号、不写限流标记：饱和是模型级，池里其它账号会撞同一堵墙`,
           )
           await sleepMs(waitMs)
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3635,7 +4017,7 @@ export class BuddyAdapter extends LlmAdapter {
           tried.add(next.entry.id)
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3712,6 +4094,14 @@ export class BuddyAdapter extends LlmAdapter {
           //    途中**中断**，池里其余可用账号一个都试不到。
           if (!isRateLimited(errorText, response.status)) {
             // 新账号失败但不是限流：按原错误分类抛出，不要再吞成"均受限"
+            // ★ 历史工具配对损坏 ⇒ 可行动文案（issue #213，码仍为 INVALID_REQUEST）
+            const rotationCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+            if (rotationCorrupt !== undefined) throw rotationCorrupt
+            // ★ 图片预算超限必须走 IMAGE_OFFLOAD_REQUIRED（否则三条恢复通道全绕过，issue #212）
+            const rotationOffload = imageOffloadFailure(
+              this.product.id, response.status, errorText, options.messages,
+            )
+            if (rotationOffload !== undefined) throw rotationOffload
             throw new LlmError(`${this.product.id}: ${errorDetail(errorText)}`, httpErrorCode(response.status, errorText), { status: response.status })
           }
           // ⑤ 仍是限流 → 继续下一轮（重置时间已在上方记录）。
@@ -3735,6 +4125,12 @@ export class BuddyAdapter extends LlmAdapter {
         }
         throw new LlmError(`${this.product.id}: 模型 ${options.model} 所有账号均受限，请稍后再试`, 'QUOTA_EXCEEDED')
       }
+      // ★ 单账号路径同样要判历史损坏（issue #213）
+      const singleCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+      if (singleCorrupt !== undefined) throw singleCorrupt
+      // ★ 单账号路径同样要判：换号路径漏了这条，单账号用户就再也拿不到图片折叠信号（issue #212）
+      const singleOffload = imageOffloadFailure(this.product.id, response.status, errorText, options.messages)
+      if (singleOffload !== undefined) throw singleOffload
       throw new LlmError(`${this.product.id}: ${errorDetail(errorText)}`, httpErrorCode(response.status, errorText), { status: response.status })
     }
 
@@ -3747,6 +4143,7 @@ export class BuddyAdapter extends LlmAdapter {
     credential: BuddyCredential,
     body: string,
     options: GenerateOptions,
+    accountId?: string,
   ): Promise<Response> {
     const headers = new Headers(attributionHeaders())
     headers.set('Authorization', `Bearer ${credential.access_token}`)
@@ -3872,39 +4269,9 @@ export class BuddyAdapter extends LlmAdapter {
     // 若用户再次看到这类报错：**先取失败报文的 `requestId`**（本档出口已带上它），
     // 并**优先核对「那个账号」**——不要按「内容」方向排查（实测内容无关）。
     //
-    // ## ⚠️⚠️ 语义：三头是**逐请求一次性 id**，不是「会话身份」
-    // 本实现的 `conversationId` 在**每次 `send()` 调用时新生成**
-    // （`send()` 当前有 **6** 个调用点，含换号重试与饱和退避重试；2026-10-18 审计
-    //   实测原注释写「5 个」已漂移，结论「逐请求新值」不受影响）⇒ **零轮稳定性**。
-    // 官方真值对照（§4.4）：
-    // | 头 | 官方取值 | 本实现 | 是否对齐 |
-    // |---|---|---|---|
-    // | `X-Conversation-ID` | `context.id`（**会话稳定**） | 逐请求新 UUID | ❌ **语义相反** |
-    // | `X-Conversation-Request-ID` | `context.conversationRequestId \|\| ""`（**官方默认空串**） | 逐请求新 UUID | ❌ 不一致 |
-    // | `X-Conversation-Message-ID` | 32 位无横线 uuid（**逐消息**） | 逐请求新 UUID | ✅ 同型 |
-    // 只有 Message-ID 对得上。**一个每轮都变的值在语义上不是会话身份** ——
-    // 原注释那句「混用会把缓存分桶与会话身份绑死」因此不成立（复用 `sessionId`
-    // 绑死的其实是「缓存分桶」与「一次性 id」，同样是两件事，但轻重不同）。
-    // ⚠️ 实测上游**不做**跨轮状态机（同一 `prompt_cache_key` 连发三轮、每轮换
-    // 三头值，上游 3/3 接受），故当前**无害**；若上游将来按 conversation id 做
-    // 跨轮归并，本实现会让每轮成为新会话。真要对齐官方需另派生会话级常量。
-    //
-    // ## ⚠️ 刻意不复用 `this.sessionId`
-    // 那是 `prompt_cache_key` 的语义（**前缀缓存的分桶键**）。本仓库登记过多次
-    // 「两处语义不同的东西共用一个值」导致的漂移缺陷，故分开。
-    // ⚠️ `sessionId` 的作用域（本仓**代码可证**的部分）：`this.sessionId =
-    // options.sessionId ?? crypto.randomUUID()...` 在**构造器**里赋值，而
-    // `registerBuddyLlm` 在 `index.ts` 的 `apply()` 内**每个产品造一个 adapter**
-    // ⇒ 它是**每产品一个值、该产品的所有会话与账号共用**，既不是每轮也不是每会话。
-    // ⚠️ **另有一条路径**：`index.ts` 的 `probeById.createProbeAdapter` **每次探测
-    // 另建一个 adapter** ⇒ 探测路径的 `sessionId` 是每次新的（同样非每轮）。
-    // ⚠️ 刻意**不断言**它「是插件进程级」—— 宿主何时重建插件实例，本仓无任何
-    // 证据，属推断，不写成断言句。
-    //
-    // ## ⚠️ 刻意不按 `product.id` 分支
-    // buddy（CodeBuddy 中国站）带上这三头实测**仍 200**（2026-10-16 复核），
-    // 即无害。加分支会制造两条出站路径，而两者在本项上并无真实差异 ——
-    // 未来只改一条就会静默漂移。
+    // #234 同一账号、同一主对话可复用 X-Conversation-ID，缓存效果取决于上游。
+    // 仅在产品配置列出的模型启用。每次 send（包括重试）都更换请求 ID 和消息 ID。
+    // 会话头独立派生，不直接填入 prompt_cache_key，也不用可能跨会话共享的 this.sessionId。
     //
     // ## 两条旁路（`src/buddy-growth.ts`）也打同一端点
     // 原注释称「`buddy-growth.ts` 早已携带 `X-Conversation-ID` ⇒ 属补一致性缺口」，
@@ -3912,10 +4279,11 @@ export class BuddyAdapter extends LlmAdapter {
     // 现状（2026-10-16 起）：两条旁路已同步补齐三枚，**理由按 IKM7SG 更新为
     // 「对『要求三头』的账号是硬需求 + 与主链路形态一致」**（不再是「反正无害」）
     // —— 与本处同源，见该文件内的对应注释。
-    const conversationId = crypto.randomUUID().replace(/-/g, '')
+    const requestId = crypto.randomUUID().replace(/-/g, '')
+    const conversationId = conversationHeader(this.product, options, accountId, credential.user_id, requestId)
     headers.set('X-Conversation-ID', conversationId)
-    headers.set('X-Conversation-Request-ID', conversationId)
-    headers.set('X-Conversation-Message-ID', conversationId)
+    headers.set('X-Conversation-Request-ID', requestId)
+    headers.set('X-Conversation-Message-ID', requestId)
     headers.set('X-IDE-Name', this.product.attributionName)
     headers.set('X-IDE-Type', this.product.attributionName)
     headers.set('X-IDE-Version', this.product.clientVersion)
@@ -3925,7 +4293,8 @@ export class BuddyAdapter extends LlmAdapter {
     // 但 Headers 键大小写不敏感，set 能正常覆盖）。
     headers.set('User-Agent', resolveUserAgent(this.product, options.model))
     try {
-      return await this.fetchImpl(`${this.product.endpoint}/v2/chat/completions`, {
+      const activeFetcher = this.fetcherForAccount(accountId)
+      return await activeFetcher(`${this.product.endpoint}/v2/chat/completions`, {
         method: 'POST',
         headers,
         body,
@@ -4246,7 +4615,8 @@ export class BuddyAdapter extends LlmAdapter {
             // 直接覆盖会把首个分片解析出的真实工具名清空，导致
             // `unknown tool ""`。只有非空名字才允许更新。
             if (typeof call.function?.name === 'string' && call.function.name.length > 0) {
-              block.name = call.function.name
+              // ⚠️ 归一畸形重复名（GitHub #201）
+              block.name = collapseRepeatedToolName(call.function.name)
             }
             const fragment = call.function?.arguments ?? ''
             block.text += fragment
@@ -4281,19 +4651,23 @@ export class BuddyAdapter extends LlmAdapter {
             // 后端在六处回传缓存信息，其中 cached_tokens 同时出现在
             // prompt_tokens_details 与 completion_tokens_details 里，但后者
             // **恒为 0**（实测）——只认 prompt_tokens_details，误取会永远读到 0。
-            const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
-              ?? data.usage.prompt_cache_hit_tokens
-              ?? 0
-            const cacheWriteTokens = data.usage.prompt_tokens_details?.cache_write_tokens
+            const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
+              ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens)
+            const cacheWriteTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cache_write_tokens)
             const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens
+            // 上游 prompt_tokens 含 cache write，必须从 input 扣除（prompt_tokens_details 是 prompt 的 breakdown）。
+            const inputTokens = Math.max(0, promptTokens - (cachedTokens ?? 0) - (cacheWriteTokens ?? 0))
+            const outputTokens = data.usage.completion_tokens ?? 0
             yield {
               type: 'usage',
               usage: {
                 // 与 codearts 一致：inputTokens 只计**未命中缓存**的部分，
                 // 命中部分单列 cacheReadTokens，否则缓存命中率显示会偏大。
-                inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
-                outputTokens: data.usage.completion_tokens ?? 0,
-                ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+                inputTokens,
+                outputTokens,
+                // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+                totalTokens: inputTokens + outputTokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
+                ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
                 ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
               },
@@ -4555,7 +4929,10 @@ export class BuddyAdapter extends LlmAdapter {
             toolArgsInvalidBlocks(invalidArgBlocks),
           ) }
       : finishReason === 'length'
-        || finishReason === undefined && toolOrder.length > 0
+        // ⚠️ 断流判据必须看「连接结束的方式」，不能绑 `toolOrder.length > 0`
+        // （与 `openai-compat.ts` 的 `truncatedStream` 同口径）：正文段被掐断、
+        // 尚无工具调用时若报 `stop`，harness 以为模型正常答完，任务无报错中断。
+        || finishReason === undefined && !streamEnded
         || argsTruncated
         || proseCutByStopString
         || droppedUnnamedCalls && toolOrder.length === 0
@@ -4742,6 +5119,7 @@ export async function performBuddySearch(
   credential: unknown,
   signal: AbortSignal,
   product: BuddyProduct,
+  fetcher?: typeof fetch,
 ): Promise<NativeSource[]> {
   const accessToken = typeof (credential as BuddyCredential | undefined)?.access_token === 'string'
     ? (credential as BuddyCredential).access_token
@@ -4760,7 +5138,7 @@ export async function performBuddySearch(
   // ⚠️ 响应体先过 `asRecord`：上游返回 JSON `null` 时直接读 `.results` 会抛
   //    `TypeError: Cannot read properties of null`（对抗性审查 F2），
   //    而我们想要的是「响应无法解析」这条业务错误。
-  const json = await postBuddySearchJson(endpoint, body, accessToken, product, signal)
+  const json = await postBuddySearchJson(endpoint, body, accessToken, product, signal, fetcher)
   const results = (asRecord(json) as BuddySearchResponse | undefined)?.results
   if (!Array.isArray(results)) {
     throw new WebNativeError(
@@ -4815,13 +5193,14 @@ async function postBuddySearchJson(
   accessToken: string,
   product: BuddyProduct,
   signal: AbortSignal,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<unknown> {
   const timeout = AbortSignal.timeout(NATIVE_SEARCH_TIMEOUT_MS)
   const composed = AbortSignal.any([signal, timeout])
 
   let response: Response
   try {
-    response = await fetch(endpoint, {
+    response = await fetcher(endpoint, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${accessToken}`,
@@ -4908,4 +5287,216 @@ async function readBuddyErrorDetail(response: Response): Promise<string> {
   } catch {
     return ''
   }
+}
+
+/**
+ * ★★★ **腾讯系 `parameters` 的递归 sanitize**（issue #138，2026-11-23）。
+ *
+ * ## 为什么需要它
+ *
+ * `copilot.tencent.com` / `www.workbuddy.ai` 对工具 `parameters` 做**严格 JSON Schema
+ * 校验**：工具表里**任意一个**工具不合规，**整个请求**就 400 `11129`，
+ * 而且响应里**不带工具名** ⇒ 只能靠二分法排查（成本极高）。
+ * 更糟的是校验严格度**随模型变化**（`hy4flash-free` 不校验、`deepseek-v4.1-flash` 严格）
+ * ⇒ 用户会得到「换个模型就好」的假象。
+ *
+ * ## 修的四类（都是真机实测过的形态）
+ *
+ * 1. **根级 / 嵌套 `{type:'object'}` 缺 `properties`** → 补 `{}`；
+ * 2. **裸对象**（无 `type` 也无组合键）→ 补 `type:'object', properties:{}`；
+ * 3. **根级 `$schema` / `$id`** → 剥掉（只是 draft 声明，无语义损失）；
+ * 4. **`pattern` 含 `\0`** → 改写成 `\^@`（语义不变，腾讯接受）。
+ *
+ * ## 判据要点
+ *
+ * - **只加不改**：能补的补（`properties` / `items`），**不删**有语义的字段；
+ * - **不碰无关字段**（`description` / `enum` / `$ref` / `const` / `prefixItems` 一律原样）；
+ * - **结构共享友好**：没变就返回**原对象**（`===` 可判），避免整棵 schema 深拷贝；
+ * - `\0` 判断用**字符串里真有那两个字符**（反斜杠 + `0`），不是 `\u0000`。
+ */
+/**
+ * 该值是否「形似一个 schema 节点」（用于识别 DSH authoring 裸属性表，GitHub #221）。
+ *
+ * 判据刻意收窄到「对象 + 至少一个 schema 标志键」：
+ * 裸属性表的每个值都是 `{type:'string'}` / `{enum:[…]}` / `{$ref:'…'}` 这种形态，
+ * 而合法 schema 的根部**不会**长这样（那个位置是 `properties`）。
+ */
+function isSchemaLikeNode(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const node = value as Record<string, unknown>
+  return 'type' in node || 'enum' in node || '$ref' in node || 'const' in node
+    || 'description' in node || 'properties' in node || 'items' in node
+    || 'oneOf' in node || 'anyOf' in node || 'allOf' in node
+
+}
+
+export function sanitizeToolSchema<T>(node: T, isRoot = true): T {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) return node
+  const src = node as unknown as Record<string, unknown>
+  let out: Record<string, unknown> = src
+
+  /**
+   * ③ 根级 draft 声明 → 剥掉。
+   *
+   * ⚠️⚠️ **只在根级剥，且 `$id` 要格外小心**（2026-11-23 对抗审计 P1④）：
+   * `$id` 会**改变相对 `$ref` 的解析基准**，嵌套层剥掉它会让 `$ref` 指向别处
+   * ⇒ 那是**改语义**，比不修更糟。根级剥是安全的（parameters 子集不含它，
+   * 且根级 `$ref` 本来就该是绝对/内部引用）。
+   */
+  if (isRoot && ('$schema' in out || '$id' in out)) {
+    out = { ...out }
+    delete out.$schema
+    delete out.$id
+  }
+
+  /**
+   * ② 裸 schema → 补 `type:'object'`。
+   *
+   * ⚠️⚠️ **不能只要有「对象形状」就补**（2026-11-23 对抗审计 P1④）：
+   * 实测误伤 `{ minimum: 0 }` / `{ format: 'email' }` / `{ not: {...} }` /
+   * `{ items: {...} }` —— 它们带**校验关键字**但没写 `type`（JSON Schema 里
+   * 合法：`minimum` 只对数字生效，`format` 只对字符串生效）。
+   * 强加 `type:'object'` 会让上游按 **object** 校验 ⇒ **合法参数被拒**。
+   *
+   * ⇒ 判据收紧成「**没有任何约束关键字**」（纯描述性的 schema 才补）。
+   */
+  const CONSTRAINT_KEYS = [
+    'type', 'enum', 'anyOf', 'oneOf', 'allOf', '$ref', 'const', 'prefixItems',
+    // 数值
+    'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+    // 字符串
+    'minLength', 'maxLength', 'pattern', 'format',
+    // 数组
+    'items', 'minItems', 'maxItems', 'uniqueItems', 'contains', 'minContains', 'maxContains',
+    // 对象
+    'properties', 'additionalProperties', 'patternProperties', 'required',
+    'minProperties', 'maxProperties', 'dependentRequired', 'dependentSchemas', 'propertyNames',
+    // 组合 / 逻辑
+    'not', 'if', 'then', 'else',
+    // 引用容器
+    '$defs', 'definitions',
+  ]
+  const hasConstraint = CONSTRAINT_KEYS.some((key) => key in out)
+
+  if (out.type === undefined && !hasConstraint) {
+    /**
+     * ★★★ **DSH authoring 裸属性表**（GitHub #221）：
+     * `{url:{type:'string'}, page:{type:'integer'}}` —— 根部**没有任何 schema 关键字**，
+     * 但每个值都是「形似 schema 节点」的对象。
+     *
+     * ⚠️ 这是真实会出现的形状，不是用户乱写：DSH 有两条注册入口 ——
+     * `defineTool()`（authoring 裸属性表，宿主会编译）与 `ctx.tools.register()`
+     * （**已编译的** JSON Schema，宿主原样投影）。凡是绕过前者、按前者习惯写的插件，
+     * 发到线上的就是这个裸表。
+     *
+     * 旧实现把它当成「空对象 schema」⇒ 补出 `properties: {}`、原参数留在根部成为
+     * **未知关键字** ⇒ 模型看到「这个工具不收参数」，调用必然缺参，而且**没有任何报错**。
+     * 故障从「响的」变成「哑的」。
+     *
+     * ⇒ 只在**根级**、且**每个值都形似 schema 节点**时搬运一次（判据保守：
+     * 合法 schema 的根部不会是这个形状，`properties` 才是这个位置）。
+     */
+    const entries = Object.entries(out)
+    const looksLikePropertyMap = isRoot && entries.length > 0
+      && entries.every(([key, value]) => !key.startsWith('$') && isSchemaLikeNode(value))
+    if (looksLikePropertyMap) {
+      const properties: Record<string, unknown> = {}
+      const required: string[] = []
+      for (const [key, value] of entries) {
+        const node = value as Record<string, unknown>
+        // authoring 写法把 `required: true` 放在**参数节点**上；合法 JSON Schema 的
+        // `required` 在**根部**且是字符串数组 ⇒ 提升并就地删掉，否则子 schema 里那个键非法。
+        if (node.required === true) {
+          required.push(key)
+          const { required: _drop, ...rest } = node
+          properties[key] = rest
+        } else {
+          properties[key] = node
+        }
+      }
+      out = { type: 'object', properties, ...required.length > 0 ? { required } : {} }
+    } else {
+      out = { ...out, type: 'object', properties: {} }
+    }
+  }
+
+  // ① `type:'object'` 缺 `properties` → 补空对象（腾讯校验器要求键存在）。
+  //
+  // ⚠️ `type` 可能是**数组**（`['object','null']`，2026-11-23 审计 P1④）——
+  //    那种形态下 `out.type === 'object'` 判据走不到 ⇒ 显式处理。
+  const typeList = Array.isArray(out.type) ? out.type : [out.type]
+  if (typeList.includes('object') && !('properties' in out)) {
+    out = { ...out, properties: {} }
+  }
+
+  // ④ `type` 含 'array' 且缺 `items`/`prefixItems` → 补 `items`。
+  //    `prefixItems` 存在时**不得**补（两者互斥，见上）。
+  if (typeList.includes('array') && !('items' in out) && !('prefixItems' in out)) {
+    out = { ...out, items: { type: 'object', properties: {} } }
+  }
+
+  // ⑤ `pattern` 里的 `\0`（真凶）→ `\x00`（语义等价，见下方长注释）。
+  if (typeof out.pattern === 'string' && out.pattern.includes('\\0')) {
+    out = { ...out, pattern: out.pattern.replace(/\\0(?![0-9])/g, '\\x00') }
+  }
+
+  /**
+   * ⑥⑦⑧ **递归所有能装子 schema 的位置**（2026-11-23 对抗审计 P1②：原实现只递归
+   * `properties`/`items`/`anyOf`/`oneOf`/`allOf` 共 5 处，**12 处能被打穿**）。
+   *
+   * 实测打穿形态：`$defs` / `definitions` / `additionalProperties` /
+   * `patternProperties` / `not` / `if` / `then` / `else` / `dependentSchemas` /
+   * `contains` / `propertyNames` / 数组形态 `items` / `prefixItems` / `unevaluated*`。
+   *
+   * ⚠️ **最现实的形态**：zod 生成的 schema 常是「根级 `$ref` + `$defs`」——
+   *    原实现会剥掉 `$schema` 却**完全不碰 `$defs`** ⇒ `\0` 原样发给上游 ⇒ 仍旧 400。
+   */
+  const recurse = (value: unknown): unknown => sanitizeToolSchema(value, false)
+
+  /** 单值容器：值是 schema。 */
+  for (const key of [
+    'additionalProperties', 'additionalItems', 'not', 'if', 'then', 'else',
+    'contains', 'propertyNames', 'unevaluatedProperties', 'unevaluatedItems',
+  ] as const) {
+    const child = out[key]
+    if (child !== null && typeof child === 'object' && !Array.isArray(child)) {
+      const next = recurse(child)
+      if (next !== child) out = { ...out, [key]: next }
+    }
+  }
+
+  /** 字典容器：值是 `{ name: schema }`。 */
+  for (const key of ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const) {
+    const bag = out[key]
+    if (bag === null || typeof bag !== 'object' || Array.isArray(bag)) continue
+    let changed = false
+    const next: Record<string, unknown> = {}
+    for (const [name, value] of Object.entries(bag as Record<string, unknown>)) {
+      const child = recurse(value)
+      if (child !== value) changed = true
+      next[name] = child
+    }
+    if (changed) out = { ...out, [key]: next }
+  }
+
+  /** 数组容器：值是 schema 数组。 */
+  for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems', 'items'] as const) {
+    const list = out[key]
+    if (!Array.isArray(list)) continue
+    let changed = false
+    const next = list.map((item) => {
+      const child = recurse(item)
+      if (child !== item) changed = true
+      return child
+    })
+    if (changed) out = { ...out, [key]: next }
+  }
+
+  /** 单 schema 容器（`items` 的非数组形态）。 */
+  if ('items' in out && out.items !== null && typeof out.items === 'object' && !Array.isArray(out.items)) {
+    const child = recurse(out.items)
+    if (child !== out.items) out = { ...out, items: child }
+  }
+
+  return out as unknown as T
 }

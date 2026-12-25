@@ -43,7 +43,10 @@ import { LOOMY } from './loomy-product.js'
 import { RACCOON } from './raccoon-product.js'
 import { claimRaccoonLoginReward, fetchRaccoonOnboardingStatus } from './raccoon-credits.js'
 import { claimMagicrewOnboardingTasks, fetchMagicrewOnboardingStatus } from './magicrew-checkin.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { MAGICREW, MAGICREW_INTL, type MagicrewProduct } from './magicrew-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { createQwenworkOnboarding } from './qwenwork-tasks.js'
 import type { ClaimOutcome } from './credits.js'
 import type { LoomyCredential } from './loomy.js'
 import type { RaccoonCredential } from './raccoon.js'
@@ -100,6 +103,9 @@ export function createProviderOnboarding(
   deps: ProviderOnboardingDeps = {},
 ): Readonly<Record<string, ProviderOnboarding>> {
   return {
+    // 千问办公任务中心（只领 REWARD_CLAIM 可领奖励，不刷 EXECUTION）。
+    qwenwork: createQwenworkOnboarding(QWENWORK, undefined),
+    qwenworkintl: createQwenworkOnboarding(QWENWORKINTL, undefined),
     /**
      * Loomy 新手任务（8 项，合计 10000 分，**一次性**）。
      *
@@ -265,14 +271,25 @@ function magicrewOnboardingOf(product: MagicrewProduct): ProviderOnboarding {
     // 「0 项任务」，把一个凭据问题伪装成「你这个号没有新人奖励」。
     throw new Error(`${product.displayName}账号未登录（缺少 JWT），请重新登录`)
   }
+  const onboardingFetch = product.id === MAGICREW_INTL.id
+    ? () => getChannelFetcher(MAGICREW_INTL.id, '')
+    : undefined
   return {
     status: async (credential) => {
       const params = paramsOf(credential) ?? missing()
-      return await fetchMagicrewOnboardingStatus({ ...params, product })
+      return await fetchMagicrewOnboardingStatus({
+        ...params,
+        product,
+        ...(onboardingFetch === undefined ? {} : { fetchImpl: onboardingFetch() }),
+      })
     },
     claim: async (credential) => {
       const params = paramsOf(credential) ?? missing()
-      return await claimMagicrewOnboardingTasks({ ...params, product })
+      return await claimMagicrewOnboardingTasks({
+        ...params,
+        product,
+        ...(onboardingFetch === undefined ? {} : { fetchImpl: onboardingFetch() }),
+      })
     },
   }
 }

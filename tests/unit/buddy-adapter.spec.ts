@@ -366,6 +366,154 @@ describe('BuddyAdapter', () => {
       expect(body.max_tokens).toBe(128_000)
     })
 
+    it('★★ 上游明确上报 cached_tokens=0 时必须保留（不能折成「没上报」）', async () => {
+      // PR #122：`0` = 这次确实没命中缓存，`undefined` = 上游没给这个数。
+      // 旧实现是 `cachedTokens > 0 ? { cacheReadTokens } : {}` ⇒ 明确 0 被丢掉，
+      // 面板上「命中率 0%」与「渠道不给这个数」就分不出来。
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+          + '"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage')
+      expect(usage).toMatchObject({
+        usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+      })
+    })
+
+    it('★★ 输出 totalTokens，并在上游给出 cache_write_tokens 时一并透传计入', async () => {
+      // Issue #288：totalTokens 缺席且 cacheWriteTokens 未定义时，DSH normalizeUsage 会整条丢弃 usage。
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+          + '"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":5}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage')
+      expect(usage).toMatchObject({
+        usage: {
+          inputTokens: 195,
+          outputTokens: 10,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 5,
+          totalTokens: 1010,
+        },
+      })
+    })
+
+    it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+      // 守卫 M13a / M20b：`> 0` 门改成 `>= 0` 或去掉门槛都会让 0 被输出。
+      for (const details of [
+        { cached_tokens: 800, cache_write_tokens: 0 },
+        { cache_write_tokens: 0 },
+      ]) {
+        const adapter = makeAdapter({
+          fetchImpl: async () => sseResponse(
+            `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":${JSON.stringify(details)}}}\n\n`
+            + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        })
+        const chunks = await collectChunks(adapter, {
+          model: 'deepseek-v4.1-flash',
+          messages: [{ role: 'user', content: 'hi' }],
+          signal: new AbortController().signal,
+        } as never)
+        const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+        expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+        expect(usage?.usage).toMatchObject({
+          inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+          outputTokens: 10,
+          totalTokens: 1010,
+        })
+      }
+    })
+
+    it('★★ cache_write_tokens 走 readCacheTokenCount：小数截断、负数忽略', async () => {
+      // 守卫 X10：直接用原始字段会让 5.9 变成 5.9、-3 把 input 反而加回去。
+      const collectUsageFor = async (write: number): Promise<Record<string, unknown> | undefined> => {
+        const adapter = makeAdapter({
+          fetchImpl: async () => sseResponse(
+            `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":${write}}}}\n\n`
+            + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        })
+        const chunks = await collectChunks(adapter, {
+          model: 'deepseek-v4.1-flash',
+          messages: [{ role: 'user', content: 'hi' }],
+          signal: new AbortController().signal,
+        } as never)
+        const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+        return usage?.usage
+      }
+      expect(await collectUsageFor(5.9)).toEqual({
+        inputTokens: 195,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 5,
+        totalTokens: 1010,
+      })
+      const negative = await collectUsageFor(-3)
+      expect(negative).toEqual({
+        inputTokens: 200,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        totalTokens: 1010,
+      })
+      expect(negative).not.toHaveProperty('cacheWriteTokens')
+    })
+
+    it('只有 write 没有 read 时仍读到 write 并扣除', async () => {
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cache_write_tokens":5}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+      expect(usage?.usage).not.toHaveProperty('cacheReadTokens')
+    })
+
+    it('read + write > prompt 时 input 钳到 0', async () => {
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":50}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).toEqual({
+        inputTokens: 0,
+        outputTokens: 10,
+        cacheReadTokens: 80,
+        cacheWriteTokens: 50,
+        totalTokens: 140,
+      })
+    })
+
     it('调用方显式给出的 maxTokens 优先于远端与兜底表', async () => {
       let body: Record<string, unknown> = {}
       const adapter = makeAdapter({
@@ -2120,19 +2268,8 @@ describe('BuddyAdapter credential handling', () => {
     expect(seen!.get('X-Conversation-Message-ID')).toBeTruthy()
   })
 
-  /**
-   * 三头**同值**，且**不得**复用 `prompt_cache_key` 的 `sessionId`。
-   *
-   * 理由（防「顺手复用」型改动）：`sessionId` 是前缀缓存的分桶键，其真实生命周期
-   * 是**插件进程 / fiber 级**（`registerBuddyLlm` 每次 `apply()` 造一个 adapter，
-   * 它服务所有会话、所有账号）—— 与三头这种**逐请求一次性 id** 是两件事。
-   * 本仓库登记过多次「两处语义不同的东西共用一个值」导致的漂移缺陷。
-   *
-   * ⚠️ 本用例**锁不住「三头是准入必需」那条外部事实** —— 该结论已被 2026-10-16
-   * 真机复测推翻（逐枚消融 14 枚头全部仍 200）。本组用例锁的是「我们确实发出
-   * 三头且形态正确」，目的是**防误删**与**防形态退化**，不是防功能回退。
-   */
-  it('X-Conversation-* 三头同值，且不复用 prompt_cache_key 的 sessionId', async () => {
+  // 未传会话时保留三头同值的原有行为，不能直接复用适配器的缓存键。
+  it('默认路径的 X-Conversation-* 三头同值，且不复用 prompt_cache_key 的 sessionId', async () => {
     let seen: Headers | undefined
     let body: Record<string, unknown> | undefined
     const adapter = makeAdapter({
@@ -2158,6 +2295,82 @@ describe('BuddyAdapter credential handling', () => {
   })
 
   /**
+   * `prompt_cache_key`（前缀缓存分桶键）必须**按会话**取值 —— issue #234。
+   *
+   * ## 改前为何是缺陷（三处自证，非风格问题）
+   * 改前取值是 `this.sessionId`，而后者在**构造器**里赋值、`registerBuddyLlm`
+   * 每个产品只造一个 adapter（`index.ts` 的 `apply()` 内）⇒ 实际是
+   * **每产品一个常量**，该产品的**所有会话、所有账号**共用一个桶。
+   * 这与三处既有文档**全部相反**：
+   *   ① 本字段自己的注释「同一会话内所有请求复用同一 key」（`buddy-adapter.ts`）；
+   *   ② `llm-adapter.ts` 的「会话级亲和让同一会话的多轮/并发请求落同一后端实例」；
+   *   ③ `tests/e2e/buddy-cache-probe.e2e.spec.ts` 的「跨会话复用与**缓存分区/隔离**」
+   *      —— 常量 key 恰恰把「隔离」这一半取消了。
+   *
+   * ⚠️ 本用例锁的是「**语义回到仓库自己写下的设计意图**」，**不是**实测收益：
+   *    上游把该字段当「分区键」还是「命中开关」，本仓**没有 A/B 证据**。
+   *    报障者（issue #234）也把自己的解释标为「不是已定案」。
+   *
+   * ⚠️ 必须**同一个 adapter**：两个 adapter 时本用例只能证明「非全局单例」，
+   *    分不出「每会话」与「每 adapter」—— 与上一条三头用例的教训同款。
+   *
+   * 变异验证：把取值改回 `this.sessionId` ⇒ 本用例变红（两次相同，且都不等于
+   * 传入的会话 id）。
+   */
+  it('prompt_cache_key 按会话取值：不同 sessionId ⇒ 不同 key 且等于传入值', async () => {
+    const seenKeys: unknown[] = []
+    const adapter = makeAdapter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        seenKeys.push(body.prompt_cache_key)
+        return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      },
+    })
+    await collectChunks(adapter, {
+      model: DEFAULT_MODEL,
+      messages: [],
+      signal: new AbortController().signal,
+      sessionId: 'session-alpha',
+    } as never)
+    await collectChunks(adapter, {
+      model: DEFAULT_MODEL,
+      messages: [],
+      signal: new AbortController().signal,
+      sessionId: 'session-beta',
+    } as never)
+    expect(seenKeys).toEqual(['session-alpha', 'session-beta'])
+  })
+
+  /**
+   * 兜底：调用方**没给** `options.sessionId` 时必须回落到 `this.sessionId`，
+   * 且**两次调用同值** —— 本地 OpenAI 网关路径不设 `sessionId`
+   * （见 `src/openai-gateway/messages.ts` 的 `toGenerateOptions`）。
+   *
+   * 为什么这条必须独立：只锁「按会话取值」时，把兜底写成
+   * `options.sessionId ?? crypto.randomUUID()` 仍然全绿（没有 sessionId 的调用
+   * 照样每次换一个新 key），而那会把「同一进程内的无名请求」变成**每次一个新桶**
+   * —— 比改前更差，且症状与「命中率下滑」完全同形。
+   *
+   * 变异验证：把兜底改成 `?? crypto.randomUUID()` ⇒ 本用例变红（两次不同）。
+   */
+  it('不传 sessionId ⇒ 回落 this.sessionId，两次调用同值（兜底不退化）', async () => {
+    const seenKeys: unknown[] = []
+    const adapter = makeAdapter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        seenKeys.push(body.prompt_cache_key)
+        return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      },
+    })
+    await collectChunks(adapter, streamOptions)
+    await collectChunks(adapter, streamOptions)
+    expect(seenKeys).toHaveLength(2)
+    expect(typeof seenKeys[0]).toBe('string')
+    expect(String(seenKeys[0]).length).toBeGreaterThan(0)
+    expect(seenKeys[0]).toBe(seenKeys[1])
+  })
+
+  /**
    * 三头取值的**形态**：32 位无横线小写十六进制。
    *
    * 为什么锁形态（实测里上游并不校验值）：上游把三头**回显**成 completion id 的
@@ -2180,25 +2393,8 @@ describe('BuddyAdapter credential handling', () => {
     expect(seen!.get('X-Conversation-ID')).toMatch(/^[0-9a-f]{32}$/)
   })
 
-  /**
-   * 三头是**逐请求**一次性 id —— **同一个 adapter** 连调两次 `stream()` 必须拿到**不同**值。
-   *
-   * ## ⚠️ 为什么必须是同一个 adapter（第二轮对抗审计打穿过我上一版）
-   * 上一版这条用例**每轮新建一个 adapter**（`for` 里 `makeAdapter(...)`），
-   * 于是它实际锁的是「**每 adapter** 一个值」而不是「逐请求」：
-   * 实测把实现改成「构造器里生成一次、存成实例字段」⇒ 上一版**179 全绿（无牙）**。
-   * 它只能区分「全局单例 vs 非全局」，分不出「逐 adapter」与「逐请求」。
-   * ⇒ 现在固定成**一个 adapter**，两次调用共用它。
-   *
-   * ⚠️ 它锁的是**现状**（逐请求），而**上游当前的真实语义是会话稳定**
-   * （官方 `X-Conversation-ID = context.id`），本实现与之**相反**。实测上游
-   * **不做**跨轮状态机（同一 `prompt_cache_key` 连发三轮、每轮换三头值，3/3 接受），
-   * 故当前无害。若将来要按官方对齐改成会话级常量，**这条用例会被迫改**（它会红）
-   * —— 那正是本仓库期望的「改语义必须显式面对守卫」。
-   *
-   * 变异验证：① 改成模块级固定常量 ⇒ 红；② 改成 adapter 实例字段 ⇒ 红（上一版漏的）。
-   */
-  it('三头是逐请求一次性 id：同一 adapter 两次调用取到不同值', async () => {
+  // 用同一个适配器检查默认路径，防止误用构造时只生成一次的 ID。
+  it('默认路径下同一 adapter 两次调用取到不同的会话头', async () => {
     const seenIds: (string | null)[] = []
     // ⚠️ **只建一个** adapter —— 见上方注释（两个 adapter 会让这条守卫无牙）。
     const adapter = makeAdapter({
@@ -2561,6 +2757,38 @@ describe('BuddyAdapter stream parsing', () => {
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'max-tokens' } })
   })
 
+  // 回归（用户报障「腾讯的渠道有时候会 chunk」）：SSE 被掐断在正文段，
+  // 既没有 `finish_reason` 也没有 `[DONE]`，且**一个工具调用都没有**。
+  // 旧收尾判据把「未收到 finish_reason」与「有工具调用」绑在一起
+  // （`finishReason === undefined && toolOrder.length > 0`），于是这种断流
+  // 被静默报成 `{kind:'stop'}` —— harness 认为模型正常答完，任务就此中断且无报错。
+  // 判据必须是「连接结束的方式」（与 `openai-compat.ts` 的 `truncatedStream` 同口径）。
+  it('reports max-tokens when the stream is cut after prose with no finish_reason and no [DONE]', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: async () => sseResponse([
+        'data: {"choices":[{"delta":{"content":"让我验证一下："}}]}',
+        '',
+      ].join('\n')),
+    })
+    const chunks = await collectChunks(adapter, streamOptions)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'max-tokens' } })
+  })
+
+  // 反向对照：上游用 `[DONE]` 宣告结束（即使没给 finish_reason）属合法收尾，
+  // 不得被上面的判据误判成断流。
+  it('reports stop when the stream ends cleanly with [DONE] but no finish_reason', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: async () => sseResponse([
+        'data: {"choices":[{"delta":{"content":"让我验证一下："}}]}',
+        '',
+        'data: [DONE]',
+        '',
+      ].join('\n')),
+    })
+    const chunks = await collectChunks(adapter, streamOptions)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
   it('surfaces SSE-embedded errors as SERVER failures', async () => {
     const adapter = makeAdapter({
       fetchImpl: async () => sseResponse('data: {"error":{"message":"internal error"}}\n\ndata: [DONE]\n\n'),
@@ -2848,6 +3076,51 @@ describe('BuddyAdapter message serialization', () => {
     const payload = JSON.parse(body!) as { messages: Array<Record<string, unknown>>; tools?: unknown[] }
     expect(payload.messages[0]).toMatchObject({ role: 'system', content: 'You are helpful' })
     expect(payload.tools).toMatchObject([{ type: 'function', function: { name: 'shell' } }])
+  })
+
+  /**
+   * ★★★ **接线**：`stream()` 发出去的 `tools` 必须**已经** sanitize 过（issue #138）。
+   *
+   * ⚠️⚠️ 这条用例是必须的：`sanitizeToolSchema` 自己的单测只能证明**函数对**，
+   * 证明不了**它被接线了** —— 实测把 `parameters: sanitizeToolSchema(...)` 改回
+   * `parameters: tool.parameters`（= 缺陷本体），纯函数用例**全绿**。
+   *
+   * 判据打在**真实发出去的请求体**上（`init.body`），而不是源码文本。
+   */
+  it('★★★ issue #138 接线：meta 含 \\0 的 pattern 发上游前必须已改写', async () => {
+    let body: string | undefined
+    const adapter = makeAdapter({
+      fetchImpl: async (_url, init) => {
+        body = init?.body as string
+        return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      },
+    })
+    await collectChunks(adapter, {
+      model: DEFAULT_MODEL,
+      messages: [{ role: 'user', content: 'hi' }] as never,
+      tools: [{
+        // 真实 MCP 工具形态（issue 里点名的那个）。
+        name: 'mcp__apple-mail__update-saved-draft',
+        description: 'x',
+        parameters: {
+          type: 'object',
+          properties: {
+            subject: { type: 'string', pattern: '^[^\\r\\n\\0]*$' },
+            nested: { type: 'object' },   // 同时测「缺 properties 要补」
+          },
+        },
+      }],
+      signal: new AbortController().signal,
+    } as never)
+    const payload = JSON.parse(body!) as {
+      tools?: Array<{ function: { parameters: { properties: Record<string, { pattern?: string, properties?: unknown }> } } }>
+    }
+    const props = payload.tools![0]!.function.parameters.properties
+    expect(
+      props.subject!.pattern,
+      '`\\0` 会被腾讯校验器拒收（400 11129）⇒ 发上游前必须改写成**语义等价**的 `\\x00`',
+    ).toBe('^[^\\r\\n\\x00]*$')
+    expect(props.nested!.properties, '接线也要覆盖「object 缺 properties」').toEqual({})
   })
 })
 
@@ -7098,6 +7371,27 @@ describe('BuddyAdapter 工具参数写坏（TOOL_ARGS_INVALID）', () => {
     const reason = await finishFor([
       toolFrame('compress', '{"content":"x"}'),
       frame({}, 'length'),
+    ])
+    expect(reason.kind).toBe('max-tokens')
+  })
+
+  it('★★ 合法收尾（[DONE]、无 finish_reason）下的坏 JSON ⇒ TOOL_ARGS_INVALID，不得误报 max-tokens', async () => {
+    // ⚠️ 截断判据必须看「连接结束方式」：这里连接**正常结束**，不是断流。
+    //    若把 upstreamTruncated 写成 `toolOrder.length > 0`，本格的坏参数会被
+    //    当成「上游截断」而退化成 max-tokens（UI 说「已达到输出 token 上限」）。
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
+      'data: [DONE]\n\n',
+    ])
+    expect(reason.kind).toBe('error')
+    expect(reason.failure.code).toBe('TOOL_ARGS_INVALID')
+  })
+
+  it('★ 不回归：同样没有 finish_reason 但连接被掐断（无 [DONE]）⇒ max-tokens', async () => {
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
     ])
     expect(reason.kind).toBe('max-tokens')
   })

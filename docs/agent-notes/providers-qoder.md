@@ -333,6 +333,21 @@ let u = JSON.parse(E)                           // { 场景: [模型…] }
 **其余 14 个模型不受影响**（`dfmodel` 的 `price_factor/is_free/original_price_factor`
 与 `mmodel` 的改名都已是最新值）。
 
+### HungerG app-only 路由（2026-11-25 实测）
+
+- 同一批本机已登录账号的真实目录对照：`client_type=5/cli/agent/assistant` 两站都不返回
+  `hmodel`；`10/app/app/app` 在 Qoder Global 与 CN 的 `app` 场景都返回真实 `hmodel` / HungerG，
+  `is_free=true`、`price_factor=0`，且 `minimal_version.cli=9999.9999.9999`。
+- `QoderProduct.clientMetadata` 继续保持 CLI 默认，常规模型与联网搜索不改身份；新增
+  `appClientMetadata` 仅供二次目录探测，且只有 CLI 目录缺失、app 目录实际返回的 HungerG
+  才带 `requiresAppIdentity`；该模型推理用 `session_type=app`。app 查询失败/无资格时只保留 CLI
+  目录或静态兜底，不会使整个 Qoder provider 下线。成功日志记录两条目录的 count 与 ID 集。
+- 真实目录 fixture 只保留模型字段，已移除账号/凭据数据；没有永久静态 free fallback。
+  活动免费资格以远端 `is_free` 为准；官方限时活动至 2026-11-30，Teams/Enterprise 不适用。
+- `/sash` 仍通过 `sashClientType='10'` 独立处理，不能与 `/algo` CLI/app metadata 合并。
+
+官方规则：[Qoder](https://docs.qoder.com/zh/events/hungerg-free) / [Qoder CN](https://docs.qoder.cn/events/hungerg-free)。
+
 ### ⚠️⚠️ `is_reasoning=false` 不是「不支持思考」—— 两条信号相互独立（2026-10-20 用户追问）
 
 用户追问：「实测 CN 的 DeepSeek-Flash 支持思考、也有档位，为什么列表里
@@ -1128,3 +1143,389 @@ hover 浮层拿各包之和当账号总额 ⇒ 卡片主行写 500、浮层三�
   粘贴的 Cookie 属于哪个账号 ⇒ 粘了别人账号的 Cookie 会把明细记到这个账号下。
   后果限于**展示错位**（不会串额度、不会串请求），且要拿到别人的会话凭据才能触发。
 - **补齐轮可能仍偏向一家**（`pickDiversified` 的姊妹问题，见 `misc.md`）。
+
+## ⚠️⚠️ 排队等待期间必须让出并发名额（PR #79 审计，2026-11-15）
+
+### 症状
+
+上游把请求放进模型级队列（`10605`）后，同账号的**第二个**请求立刻失败：
+
+```
+LlmError: qoder: 本地账号并发已满，请稍后重试   code = QUEUE
+```
+
+而第一个请求此时正安稳地等在 `waitForQueueFrames` 里（默认最长 30 分钟）。
+用户在最容易碰到「排队」的时刻，反而最容易被拒 —— 且这个拒绝：
+
+- **不在**宿主 `DEFAULT_RETRYABLE_CODES` 里 ⇒ **不重试**；
+- 在 `sendEncrypted` **之前**抛出 ⇒ **绕过**换号通路
+  （`switchAccountOnQuota` / `triedAccounts` 只在响应处理段可达）⇒ **多账号池也兜不住**。
+
+### 根因
+
+`using slot = await acquireQoderRequest(...)` 与 `waitForQueueFrames`
+（最长 `DSH_QODER_QUEUE_TIMEOUT_MS`）在**同一个 `for (;;)` 体内** ⇒ 整个等待期
+该账号的 `active` 都是 `true`。`using` 的作用域是「这一轮循环迭代」，而不是
+「这一次上游派发」—— 这两个生命周期**刻意不同**才是对的。
+
+### 修法（两处，缺一不可）
+
+在两个「进入 `waitForQueueFrames` 之前」各加一行 `slot?.[Symbol.dispose]()`：
+
+| 入口 | 位置 | 触发形态 |
+|---|---|---|
+| HTTP 层 | `if (queueInfo !== undefined) {` 之后 | 403/429 响应体带 `10605` |
+| SSE 层 | `if (error instanceof ModelQueuedError) {` 之后 | 流内嵌一条 `{code:'10605'}` 帧 |
+
+⚠️ **两个入口是同一条不变式**：只修一处会让另一半静默失效，而无牙的守卫
+根本发现不了 —— 变异「只删 SSE 那一行」在 SSE 用例出现前是**全绿**的。
+
+⚠️ **还有第三条腿（PR #80）**：让出之后 `using` 作用域结束会**再** dispose 一次，
+而 `release` 原先只做 `account.active = false` —— 在**新持有者已经拿到名额**时，
+第二次赋值清掉的是**别人**的占用 ⇒ 第三个请求也被放行（实测三个请求同时持名额）。
+所以 `release` 必须**每次获取一份闭包标志**、至多生效一次。三条腿缺一条，限流都会
+静默失效。
+
+让出后，`using` 在作用域结束时会再次调用 `dispose`。每次获取名额返回的
+`release` 只执行一次，避免旧请求退出时清除同一账号上新请求的占用。
+
+⚠️⚠️ **这里要的是「一次性」（once），不是「幂等」** —— 我第一版把注释写成
+「`release` 是幂等的（`active = false` 重复赋值）」，**这个论断本身是错的**：
+幂等的前提是「重复调用与调用一次**等价**」，而 `account.active = false` 在
+**新持有者出现后**并不等价 —— 第二次赋值会把**新请求**的占用清掉 ⇒ 第三个
+请求也能拿到名额 ⇒ 限流静默失效、两个请求同时在跑（PR #80 修的就是这个）。
+闭包标志 `released` 把语义改成「每个名额只释放一次」，才是对的。
+
+⚠️ **双重 dispose 是结构性的，不是偶发**：`using slot = …` 写在 `for (;;)`
+**循环体内**，而 `continue` / `break`（换号）/ `throw` 都会触发上一轮的
+`using` 结束 ⇒ 我们在进入 `waitForQueueFrames` 之前手动让出的那一次，必然
+跟着一次自动 dispose。所以「只释放一次」必须由 `release` 自己保证，不能靠
+调用方小心。
+
+⚠️ 守卫必须覆盖**三条交错**（`tests/unit/qoder-traffic-guard.spec.ts`）：
+①让出 → 新持有 → 旧请求再 dispose ②让出**三次** → 新持有 → 旧请求再 dispose
+（重复 dispose 不能把「释放」攒成可用的额度）③两个不同 uid 交错（旧请求的
+迟到 dispose 不得跨账号）。只测「让出一次」会漏掉 ② 的累计形态。
+
+### 守卫
+
+`tests/unit/qoder-adapter.spec.ts` 的 `describe('Qoder 单账号并发限制')` 里 4 条
+（`it.each` 两个渠道 × HTTP/SSE 两个入口）。**PR #80** 另在
+`tests/unit/qoder-traffic-guard.spec.ts` 补 4 条「重复释放」用例（作者 1 条 +
+我 4 条：模块级标志（别的账号被永久占住）/ 让出三次的累计形态 / 迟到 dispose
+的时序 / 跨账号隔离）。⚠️ **adapter 那 6 条对「重复释放」这个缺陷零牙** ——
+触发它需要**第三条**请求，而 6 条里最多只到第二条（实测变异态 6/6 全绿）；
+唯一有效的守卫是 traffic-guard spec 里的重复释放用例。判据的关键是把 `sleep` 换成
+**可控挂起**：第一条走完「回 10605 → 进 sleep」停在那里，此时再发第二条 ——
+修复前后唯一的行为差异就在这一格。
+
+⚠️ **不要**用假等待（`sleep: async () => {}`）：那样第一条会立刻进入下一轮重试，
+名额一早就释放了，**测不到**「等待期占用」这个窗口（我第一版就这么写，用例绿得
+毫无意义）。
+
+### 未修（已登记）
+
+- **名额没有 TTL / 看护**：消费者丢弃迭代器且**不调** `return()` 时，该账号会
+  **永久**处于 `active`（无日志、无自愈）。宿主的 `adapterStream` 与聚合的
+  `for await` 都会正常调 `return()`，所以正常路径不会踩到；但外部消费者直接
+  拿 `[Symbol.asyncIterator]()` 又不 `return` 就会。同仓 `officeace-inflight-guard`
+  有 TTL，这里**刻意不加** —— 推理流可能持续 20 分钟以上，TTL 一短就会「误抢」
+  正在进行的请求，反而破坏并发保护。要加就必须先定「最长合理单请求时长」，
+  那是个产品决策，不是补丁。
+- **`credential.uid!` 非空断言**：uid 缺失时 key 退化成 `qoder:undefined` ⇒
+  所有无 uid 账号**共用**一个名额。
+- **探测与推理抢同一名额**：`createProbeAdapter` 也接了限流 ⇒ 探测期间
+  该账号的推理请求会被拒（语义上探测也是请求，暂不改）。
+
+## ⚠️ 形态头：WASM 头表缺 `Cosy-MachineOS` / `Cosy-MachineHostname`（2026-11-16）
+
+### 头表清单（⚠️ **近似**，不是逐字 dump —— 2026-11-16 复核更正）
+
+签名 WASM 生成的两套头表（`prepareInfer` 与 `prepareRequest`）**两条通道完全一致**，
+共约 20 项：
+
+```
+Accept / Accept-Encoding / Authorization / Content-Type / Cache-Control / Connection
+Cosy-Business-Product / Cosy-Business-Type / Cosy-ClientIp / Cosy-ClientType
+Cosy-Data-Policy / Cosy-Date / Cosy-MachineId / Cosy-MachineToken / Cosy-MachineType
+Cosy-Organization-Id / Cosy-Organization-Tags / Cosy-Scene / Cosy-User / Cosy-Version
+Login-Version / X-Model-Key / X-Model-Source
+```
+
+⚠️⚠️ **这份清单首版声称「直接 dump」，复核后不成立**（正向审计 PR #91 P2-1）：
+二进制里 **`Cosy-Key` 任何编码都不存在**（首版多列了一项），而
+**`Cosy-Organization-Id` / `Cosy-Organization-Tags` 存在却没列**（首版漏了两项）
+⇒ 清单是**近似**，所以 `Cosy-MachineOS` / `Cosy-MachineHostname` 那一格的证据强度
+只能标「中」，不能标「高（直接 dump）」。
+
+✅ **但结论本身不受影响**：这两个头名在**任何编码 / 任何大小写**下都 **ABSENT**，
+这一点已独立确认 ⇒ 「只缺这两个」成立。
+
+这一格很重要：`Login-Version`（`v2`）与 `Cosy-ClientIp` 都是 **WASM 自带**，不要再
+「补」一遍 —— 那行代码永远命中不了「缺失」分支，是死代码（同一形态的教训见
+`misc.md` 的「恒真断言」）。
+
+### 为什么要补（先说清楚：**功能上不必需**）
+
+`qoder-machine.ts` 的消融表已证明：`/sash/api/v1/me/campaigns` 拿「可领取」活动
+**只需要** `Cosy-MachineToken` + `Cosy-MachineType`（成对），`MachineOS` /
+`MachineHostname` / `MachineId` / `MachineCode` 去掉后**仍然能拿到**。
+
+所以补的**不是功能项**，而是**形态一致性**：官方请求层（不是签名 WASM）会给所有请求
+注入 `cosy-machineos`，infer-sse 还带 `cosy-machinehostname`。我们不带，就等于在请求
+集合里留了一条稳定可聚类的特征。补上不加分、不补不减分 ⇒ 默认开 + 一键关。
+
+### 证据强度（别当成客户端产物实证）
+
+| 结论 | 强度 |
+|---|---|
+| 头表**缺**这两个头 | **高**：本仓库 WASM 实测 dump |
+| 官方请求层会带 | **中**：抓包头表 + 同类实现逆向（`qoder2api-hub` issue #64） |
+| 不影响签到活动下发 | **高**：本仓库消融表 |
+| 追加**不会**破坏 COSY 签名 | **中高**：签名覆盖 `payload + key + date + body + path`，不含头表；且 WASM 自己在签名后还会追加 `Login-Version` / `Accept` / `Cache-Control` ⇒ 头表不在签名内。**未做真机复测** |
+
+### 实现口径（`src/qoder-align.ts`）
+
+- **只补缺失**：`Headers.has` / 对象键大小写不敏感比较（WASM 头表的键名形态由 Rust 侧
+  决定，`cosy-machineos` 与 `Cosy-MachineOS` 都可能；敏感比较会重复补一个头，
+  而 `Headers` 会把两份合并成逗号串）。
+- **`Cosy-MachineOS` 跟随当前系统**（`{arch}_{platform}`，6 种组合之一）。同类实现把
+  非 Windows 一律写 `x86_64_linux` 是为了保护**已经发过该头**的存量号池；本仓库此前
+  从不发 ⇒ 没有历史值要保，如实反映运行环境才对。`DSH_QODER_MACHINE_OS` 可覆盖。
+- **`Cosy-MachineHostname` 默认不发**：官方发的是运行客户端那台机器的主机名；网关在
+  容器里发出去的是宿主机名 / 容器 id ⇒ 那是把本机标识透给上游的信息披露面
+  （与「代理口令的泄漏面：去向决定定级」同一取舍）。`DSH_QODER_ALIGN_HOSTNAME=1` 才发。
+- **只用于 COSY 签名请求**（推理 + 原生搜索）：`/sash/` 是桌面 app 身份
+  （`Cosy-ClientType: 10`），头表另有消融结论，不掺和。
+
+### 未做（已登记）
+
+- **真机复测**：本仓库无可用账号，追加头对服务端行为的影响只到「签名不受影响」这一层。
+  若线上出现异常，先 `DSH_QODER_ALIGN_HEADERS=0` 关掉再排查。
+- **`/sash/` 腿的 `Cosy-MachineOS`**：同为官方行为，但那条腿的判据是「有没有可领活动」，
+  加头的收益/风险都没测，故不动。
+
+## ⚠️⚠️ `hasInjectedFetchImpl` 拿**调用点**的全局 `fetch` 当基准 ⇒ 宿主事后包装 fetch 会静默跳过出口代理（2026-11-16）
+
+`hasInjectedFetchImpl` 原先是 `this.fetchImpl !== fetch`：左边是**构造期**捕获的引用，
+右边是**调用点**的全局 `fetch`。于是：
+
+| 场景 | 旧判据 | 结果 |
+|---|---|---|
+| 构造期注入替身 | 判为已注入 | ✅ 正确 |
+| 构造后 `adapter.fetchImpl = 替身` | 判为已注入 | ✅ 正确 |
+| **构造后全局 `fetch` 被包装**（宿主对齐层 / OTel 埋点 / mock server / 代理库） | **判为已注入** | ❌ **静默跳过 `fetchFor`（per-账号出口代理）**，并回落到构造期捕获的原始全局 `fetch` |
+
+最后一行是真实失效形态：**换号只换了凭据、出口没换**。症状与 `2026-10-21` 那次报障
+同族（墙外环境恒 connect 超时、无任何报错、该渠道从聚合轮换里静默消失）。
+
+修法：构造期存一份 `baselineFetch = fetch`，判据改成 `this.fetchImpl !== this.baselineFetch`。
+三行表里的前两格语义不变，第三格由「误判」变「正确」。
+
+⚠️ **不能**改成「构造期记一个 `options.fetchImpl !== undefined` 布尔」—— 那样
+`ratelimit-misreport-behavior.spec.ts` 这类**构造后赋值**的用例会恒为 false（见
+`qoder-adapter.ts` 里那段注释的实测记录）。
+
+守卫用例：`tests/unit/qoder-adapter.spec.ts` 的「全局 fetch 在**构造之后**被包装 ⇒
+仍走 fetchFor」。⚠️ 断言必须用**有界等待 + 带解释的失败**：缺陷态的表现是「落回原始
+全局 fetch ⇒ 真发 HTTPS ⇒ 卡到超时」，直接 `await` 只会得到一句 `Test timed out in
+5000ms`，看不出真因（我第一版就是这么写的，红得毫无信息量）。
+
+---
+
+## ⚠️⚠️ 活动文案的双语键：官方是**四键**，我们原先只认 `zh`/`en`（2026-11-18）
+
+**症状**：上游一旦把 `promotion.badge` / `promotion.description` 改发区域变体
+（`cn_zh` / `en_us`），行上的徽标与悬停会**整条静默消失** ——
+`qoderPromotionCandidate` 在没有 label 时返回 `undefined`，且**不打任何日志**
+（解析层全绿、界面零徽标，与「上游没发活动」逐字同形）。
+
+### 一手证据（Qoder CN 0.5.11，`AppData\Local\Programs\Qoder CN\.qoder-versions\0.5.11`）
+
+**两处证据的版本不同，可复核性也不同（2026-11-18 审计 P3 后补的对照表）**：
+
+| 论断 | 本机（Jet，只有 **0.5.6**）能否复核 | 依据 |
+|---|---|---|
+| 双语键是**四键**、且「首选键 → 区域变体 → 四键兜底」 | ✅ **可复核**，而且与 0.5.11 **逐字同构** | 0.5.6 `app.asar` 里 `function ou1(e,t){return e?(b7(t)==="zh"?e.zh??e.cn_zh:e.en??e.en_us)??e.zh??e.cn_zh??e.en??e.en_us:void 0}`（函数名不同，表达式相同）；`cn_zh`/`en_us` 各**只出现 2 次且就在这一行** |
+| `promotion.description` 是**给人看的那句** | ✅ 可复核，但**它不是悬停** | 0.5.6 renderer 渲染成 `<div className="text-xs leading-5 text-text-secondary">` 的**行内次要文本**，外层还接了 `onOpenLink`（即它能点击跳链）。文案塞在 `detail.promotionDescription`（`detail` 由 `modelDescription` / `promotionDescription` / `restrictionDescription` 三者拼成） |
+| 主进程 `XS0` 是四键枚举 | ❌ **不可复核** | 本机 0.5.6 的 `XS0` 是另外两个函数（`function XS0(a){if(!a)throw …;return a}` 与一个 react hook），与语言键无关 |
+| 官方 `Zq()` 是 `trim` | ❌ **不可复核** | 本机 0.5.6 的 `Zq(a,x,e,f,n)` 是另一个功能，与 trim 无关 |
+
+⇒ 下表里凡标注「0.5.11」的行，都是**作者侧证据**，本机无法独立复验；而**四键这条主张本身
+在 0.5.6 上就能复核**，所以「我们原先只认 `zh`/`en`」是实打实的口径缺口，不是推测。
+
+`out/main/electronMain.js` 两个函数（混淆，需解字符串表）：
+
+```js
+function XS0(a){ … Object.keys(["en","zh",e(15862,-8743),e(16952,18998)] …) }   // 四键枚举
+function UO0(a){ const x=a.en??a[e(16324,5430)], t=a.zh??a[e(17414,-7444)]; … } // en→? zh→?
+```
+
+`out/renderer/assets/CAGvh22m.js` 的取词函数（**这才是渲染真相**）：
+
+```js
+function Yg1(e,t){ return e ? (B5(t)==="zh" ? e.zh??e.cn_zh : e.en??e.en_us)
+                             ?? e.zh??e.cn_zh??e.en??e.en_us : void 0 }
+```
+
+- 解混淆方法：`R(a,e)` 是解码器（`a-=161` 后取 `lW()` 字符串表，再做自定义 base64 →
+  `decodeURIComponent`）；表有**旋转偏移 216**。以 `en_us`/`cn_zh` 两个反查索引各自的
+  偏移**同为 216** ⇒ 自洽。两个混淆参数解出正是 `en_us` / `cn_zh`。
+- 取值还要 `trim`（官方 `Zq()`：`typeof v === 'string' ? v.trim() : ''`）——
+  **不 trim 的后果是画出一个空胶囊**，不是「没画」。
+- `XS0` 同时用于 `badge` 与 `description` ⇒ 两者**必须共用同一个读取函数**
+  （各写一份就是同一 schema 的两套判据）。
+
+### 实测事实（2026-11-18 两站零额度目录 GET）
+
+| 站点 | 模型数 | 带 `promotion` | `badge` 键 | `description` 键 |
+|---|---|---|---|---|
+| CN | 14 | 2（`qmodel_38max`、`qfmodel`） | `{en,zh}` | `{en,zh}` |
+| 国际版 | 17 | 3（`ultimate` + 同两条） | `{en,zh}` | `{en,zh}` |
+
+⇒ 四键是「**结构上可达、当前零实测**」，不是正在发生的故障。如实标注，不夸大。
+
+### 我们原先**整条丢掉**的活字段：`promotion.description`
+
+官方把它当 `promotionDescription` 塞进条目 `detail`（**0.5.6 实测是卡片里那行次要文本，不是悬停**；
+「悬停」是 0.5.11 侧的说法，本机不可复验），`badge` 只是行上
+短标签。实测原文（CN）：`错峰时段4折优惠（10 PM-8 AM UTC+8）`。本仓解析层原先只读
+`badge`，而 PR #110 已经把悬停出口（`src/promotion-tooltip.ts` 的 `promotionTooltip`，
+读 `ModelPromotion.hover`）建好 —— 故本次把 `description` 读进来，
+经 `qoderPromotionCandidate` 放进 `hover`（缺了就不带，**不编文案**）。
+
+### 关键取舍：跨语言兜底**只在层内做一次**
+
+- `readLocalizedPair` 每格只认自己的两个键（中文格 `zh → cn_zh`，英文格 `en → en_us`）；
+- 官方尾部那条「首选键都没有就用任意一个」由**下游**实现（`promotionBadgeLabel` 英文读者
+  无 `labelEn` 退回 `label`；`promotionTooltip` 的 `pickCopy` 同理）。
+- 若在解析层也填一遍 ⇒ 同一件事两套兜底，迟早漂移（本仓反复踩的形态）。
+
+### 守卫与变异
+
+- 单测：`tests/unit/qoder-catalog.spec.ts` 的「promotion 的双语文本按官方四键口径读」
+  6 条（cn_zh / en_us / 双键优先级 / description 独立 / trim 与纯空白 / 非对象）。
+- 单测：`tests/unit/model-promotions.spec.ts` 的「上游给了 description ⇒ 进 hover」
+  （含 zh-only 时英文读者退回中文、缺 description 时 `hover` 缺席且不出现 `undefined`）。
+- e2e：`tests/e2e/qodercn-probe.e2e.spec.ts` 新增「徽标与悬停说明读得出来」——
+  判据是**原始报文与解析结果逐条对齐**（上游有文案 ⇒ 我们不得解析成空）
+  + **键集合白名单** `{en,zh,en_us,cn_zh}`（出现第五个键时有人要来看）。
+  ⚠️ 刻意**不写**「今天必须只发 zh/en」：那是现状，不是契约（写法见分类表）。
+- 变异（4 条，全有牙）：
+  - M1 删 `cn_zh` 回落 ⇒ 单测 1 红（点名「只发 cn_zh」那条）；
+  - M2 去掉 `trim` ⇒ 单测 1 红（点名「空胶囊」那条）；
+  - M3 不读 `description` ⇒ 单测 1 红 **+ e2e 红**，报文
+    `qmodel_38max 的上游 promotion.description 有文案（键 en,zh）但我们解析出来是空的`；
+  - M4（定向）删 `...hover` ⇒ 单测 1 红。⚠️ **第一次做错**：`.Replace()` 全局替换把
+    **腾讯那条同义行**一起删了（2 红），说明这两处是同一行字面量 —— 变异必须带上下文定位，
+    否则「红因」不是被测那条腿（与 CRLF/PATCH-NOT-APPLIED 同类教训）。
+
+### 未采纳 / 仍缺
+
+- `link_url`（`{zh: https://docs.qoder.cn/...}`）我们仍**不读**：官方 `oTe`/`Xs` 解析出的
+  promotion 对象里也没有它 ⇒ 它不是徽标/悬停的输入，读了只能进日志，暂不接。
+- `promotion` 的 `description`-only 形态（只有文案、没有价格/窗口）在 `parsePromotion`
+  入口就被丢（该函数要求至少一个价格/窗口字段）—— 无实测样本，未改。
+
+### 自审补记（2026-11-18 晚，同一 PR 的第二轮）：一条真盲区 + 三处「看着像缺陷、其实是取舍」
+
+**① 真盲区（已修）：e2e 只扫 `chat` 场景，而解析吃 `chat ∪ app`。**
+`qodercn-probe` 那条新用例原先只读 `parsed[QODER_CATALOG_SCENE]`（`= 'chat'`），
+但 `fetchQoderRemoteModels` 走 `parseQoderRemoteModelsForScenes(body, QODER_CATALOG_SCENES)`
+（`['chat','app']` 并集）—— 而 `lmodel` 这类模型**只发布在 `app`**（见上文 §「只发布在 app
+场景」）。后果：只出现在 `app` 的活动**整条不被核对**，上游哪天改发区域变体，这条守卫
+**静默通过**（假绿）。修法：遍历 `QODER_CATALOG_SCENES`。
+
+2026-11-18 复跑实测（CN，只读）：`场景 chat：14 条，带活动 2 条`、`场景 app：14 条，带活动
+2 条`，且**逐 id 重复**（2 条同 id 被去重）⇒ 今天两场景内容相同，但「只看 chat」这层
+盲区是结构性的（`app` 是唯一可能带活动却没人核对的场景）。
+
+两条判据的覆盖面**刻意不同**（这是本轮的关键，别统一）：
+- **键白名单**对**所有场景的所有条目**生效 —— 它只读原始报文，与「谁是赢家」无关。
+  若也限定在赢家，这条腿在 `app` 上会**恒空跑**（今天 app 的 4 次键检查正是它没空跑的
+  证据，日志里逐场景打印 `键检查 N 次`）。
+- **「上游有文案 ⇒ 我们不得读空」** 只对**赢家场景**生效：解析层按 scenes 顺序去重
+  （`chat` 优先），非赢家那条根本没被解析 ⇒ 对它断言会红在**错误的地方**（红因不是被测腿）。
+
+**② 悬停里时段出现两遍 —— 不是本次新增的缺陷，刻意保留。**
+Qoder 的 `description` 自带窗口（`10 PM-8 AM UTC+8`），`promotionTooltip` 又追加派生的
+`22:00–08:00 (Asia/Shanghai)`。**腾讯本来就是同一个形态**：其 `hover` 原文
+`Nov 16 – Dec 1: free daily usage.` 与派生的 `活动至 12月1日` 说的是同一件事
+（`tests/unit/model-promotions.spec.ts:74` 的真实上游形状）。`promotionTooltip` 的三段语义
+是「原话 · 期限 · 时段」，**不互相消重**，因为：
+- 「散文是否已经提了窗口」没有可判据的答案，任何消重都是替上游猜；
+- 反过来按「有 hover 就不拼时段」去重，会**抹掉腾讯的时段**（它的原话不写时段）；
+- 两者不一致时，并排显示才看得见上游自相矛盾（隐藏比并排更糟）。
+⇒ 单测 `model-promotions.spec.ts` 里那两行**同时**断言两种写法，是**刻意的期望**，
+已加注释说明；别当成漏消重来「修」。
+
+**③ 同文件两个读取器并存（`readString` 不 trim / `readTrimmed` trim）—— 判据不同，不许合并。**
+分界是「这块文本要不要给人看」：非本地化字段（`window_*` / `timezone` / `rule_id` /
+`key` / `display_name`）照官方 `oTe` 原样取值（不 trim），好处是 `dailyUnusable` 的日志里
+能看到**上游原文**；本地化文本（`badge` / `description`）必须 trim（官方 `Zq()`），
+否则 `"   "` 会被当成有文案 ⇒ **空胶囊**。合并成任一方都会静默改掉另一格语义。
+（形态上接近「一文件两套同义判据」这个复发缺陷，故在源码里写明了分界与后果。）
+
+**④ 已逐格复核「新字段不会在半路被丢掉」（buddy 那次 `promos` 白名单事故的同形检查）。**
+- `qoder-adapter.ts` 的 `promotionCandidates()`(:1421) / `toCatalogEntry()`(:1472) /
+  `nextPromotionEdgeAt()`(:1651) 三处都是**整对象透传** `model.promotion`；
+- `catalogSource()` = `this.remoteModels ?? this.product.fallbackModels`，**不重建对象、
+  无字段白名单**；
+- `reconcileWithFallback`（白名单式重建）**只有 `buddy-adapter.ts` 一处**，Qoder 不走它
+  ⇒ 不存在「重建时把 description 丢掉」的同形缺陷；
+- 渲染出口是真的：`plugin-src/client/model-label.js:257` 取 `promotionTooltip(selected, language)`，
+  `:264` 写进 `title` ⇒ 悬停**可见**，不是数据孤岛。
+- RPC 侧 `jet-hub-rpc.ts:10294-10303` 把 `promotionCandidates()` 的 rows 原样交给客户端
+  （按 provider 分格、失败只 warn 不清空）⇒ `hover` 随 JSON 原样过线。
+
+**⑤ 仍未改（承接上文，别当漏项）**：离线兜底表的 promotion **不带 description**
+（写死活动文案会腐坏 ⇒ 离线悬停只有派生时段；`promotionCandidates` 的注释里已写明
+「与 buddy 刻意不同」）；解析层**不跨场景合并字段**（同 id 只留赢家场景的整条，
+故若 chat/app 文案不同，我们只显示 chat 的）。
+
+
+## ⚠️⚠️ system prompt 里出现**别的 Harness 身份** ⇒ 被判「非官方客户端」丢进无尽等待队列（issue #191，2026-12-01 定性）
+
+**真机结论由报障者给出**（issue #191 作者 `@Endericedragon`，见
+[magpie-community/plugins#1220](https://github.com/magpie-community/plugins/issues/1220)）：
+
+> 系统提示词中不能出现非 Qoder 的其他 Harness，否则请求会被路由到一条**无尽的等待队列**。
+
+### 症状（很容易被误判成网络/超时问题）
+
+- HTTP **200** 已返回、请求**已发出**，但**永远收不到第一帧**，界面停在「深度求索中……x分x秒」；
+- 同一账号、同一模型，**换个 system prompt**（不出现别的 Harness 身份）就正常；
+- 与并发/换号无关；重试无效。
+
+### 判定要点
+
+看到「请求发出去了但没有任何响应、且不是超时错误」时，**先怀疑 system prompt 的身份串**，
+而不是先怀疑端点/凭据/TLS。判据：
+
+```
+system prompt 里是否出现非 Qoder 的 Harness 名称（本插件/DSH 的标识也算）？
+  ├─ 是 → 极可能被路由进等待队列 ⇒ 用下面的 workaround 验证
+  └─ 否 → 才继续走传输层排查
+```
+
+### workaround（用户侧，`cordis.patch.yml`）
+
+```yaml
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+```
+
+### 与本仓 `18f254dd` 的关系（别把两者混为一谈）
+
+`18f254dd` 给 `sendEncrypted` 的 **fetch（等响应头）阶段**补了超时，把「无限等待」变成
+2 分钟内的明确 `qoder: 等待响应头超时（120s 内未收到任何响应头）[TIMEOUT]`。
+
+⚠️ **那只是把症状变得可见，不是根因修复**：根因在上游的**路由判据**（读 system prompt 里的身份串），
+本仓无法改变它。所以：
+
+- 本仓补超时的价值 = **不再无限挂住**，并让用户能看懂"是被丢进队列了"；
+- 真正的解 = **别让 system prompt 带上非 Qoder 的 Harness 身份**（用户侧 workaround），
+  或将来由宿主/插件提供「按 provider 剥离 harness 身份」的能力。
+
+**不要**把这节的结论当成「qoder 端点不稳定」写进别处 —— 端点一直是好的，被丢队列的是**请求内容**。

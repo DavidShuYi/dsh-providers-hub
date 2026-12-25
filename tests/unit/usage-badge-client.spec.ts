@@ -19,6 +19,7 @@ import { dirname, resolve } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const read = (rel: string) => readFileSync(resolve(here, '../..', rel), 'utf8')
+const badgeIndex = read('plugin-src/client/index.js')
 
 /**
  * 去掉注释后的源码（块注释 + **整行** `//` 注释都要去）。
@@ -101,44 +102,499 @@ function narrowLayoutBlock(styles: string): string {
 
 describe('用量徽标：槽位接线', () => {
   const index = read('plugin-src/client/index.js')
+  // ⚠️ 列对齐/tooltip 断言需要读徽标源码
+  const badge = codeOf(read('plugin-src/client/usage-badge.js'))
+  // ⚠️ 胶囊宽度断言需要读样式表
+  const styles = read('plugin-src/client/jet-hub-styles.js')
 
   it('注入 modelDirectories（当前渠道的唯一来源）', () => {
     expect(index).toContain("export const inject = ['slots', 'connection', 'modelDirectories'")
   })
 
-  it('⚠️⚠️ 徽标宽度必须收敛（否则挤压右侧模型选择器）', () => {
-    // 真机报障 2026-10-02：徽标 flex:none + max-width:280px 把模型选择器
-    // 压到只剩几十 px，**图标被挤没**（用户要放大到很大才看得见）。
-    // 两级收敛（用户定 1+2）：基础宽度有上限，窄屏（<720px）只剩状态点。
-    const styles = read('plugin-src/client/jet-hub-styles.js')
-    const btn = /\.dim-jh-badgeBtn \{[^}]*max-width:\s*(\d+)px/.exec(styles)
-    expect(btn, '应能解析出徽标按钮的 max-width').not.toBeNull()
-    // ⚠️ 两个维度都要满足，缺一不可：
-    // ① **内容自适应**：.dim-jh-badgeBtn 不设 width，由文字撑开
-    //    （短内容就短：Cline • 5积分 仅 93px）；
-    // ② **上限兜底**：max-width 必须 ≥ 实测最宽需求，且 ≤ 会挤坏模型选择器的值。
-    //
-    // 实测（Edge，宿主 UI 字体栈，dsf 1 与 1.5 都量过，差异 <0.4px）：
-    // 13 个渠道展示名 × 10 种现实读数（含 123456.78积分 / 9499.84积分 /
-    // 94.54MToken / 0积分）共 130 组，最宽需求 **209.34px**
-    //（WorkBuddy (国际版) • 123456.78积分）。
-    //
-    // ⚠️ 下界取 210（刚够最宽需求），上界取 240 —— 实测把上限放到「无上限」时，
-    // 极窄 composer（220px）下胶囊会**溢出容器 8.3px**，那正是 2026-10-02
-    //「模型选择器图标被挤没」的形态。故既有上限、又不能太小。
-    expect(Number(btn![1]), '徽标上限应能装下最长的「渠道名 • 读数」（实测需求 209.34px）')
-      .toBeGreaterThanOrEqual(210)
-    expect(Number(btn![1]), '徽标上限不得超过 240px（否则窄容器下会溢出、挤压模型选择器）')
-      .toBeLessThanOrEqual(240)
-    // ⚠️ 反向断言：不得写成固定 width（那会让短内容也占满，
-    // 既浪费横向空间，又让「内容自适应」失效）。
-    // 只取该规则体本身来判，避免正则跨规则误伤。
+  /**
+   * ★★ **账号行的列对齐**（用户 2026-11-18 要求）：
+   * 「帐号名左对齐、总积分也左对齐、位次做成至少两位数字宽度」。
+   *
+   * 实现方式是**两个定宽列**：位次 22px（右对齐）+ 账号名 100px（左对齐 + 省略）。
+   * 前两列定宽 ⇒ 总积分的**起始位置**对所有账号天然一致。
+   *
+   * ⚠️ 为什么必须是「固定 width」而不是 max-width：
+   *    max-width 只在内容超长时生效，短名字时宽度随内容变 ⇒ 总积分仍不对齐。
+   *    这条是本用例的核心判据（把 width 改成 max-width 必须变红）。
+   */
+  /**
+   * ★★ **账号标识列**（用户 2026-11-18：「位次列不需要跟帐号列分成两列，做成一列就行」）。
+   *
+   * 结构：`位次[13px 右对齐数字]·账号名`，整列固定 161px。
+   *
+   * ⚠️ 为什么必须是「固定 width」而不是 max-width：
+   *    max-width 只在内容超长时生效，短内容时宽度随内容变 ⇒ 总积分起点漂移。
+   * ⚠️ 为什么数字要单独包一层 13px 定宽块：
+   *    塞空格在比例字体下对不齐（空格宽度随字体变）；
+   *    定宽块 + text-align:right 由浏览器保证，任何字体/缩放都一致。
+   */
+  /**
+   * ★★ **账号标识列**（用户 2026-11-18 最终定稿）。
+   *
+   * 格式**与轮换起点下拉框完全同款**：`位次 N · 账号名`。
+   *
+   * 用户原话：「帐号列表中位次显示还是按照轮换起点下拉框的风格来吧。位次数字直接
+   * 在位次后面，不需要右对齐，与帐号名之间有点号分隔，有空格，不那么紧凑」
+   *
+   * ⚠️ 曾试过「13px 定宽数字块 + 右对齐」让位次严格对齐，被用户否掉：
+   *    那样视觉上太紧凑、与下拉框风格不一致 ⇒ **已移除 .dim-jh-badgePosNum**。
+   *    本条用例反向锁住它：不得再出现定宽数字块。
+   */
+  it('账号标识列：整列 170px，格式为「位次 N · 名字」（与下拉框同款）', () => {
+    const idRule = /\.dim-jh-badgeColId \{([^}]*)\}/.exec(styles)
+    expect(idRule, '应能取到 .dim-jh-badgeColId 规则体').not.toBeNull()
+    /**
+     * ⚠️ 宽度随字号联动：11px 时是 161px，12px 时必须收到 133px。
+     *    依据：12px 下尾段（总+长/短/临+点号）从 318px 涨到 345px，
+     *    弹窗内宽 479px ⇒ 标识列最多 133px。改字号必须同步重算本值。
+     */
+    /**
+     * ⚠️ 宽度与字号强耦合，且**必须能装下「（无短临积分）」这 5 个字**
+     *    （用户 2026-11-18 明确要求「看看是否能完整显示无短临时积分这5个字」）。
+     *
+     * 依据（12px 实测）：「位次 1 · 」41px + 「某某 某（无短临积分）」123.6px
+     *   = 168.1px ⇒ 170px 刚好装下（余量 1.9px）。
+     * 尾段 336.2px + 170px = 506.2px ≤ 内宽 509px（弹窗 530px）✅
+     */
+    expect(idRule[1], '标识列必须固定 170px（完整显示「（无短临积分）」）').toMatch(/width:\s*170px/)
+    expect(idRule[1], '标识列不得用 max-width（总积分起点会漂移）').not.toMatch(/max-width:/)
+    expect(idRule[1], '标识列不得用百分比宽度').not.toMatch(/width:\s*\d+%/)
+    expect(idRule[1], '超长必须省略').toMatch(/text-overflow:\s*ellipsis/)
+    expect(idRule[1], '必须 nowrap（否则会换行撑高）').toMatch(/white-space:\s*nowrap/)
+    expect(idRule[1], '必须是 inline-block').toMatch(/display:\s*inline-block/)
+    expect(idRule[1], '必须 vertical-align: bottom').toMatch(/vertical-align:\s*bottom/)
+    expect(idRule[1], '必须 box-sizing: border-box').toMatch(/box-sizing:\s*border-box/)
+
+    // 行字号/行高（用户 2026-11-18：「行高增加到 20px」「字号增大一号」）
+    const rowRule = /\.dim-jh-badgeRow\.dim-jh-badgeRowInline \{([^}]*)\}/.exec(styles)
+    expect(rowRule, '应能取到行容器规则体').not.toBeNull()
+    expect(rowRule[1], '行字号必须 12px').toMatch(/font-size:\s*12px/)
+    expect(rowRule[1], '行高必须 20px').toMatch(/line-height:\s*20px/)
+
+    // ⚠️ 反向：不得再有定宽数字块（用户明确「不需要右对齐」「不那么紧凑」）
+    expect(styles, '不得再保留 .dim-jh-badgePosNum 规则').not.toMatch(/\.dim-jh-badgePosNum\s*\{/)
+    expect(badge, '不得再渲染定宽数字块').not.toContain('dim-jh-badgePosNum')
+  })
+
+  /**
+   * ★ 列表的位次标签必须**与下拉框逐字一致**（防格式漂移）。
+   *
+   * ⚠️ 两处都用 `位次 N · 名字` 的模板，但各自拼（一个在 option 文本、一个在列表），
+   *    必须断言模板本身相同，否则改一处另一处会静默漂移。
+   */
+  it('列表与下拉框的位次标签模板一致', () => {
+    // 两处都必须是「位次 + 空格 + position + 空格-点-空格 + name」的形态
+    const labelPattern = /位次 \$\{[^}]*position\} · \$\{[^}]*name\}/
+    const matches = badge.match(new RegExp(labelPattern.source, 'g')) ?? []
+    expect(matches.length, '应有至少两处「位次 N · 名字」模板（列表 + 下拉框）').toBeGreaterThanOrEqual(2)
+  })
+
+  /**
+   * ★ **不可用账号只灰标识列**（用户 2026-11-18：「只有位次列（含帐号名）置灰，其他不置灰」）。
+   */
+  it('不可用账号只灰标识列，总积分与分档段不灰', () => {
+    const disabledRule = /\.dim-jh-badgeColId\[data-disabled="true"\] \{([^}]*)\}/.exec(styles)
+    expect(disabledRule, '必须有 data-disabled 的灰化规则').not.toBeNull()
+    expect(disabledRule[1], '灰化规则必须改 color').toMatch(/color:/)
+    // ⚠️ 反向：不得用 opacity（会让对比度一起降，深色主题下可能看不清）
+    expect(disabledRule[1], '灰化不得用 opacity').not.toMatch(/opacity:/)
+    // ⚠️ 反向：灰化规则的选择器只能命中标识列，不能是整行
+    const wholeRow = /\.dim-jh-badgeRow\.dim-jh-badgeRowInline\[data-disabled/.test(styles)
+    expect(wholeRow, '不得有「整行置灰」的规则').toBe(false)
+  })
+
+  /**
+   * ★ 总与长之间必须有点号（用户 2026-11-18：「总跟长之间也要加点号分隔」）。
+   *
+   * ⚠️ 必须是**条件渲染**：查不到余额时 splitNote 为 null，此时不能留下
+   *    一个孤零零的点 + 空无一物。
+   */
+  it('总积分与分档段之间有点号分隔（且查不到余额时不渲染）', () => {
+    expect(badge, '必须有一个位于总积分与分档段之间的中点').toContain("key: 'v-sep'")
+    /**
+     * ⚠️⚠️ 断言必须锚定 **v-sep 自身所在的三元表达式**，不能只搜「附近有没有
+     *    splitNote === null」—— 变异实测（M5）证实那样**无牙**：把 v-sep 改成
+     *    无条件渲染后，它**前面**那段 note-inline 的判断语句仍在搜索窗口内，
+     *    于是断言照样通过（这正是本仓反复记录的「附近有就算」式假绿）。
+     *
+     * ⇒ 正确做法：取 v-sep 出现位置**往前** 120 字符的窗口（三元判断必然在它之前），
+     *    并要求该窗口里 `splitNote === null` 与 `? null` 都在。无条件渲染时
+     *    这两个结构不存在 ⇒ 精确变红。
+     */
+    const at = badge.indexOf("key: 'v-sep'")
+    expect(at, 'v-sep 必须存在').toBeGreaterThan(0)
+    const before = badge.slice(Math.max(0, at - 120), at)
+    expect(before, 'v-sep 必须由 splitNote === null 的三元守卫').toContain('splitNote === null')
+    expect(before, 'v-sep 的三元必须真的产出 null 分支').toContain('? null')
+  })
+
+  /**
+   * ★ 总积分必须有 tooltip（用户 2026-11-18：「总也要加上 tooltip 提示」）。
+   */
+  it('总积分带 tooltip，且金额与正文同源', () => {
+    expect(badge, '总积分必须有 tooltip').toContain('总积分 ${total}（含长期/短期/临期，不含已过期）')
+    // ⚠️ 金额必须复用 totalCreditsText（另算一份必然漂移）
+    const tipBlock = badge.slice(badge.indexOf('title: row.balance === null'), badge.indexOf('title: row.balance === null') + 700)
+    expect(tipBlock, 'tooltip 金额必须来自 totalCreditsText').toContain('totalCreditsText(row.balance)')
+  })
+  /**
+   * ★★ **可用积分 / 总积分**（用户 2026-11-18 要求）。
+   *
+   * 胶囊与弹窗右上角都显示 `可用 xxx积分/总 xxx积分`，**仅在锁定永久积分时**。
+   *
+   * ## ⚠️⚠️ 口径必须是「短期 + 临期」，不是「总 − 永久」
+   *
+   * 用户最初描述的是「总 − 永久」，但实测**两个式子不等价**：
+   *
+   * | 场景 | 总 | 短+临 | 总−永久 |
+   * |---|---|---|---|
+   * | 永久+长期+短期+临期 | 8500 | 1900 | 3500（差 1600 = 长期）|
+   * | 只有长期 | 1600 | 0 | 1600 |
+   *
+   * ⇒ 「总−永久」会把**长期**算进可用，而锁定模式下长期同样不被消费，
+   *    会与选号层不可用判据（`imminent + shortTerm === 0`）自相矛盾
+   *    （出现「显示可用 3500，但该账号被标灰不可用」）。用户确认按短+临实施。
+   */
+  describe('可用积分（锁定永久积分时）', () => {
+    /**
+     * ⚠️⚠️ **2026-11-18：这三条源码断言已被行为级用例取代，这里只留「防搬家搬出两份」。**
+     *
+     * 原实现住在 `usage-badge.js`（`sumAvailableCredits`），而**该文件 import 不进
+     * vitest** —— 首行 `import * as React from 'react'` 指向 esbuild external
+     * （本仓 `node_modules` 无 react）。所以那时只能用「抽源码文本」的方式守卫，
+     * 而对抗审计 B02 实测：把 `return seen ? total : null` 改成 `return null`
+     * （胶囊与弹窗的「可用积分」永远不显示）⇒ **三个 spec 全绿**。
+     *
+     * ⇒ 已把函数搬到 `plugin-src/client/badge-model.js`（可 import），行为级用例在
+     * `tests/unit/badge-model.spec.ts` 的 `sumAvailableCredits` 段（5 条，断言具体数值）。
+     * 这里保留的唯一职责是：`usage-badge.js` 不得**再长出一份本地实现**。
+     */
+    it('★★ sumAvailableCredits 只在 badge-model.js 有一份实现（防再次复制）', () => {
+      const defs = badge.match(/function sumAvailableCredits\(/g) ?? []
+      expect(defs.length, 'usage-badge.js 里不得再有本地实现').toBe(0)
+      expect(badge, '必须从 badge-model.js import 它').toMatch(
+        /import \{[^}]*\bsumAvailableCredits\b[^}]*\} from '\.\/badge-model\.js'/s,
+      )
+      // 累加表达式也不得在本文件复现（曾复制出两份，变异漏抓）
+      expect(badge, '累加表达式不得在本文件出现').not.toMatch(/total \+= \(split\.\w+ \?\? 0\)/)
+    })
+
+    it('★ 胶囊与弹窗仍然共用同一个计算（两处调用点都在）', () => {
+      // import 行里是不带括号的 `sumAvailableCredits,` ⇒ 匹配到 `(` 的只有调用点
+      const calls = badge.match(/sumAvailableCredits\(/g) ?? []
+      expect(calls.length, '胶囊与弹窗右上角各一处调用').toBe(2)
+    })
+
+    it('胶囊与弹窗右上角都渲染可用（两处，防只改一处）', () => {
+      // 胶囊侧
+      expect(badge, '胶囊必须有可用段').toContain('dim-jh-badgeAvail')
+      // 弹窗侧
+      expect(badge, '弹窗必须有可用段').toContain('dim-jh-badgeSumAvail')
+      // 两处都要有「可用 ... 积分」模板
+      const availLabels = badge.match(/可用 \$\{[^}]*\}积分/g) ?? []
+      expect(availLabels.length, '「可用 X积分」模板应出现在胶囊与弹窗两处').toBeGreaterThanOrEqual(2)
+    })
+
+    it('两处都必须带 tooltip 说明（用户明确要求）', () => {
+      expect(badge, 'tooltip 必须说明公式').toContain('可用 = 短期 + 临期')
+      expect(badge, 'tooltip 必须说明不含项').toContain('不含：永久、长期、已过期')
+      // 两处（胶囊 reading + 弹窗 sum）各一份 tooltip
+      const tips = badge.match(/可用 = 短期 \+ 临期/g) ?? []
+      expect(tips.length, '公式说明应出现两次（胶囊 + 弹窗）').toBeGreaterThanOrEqual(2)
+    })
+  })
+  /**
+   * ★★★ **禁止 TDZ：`availableText` 引用的标识符必须在此之前声明**
+   *
+   * ## 为什么写这条（2026-11-18 真机白屏报错）
+   *
+   * 我往 `renderCredits()` 中间插入「可用/总」代码时，把 `availableText`
+   * （引用了 `quotaGroup`）放在了 `const quotaGroup = ...` **之前** ⇒
+   * `const` 的 TDZ 生效 ⇒ 用户一点开弹窗就抛
+   * `Cannot access 'quotaGroup' before initialization`，整个徽标被错误边界拦住。
+   *
+   * ## 判据
+   *
+   * 对 `availableText` 里出现的每个依赖标识符，断言它的 `const` 声明位置
+   * **严格小于** `availableText` 的声明位置。
+   *
+   * ⚠️ 这比「跑一遍看崩不崩」更可靠：运行时只在**点开弹窗**那一刻才暴露，
+   *    而静态顺序断言在 CI 就红。
+   */
+  it('★★★ availableText 的所有依赖都必须在其之前声明（防 TDZ 白屏）', () => {
+    const availableTextAt = badge.indexOf('const availableText =')
+    expect(availableTextAt, '必须存在 availableText 声明').toBeGreaterThan(0)
+    // 取 availableText 那一整条语句（到分号）
+    const stmtEnd = badge.indexOf('\n', badge.indexOf(';', availableTextAt))
+    const stmt = badge.slice(availableTextAt, stmtEnd > 0 ? stmtEnd : availableTextAt + 400)
+    // 提取语句里引用的局部 const 标识符（排除 JS 关键字与属性访问）
+    const candidates = ['quotaGroup', 'availableGroup', 'availableCreditsTotal', 'view', 'sum', 'accounts', 'value']
+    const used = candidates.filter((name) => new RegExp(`(?<![.\\w])${name}(?![\\w])`).test(stmt))
+    expect(used.length, 'availableText 应至少引用 availableCreditsTotal/availableGroup').toBeGreaterThan(0)
+    for (const name of used) {
+      const declAt = badge.indexOf(`const ${name} =`)
+      // 该标识符若不是本文件的 const（如 view/accounts 是外层参数）则跳过
+      if (declAt < 0) continue
+      expect(
+        declAt,
+        `"${name}" 的 const 声明必须在 availableText 之前（否则 TDZ 白屏）`,
+      ).toBeLessThan(availableTextAt)
+    }
+  })
+
+  /**
+   * ★★ 可用积分的**单位必须取自非配额组**。
+   *
+   * ⚠️ 这里我曾写错成 `quotaGroup === undefined ? view.groups[0]?.unit : QUOTA_UNIT`
+   *    —— `quotaGroup` 存在时返回 `QUOTA_UNIT`（配额单位），
+   *    而 `availableCreditsTotal` 在配额渠道恒为 null（`sumAvailableCredits` 保证）
+   *    ⇒ 那个分支是死代码，且一旦命中就会把积分按配额格式渲染。
+   */
+  it('可用积分的单位取自非配额组（不是 QUOTA_UNIT）', () => {
+    const at = badge.indexOf('const availableText =')
+    expect(at).toBeGreaterThan(0)
+    const stmtEnd = badge.indexOf('\n', badge.indexOf(';', at))
+    const stmt = badge.slice(at, stmtEnd > 0 ? stmtEnd : at + 400)
+    expect(stmt, '必须从 availableGroup（非配额组）取单位').toContain('availableGroup')
+    expect(stmt, '不得把 QUOTA_UNIT 当作可用积分的单位').not.toMatch(/formatUnits\([^)]*QUOTA_UNIT/)
+  })
+  /**
+   * ★★ **弹窗拆分「积分 / 签到」两个页签**（用户 2026-11-18 要求）。
+   *
+   * 视觉 = **C 分段式为主 + B 的选中下划线**（用户原话：「C 为主，加上 B 的下划线」）。
+   * 位置 = 弹窗头部标题右侧、自动签到按钮左侧（用户标出的红框）。
+   */
+  /**
+   * ★★ **签到日志：每个渠道独占一行**（用户 2026-11-18：
+   * 「签到日志不同 providers 结果换行显示」）。
+   *
+   * ⚠️ 改前是 `flex-wrap: wrap` + 行内 span ⇒ 十余个渠道挤成一两行，
+   *    靠点号分隔，且每项都可能被省略号截断 —— 用户看不出「哪个渠道出错了」。
+   */
+  describe('签到日志：逐渠道换行', () => {
+    it('渠道容器是竖向单列（flex-direction: column），不是 wrap', () => {
+      const rule = /\.dim-jh-badgeAutoChannels \{([^}]*)\}/.exec(styles)
+      expect(rule, '应有 .dim-jh-badgeAutoChannels 规则').not.toBeNull()
+      // ⚠️ 剥注释再断言（注释里会出现 wrap 这个词，不剥会误判）
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '必须是竖向单列').toMatch(/flex-direction:\s*column/)
+      expect(body, '不得再用 flex-wrap: wrap（那会挤成一行）').not.toMatch(/flex-wrap/)
+    })
+
+    it('单个渠道元素是块级且允许换行', () => {
+      const rule = /\.dim-jh-badgeAutoChannel \{([^}]*)\}/.exec(styles)
+      expect(rule, '应有 .dim-jh-badgeAutoChannel 规则').not.toBeNull()
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '渠道元素必须是 block（独占一行）').toMatch(/display:\s*block/)
+      expect(body, '必须允许自动换行').toMatch(/white-space:\s*normal/)
+      // ⚠️ 反向：不得再用省略号（截断会让「出错原因」消失）
+      expect(body, '不得用 ellipsis 截断').not.toMatch(/text-overflow:\s*ellipsis/)
+    })
+
+    it('已删除行尾点号分隔符（换行后是噪音）', () => {
+      // 该分隔符是为「横向挤一行」设计的；每渠道一行后每行末尾再挂点是纯噪音
+      expect(styles, '不得再有行尾点号分隔符规则'
+      ).not.toMatch(/\.dim-jh-badgeAutoChannel:not\(:last-child\)::after/)
+    })
+  })
+  describe('弹窗页签：积分 / 签到', () => {
+    /**
+     * ★★ **工具行属于积分页，不是弹窗公共区**（用户 2026-11-18 明确：
+     * 「这个归于积分页，不是共同页」，并贴了轮换起点+显示偏好那一行的截图）。
+     *
+     * 理由：「轮换起点」与「显示偏好」只影响**积分怎么显示 / 从哪个号开始烧**，
+     * 与签到毫无关系 ⇒ 放在签到页是噪音。
+     */
+    /**
+     * ★★★ **订阅区只能渲染一次**（真实缺陷，2026-11-18 截图报障）。
+     *
+     * 拆页签时我在弹窗公共区留了一次 `renderSubscription()`、又在
+     * `renderTabContent` 的 credits 分支里留了一次 ⇒ 订阅区**渲染两遍**
+     * （用户截图：红框里一次、下面又一次）。
+     *
+     * ⚠️ 这类「拆功能时把同一块内容留在两个层级」的缺陷不会报错、只会重复显示，
+     *    只能靠「数调用次数」的断言兜住。
+     */
+    it('订阅区只渲染一次（不得既在公共区又在积分分支）', () => {
+      // 1 次定义 + 1 次调用 = 2
+      const occurrences = (badge.match(/renderSubscription\(\)/g) ?? []).length
+      expect(occurrences, 'renderSubscription() 只能定义 1 次 + 调用 1 次').toBe(2)
+      // 调用点必须在 credits 分支内
+      const tabStart = badge.indexOf('function renderTabContent()')
+      const tabEnd = badge.indexOf('function renderTabs()', tabStart)
+      const tabFn = badge.slice(tabStart, tabEnd)
+      expect(tabFn, '订阅区必须在 renderTabContent 的 credits 分支').toContain('renderSubscription()')
+      // ⚠️ 反向：弹窗公共 children **数组字面量**里不得再有它。
+      //    切片范围只取 `const children = [` 到该数组闭合的 `];` ——
+      //    取太宽会把整个弹窗函数（含 renderTabContent 的调用）都圈进来。
+      const childrenStart = badge.indexOf('const children = [')
+      const childrenEnd = badge.indexOf('];', childrenStart)
+      expect(childrenStart, '应能找到 children 数组').toBeGreaterThan(-1)
+      expect(childrenEnd, '应能找到 children 数组的闭合').toBeGreaterThan(childrenStart)
+      const pubChildren = badge.slice(childrenStart, childrenEnd)
+      expect(pubChildren, '弹窗公共 children 不得含订阅区').not.toContain('renderSubscription()')
+    })
+    it('工具行只在积分页渲染（签到页不显示）', () => {
+      const tabStart = badge.indexOf('function renderTabContent()')
+      const tabEnd = badge.indexOf('function renderTabs()', tabStart)
+      const tabFn = badge.slice(tabStart, tabEnd)
+      // 工具行必须在 credits 分支里
+      expect(tabFn, '积分分支必须渲染工具行').toContain('renderToolbar()')
+      const claimPart = tabFn.slice(0, tabFn.indexOf('tabCredits'))
+      expect(claimPart, '签到分支不得渲染工具行').not.toContain('renderToolbar')
+      // ⚠️ 反向：`renderToolbar()` 全文只能出现 **2 次**：
+      //    1 次定义（`function renderToolbar()`）+ 1 次调用（积分分支）。
+      //    曾用「弹窗函数体切片」判断，但 `renderToolbar` 的调用点在
+      //    `renderTabContent` 里、而 `renderPopover` 定义在它之前 ⇒ 切片
+      //    根本覆盖不到公共区，断言恒真（变异 M1b 实测无牙）。
+      //    ⇒ 改成数出现次数。
+      const toolbarOccurrences = (badge.match(/renderToolbar\(\)/g) ?? []).length
+      expect(
+        toolbarOccurrences,
+        'renderToolbar() 只能定义 1 次 + 调用 1 次；多一次就意味着签到页也会显示',
+      ).toBe(2)
+    })
+
+    /**
+     * ★★ **切换页签时弹窗高度不得变矮**（用户 2026-11-18：
+     * 「如果从积分页切换到签到页，弹窗高度要变低的话，那就不要变，
+     * 让签到日志框自动变高就行」）。
+     *
+     * 实测：积分页 259px、签到页 212px ⇒ 差 47px 会明显「缩一下」。
+     * 做法：记录积分页高度，签到页用 `minHeight` 撑到该值。
+     */
+    it('签到页用积分页高度做 minHeight（切页签不变矮）', () => {
+      // 必须有测量用的 ref
+      expect(badge, '必须有积分页高度记录').toContain('creditsPaneHeightRef')
+      expect(badge, '必须有积分页 DOM ref').toContain('creditsPanelRef')
+      // 签到页必须用 minHeight 撑高
+      const tabStart = badge.indexOf('function renderTabContent()')
+      const tabEnd = badge.indexOf('function renderTabs()', tabStart)
+      const tabFn = badge.slice(tabStart, tabEnd)
+      expect(tabFn, '签到页必须设 minHeight').toContain('minHeight')
+      expect(tabFn, 'minHeight 必须来自积分页实测高度').toContain('creditsPaneHeightRef')
+    })
+
+    /**
+     * ⚠️⚠️ **面板不能是 `display: contents`**（真实缺陷，我第一版就这么写的）。
+     *
+     * `contents` 让元素**没有自己的盒子** ⇒ `min-height` 完全失效 ⇒
+     * 用户要求的「不变矮」根本做不到（实测设了 259px 仍渲染 212px）。
+     */
+    it('页签面板必须有盒子（display: contents 会让 minHeight 失效）', () => {
+      const rule = /\.dim-jh-badgeTabPanel \{([^}]*)\}/.exec(styles)
+      expect(rule, '应有 .dim-jh-badgeTabPanel 规则').not.toBeNull()
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '面板不得用 display: contents（minHeight 会失效）').not.toMatch(/display:\s*contents/)
+      expect(body, '面板必须是 block').toMatch(/display:\s*block/)
+    })
+
+    it('页签控件使用 C 分段外框（border + overflow hidden + 圆角）', () => {
+      const rule = /\.dim-jh-badgeTabs \{([^}]*)\}/.exec(styles)
+      expect(rule, '应有 .dim-jh-badgeTabs 规则').not.toBeNull()
+      /**
+       * ⚠️⚠️ **必须先剥掉注释再断言**（变异实测教训，M1 无牙）：
+       * 该规则体的注释里就写着「必须 overflow: hidden」，
+       * 直接对原始串断言 ⇒ 把真正的声明删掉、注释仍在 ⇒ 照样通过。
+       * 这是本仓反复记录的「注释里有关键字 ⇒ 断言空转」形态。
+       */
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '必须有边框（C 的分段外框）').toMatch(/border:\s*\.?5?px|border:\s*1px/)
+      // ⚠️ overflow: hidden 是圆角裁切的前提：否则首尾页签的直角会盖住圆角
+      expect(body, '必须 overflow: hidden（圆角裁切）').toMatch(/overflow:\s*hidden/)
+      expect(body, '必须有圆角').toMatch(/border-radius:/)
+    })
+
+    it('页签用 border-right 做分隔线（不是 gap —— gap 会让线断开）', () => {
+      const rule = /\.dim-jh-badgeTab \{([^}]*)\}/.exec(styles)
+      expect(rule, '应有 .dim-jh-badgeTab 规则').not.toBeNull()
+      // ⚠️ 剥注释再断言：注释里就写着「gap 会让线断开」，不剥会空转
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '分隔线用 border-right').toMatch(/border-right:/)
+      expect(body, '不得用 gap 做分隔（线会断开）').not.toMatch(/gap:/)
+      // 最后一项不要右分隔线，否则与容器右边框叠成双线
+      expect(styles, '最后一项必须去掉右分隔线').toMatch(/\.dim-jh-badgeTab:last-child \{\s*border-right:\s*0/)
+    })
+
+    it('选中态是 B 的下划线，且用 inset box-shadow（不参与布局 ⇒ 零位移）', () => {
+      const sel = /\.dim-jh-badgeTab\[aria-selected="true"\] \{([^}]*)\}/.exec(styles)
+      expect(sel, '应有选中态规则').not.toBeNull()
+      // ⚠️ 剥注释再断言（同 M1 的教训）
+      const body = sel[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '选中态必须有下划线（inset box-shadow）').toMatch(/box-shadow:\s*inset 0 -2px 0/)
+      // ⚠️ 反向：不得用 border-bottom（会让未选中项也占位、切换时内容跳动）
+      expect(body, '不得用 border-bottom 做下划线').not.toMatch(/border-bottom:/)
+      expect(body, '下划线用品牌色').toMatch(/brand-primary/)
+    })
+
+    it('页签在头部、只有两项，且带 WAI-ARIA 属性', () => {
+      const tabsFn = badge.slice(badge.indexOf('function renderTabs()'), badge.indexOf('function renderTabs()') + 2200)
+      // 只有「积分」「签到」两项
+      expect(tabsFn, '应有积分页签').toContain("'credits', '积分'")
+      expect(tabsFn, '应有签到页签').toContain("'claim', '签到'")
+      // 可访问性：role=tablist / role=tab / aria-selected
+      expect(tabsFn, 'role=tablist').toContain("role: 'tablist'")
+      expect(tabsFn, 'role=tab').toContain("role: 'tab'")
+      expect(tabsFn, 'aria-selected').toContain("'aria-selected'")
+      // 键盘左右键切换
+      expect(tabsFn, '支持 ArrowLeft').toContain('ArrowLeft')
+      expect(tabsFn, '支持 ArrowRight').toContain('ArrowRight')
+      // 渲染在头部
+      const headBlock = badge.slice(badge.indexOf("className: 'dim-jh-badgeHead'"), badge.indexOf("key: 'auto'"))
+      expect(headBlock, '页签必须渲染在头部').toContain('renderTabs()')
+    })
+
+    it('默认页签是「积分」（用户打开弹窗的主要目的是看余额）', () => {
+      expect(badge, '默认页签必须是 credits').toMatch(/useState\('credits'\)/)
+      // ⚠️ 反向：不得把页签状态持久化（否则用户下次打开想看余额会以为余额没了）
+      const tabsState = badge.slice(badge.indexOf('const [activeTab'), badge.indexOf('const [activeTab') + 600)
+      expect(tabsState, '不得读写 localStorage').not.toContain('localStorage')
+    })
+
+    it('签到页文本放开换行（拆分的核心收益：能读全每个渠道结果）', () => {
+      const rule = /\.dim-jh-badgeTabPanel \.dim-jh-badgeNote[^{]*\{([^}]*)\}/.exec(styles)
+      expect(rule, '应有签到页文本换行规则').not.toBeNull()
+      // ⚠️ 剥注释再断言（同 M1 的教训）
+      const body = rule[1].replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, '必须放开换行').toMatch(/white-space:\s*normal/)
+      expect(body, '不能再用省略号').toMatch(/text-overflow:\s*clip/)
+    })
+  })
+  it('⚠️⚠️ 胶囊**不限宽**（用户 2026-11-18：不要限制长度，让它自适应）', () => {
+    /**
+     * ⚠️⚠️ **判据已反转**（2026-11-18）。
+     *
+     * 旧约束：max-width 210~240px（2026-10-02 因「徽标把模型选择器挤没」而加）。
+     * 新要求：用户明确「胶囊宽度不要限制长度，让它自适应，不然会有截断」
+     *   —— 胶囊上新增了「位次 2 · 共 7 帐号」两段补语，240px 会把它们截掉。
+     *
+     * ## 怎么同时不搞坏宿主布局（本用例守的第二条腿）
+     *
+     * 去掉 max-width 后，必须靠**外层可收缩**兜底：
+     * .dim-jh-badge 保持 flex: 0 1 auto + min-width: 0
+     * ⇒ 空间不足时外壳收缩、内部各段按既有规则让位，不会把 composer 撑爆。
+     */
     const btnRule = /\.dim-jh-badgeBtn \{([^}]*)\}/.exec(styles)
     expect(btnRule, '应能取到 .dim-jh-badgeBtn 的规则体').not.toBeNull()
-    expect(btnRule![1], '胶囊不得设固定宽度（会破坏内容自适应）')
+    // ① 不得再有 max-width 上限
+    expect(btnRule[1], '胶囊不得再限制 max-width（会截断「位次/共 N 帐号」）')
+      .not.toMatch(/max-width:/)
+    // ② 不得写死 width（否则短内容也占满）
+    expect(btnRule[1], '胶囊不得设固定宽度（会破坏内容自适应）')
       .not.toMatch(/(^|[;\s])width:/)
-    expect(styles, '窄屏应收敛为只剩状态点').toMatch(/@media \(max-width: 720px\)/)
-    expect(styles, '需 min-width:0 才能真正收缩/省略').toMatch(/min-width: 0/)
+    // ③ 必须有 min-width: 0（外层收缩的前提；缺了会让内容撑破容器）
+    expect(btnRule[1], '必须有 min-width: 0 —— 否则内容撑破 composer')
+      .toMatch(/min-width:\s*0/)
+    // ④ 外层容器仍可收缩（第二条腿）
+    const wrapRule = /\.dim-jh-badge \{([^}]*)\}/.exec(styles)
+    expect(wrapRule, '应能取到 .dim-jh-badge 的规则体').not.toBeNull()
+    expect(wrapRule[1], '外层必须 flex: 0 1 auto（可收缩）').toMatch(/flex:\s*0 1 auto/)
+    expect(wrapRule[1], '外层必须 min-width: 0').toMatch(/min-width:\s*0/)
   })
 
   it('⚠️⚠️ 折叠态必须渲染成**多个** span（否则数字仍会被截掉）', () => {
@@ -423,16 +879,26 @@ describe('用量徽标：渲染门控与轮询', () => {
     //
     // ⚠️ 2026-10-20 审计整改：浮层渲染已抽成 `wrapPopover(children)`
     // （窄屏要 portal 到 body，见 usage-badge.js 的 NARROW_BREAKPOINT_PX）。
-    // 判据因此改成「首屏那条 return 必须**紧跟在** renderClaim 之后、且走
+    // 判据因此改成「首屏那条 return 必须**紧跟在** renderTabContent 之后、且走
     // wrapPopover」—— 仍锚定「首屏到此为止」这个语义，而不是锚定某种渲染写法。
-    expect(badge).toMatch(/children\.push\(renderClaim\(\)\);\s*\n\s*return wrapPopover\(children\);/)
-    // 反向对照：明细区那三行必须**不在**首屏分支里（否则「还没读到」会被
-    // 说成「该渠道还没有账号」）。它们出现在首屏 return 之后。
+    //
+    // ⚠️ 2026-11-18：拆分「积分 / 签到」页签后，首屏不再直接 push(renderClaim())，
+    // 而是走 `renderTabContent()`（它按页签分发）。语义不变：
+    // 首屏到此为止、不渲染积分明细。
+    expect(badge).toMatch(/children\.push\(renderTabContent\(\)\);\s*\n\s*return wrapPopover\(children\);/)
+    // 反向对照：明细区必须在**首屏 return 之后**的分支里（否则「还没读到」会被
+    // 说成「该渠道还没有账号」）。
     const firstScreenEnd = badge.indexOf('return wrapPopover(children);')
     expect(firstScreenEnd).toBeGreaterThan(-1)
     const afterFirstScreen = badge.slice(firstScreenEnd)
-    expect(afterFirstScreen).toContain('children.push(renderSubscription());')
-    expect(afterFirstScreen).toContain('children.push(renderCredits());')
+    // ⚠️ 2026-11-18：订阅区已移入 `renderTabContent` 的 credits 分支
+    //（拆页签 + 去重复后，公共区不再直接 push 订阅/积分）
+    expect(afterFirstScreen, '非首屏分支要 push 页签内容').toContain('children.push(renderTabContent());')
+    // 订阅区必须在 credits 分支里（只渲染一次，不得重复）
+    const tabStart = badge.indexOf('function renderTabContent()')
+    const tabEnd = badge.indexOf('function renderTabs()', tabStart)
+    const tabFn = badge.slice(tabStart, tabEnd)
+    expect(tabFn, '积分分支必须渲染订阅区').toContain('renderSubscription()')
   })
 
   it('客户端**不**直接调 credits.balances（那是逐账号打上游的端点）', () => {
@@ -468,9 +934,10 @@ describe('用量徽标：签到（本渠道 + 全部渠道）', () => {
     expect(badge).toMatch(/canClaimCurrent\s*\n\s*\? null\s*\n\s*: React\.createElement\('div', \{ key: 'nocount'/)
   })
 
-  it('「全部渠道签到」串行遍历能力表推导出的渠道集合（不新增后端端点）', () => {
+  it('「全部渠道签到」先读取筛选目标，再串行遍历（opt-in 后端筛选）', () => {
     // 用户 2026-10-02 选 B：弹窗里同时提供「仅本渠道」与「全部渠道」
-    expect(badge).toContain('const providers = checkinProviders();')
+    expect(badge).toContain('const target = await readCheckinTargets();')
+    expect(badgeIndex).toContain("readCheckinTargets: () => rpcCall('credits.claimTargets'")
     // ⚠️ 必须串行 await：真实领积分的写操作，跨渠道并发会触发风控
     expect(badge).toMatch(/for \(let index = 0; index < providers\.length; index \+= 1\)/)
     expect(badgeCode).not.toContain('Promise.all')
@@ -491,8 +958,30 @@ describe('用量徽标：签到（本渠道 + 全部渠道）', () => {
     expect(badge).toMatch(/catch \(error\) \{\s*failed \+= 1;/)
   })
 
+  /**
+   * ⚠️ 2026-11-18 改：拆分「积分 / 签到」两个页签后，首屏与常规路径都走
+   * `renderTabContent()`（它按 activeTab 决定渲染积分区还是签到区）。
+   *
+   * 本用例守的**语义没变**：签到不依赖本渠道读数 ⇒ 首屏（snapshot === null）
+   * 也必须能签到。只是写法从「无条件 push(renderClaim())」变成
+   * 「renderTabContent 的两个分支都保留各自内容」。
+   */
   it('全部渠道按钮**不依赖**本渠道读数（首屏/失败态也渲染）', () => {
-    expect(badge).toMatch(/children\.push\(renderClaim\(\)\);\s*\n\s*children\.push\(renderFoot\(\)\);/)
+    // 首屏分支必须走 renderTabContent（它内部的 claim 分支保留签到）
+    const first = badge.indexOf('if (snapshot === null) {')
+    expect(first, '应能找到首屏分支').toBeGreaterThan(-1)
+    const firstReturn = badge.indexOf('return wrapPopover(children);', first)
+    expect(firstReturn, '首屏分支应有 return').toBeGreaterThan(first)
+    const firstScreenBlock = badge.slice(first, firstReturn)
+    expect(firstScreenBlock, '首屏必须走 renderTabContent').toContain('renderTabContent()')
+    // renderTabContent 的 claim 分支必须渲染签到
+    const tabStart = badge.indexOf('function renderTabContent()')
+    const tabEnd = badge.indexOf('function renderTabs()', tabStart)
+    expect(tabStart, '应存在 renderTabContent').toBeGreaterThan(-1)
+    expect(tabEnd, '应存在 renderTabs（用于界定上面那段的范围）').toBeGreaterThan(tabStart)
+    const tabFn = badge.slice(tabStart, tabEnd)
+    expect(tabFn, 'claim 页签必须渲染签到区').toContain('renderClaim()')
+    expect(tabFn, '按 activeTab 分发').toContain("activeTab === 'claim'")
   })
 
   it('签到成功后强制重读（否则要等下一轮轮询才看到新数字）', () => {
@@ -644,7 +1133,7 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     expect(badge).toContain("const what = '自动签到开关';")
     // ⚠️ 2026-11-01 审计：语义已从「每天首次启动跑一次」改成「每天两个固定时刻」
     //   （默认 10:05/21:00），文案里凡出现「首次启动」都是过期的自相矛盾描述。
-    expect(badge).toMatch(/点击开启后，每天 \$\{slots\} 会自动为全部渠道签到/)
+    expect(badge).toMatch(/点击开启后，每天 \$\{slots\} 会自动为\$\{scope\}签到/)
     expect(badge).not.toContain('每天首次启动 DSH')
     expect(badge).toMatch(/title: autoTitle/)
   })
@@ -699,8 +1188,17 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     expect(styles).toMatch(/\.dim-jh-badgeRowHead \{[^}]*justify-content: space-between/)
   })
 
-  it('偏好做成三段等分控件（不再单占一行写「显示偏好」）', () => {
-    expect(styles).toMatch(/\.dim-jh-badgePrefBtn \{[^}]*flex: 1/)
+  /**
+   * ⚠️ 2026-11-18 改：`flex: 1`（三段等分）→ **`flex: none` + 最小宽度**。
+   *
+   * 原因（用户真机报障「太挤了，看不出来是三个切换开关了」）：改成 flex:1 后，
+   * 三按钮在贴右且宽度不足时会各自压缩到 ~30px、彼此只隔 2px ⇒ 视觉上糊成
+   * 一整条。⇒ 改为 `flex: none` + `min-width: 46px` + `padding: 2px 8px`，
+   * 保证每个按钮都有可辨识的边界。
+   */
+  it('偏好做成三段控件（不再单占一行写「显示偏好」）', () => {
+    expect(styles).toMatch(/\.dim-jh-badgePrefBtn \{[^}]*flex: none/)
+    expect(styles, '三按钮各自要有最小宽度，否则会被压成一团').toMatch(/\.dim-jh-badgePrefBtn \{[^}]*min-width: 46px/)
     // 解释性文案改到容器 title 上，信息不丢。
     // ⚠️ 断言三档的**语义差别**而不只是「有一句解释」：2026-10-03 语义反转后
     // 「自动」与「只看积分」都显示余额，差别在**是否回落**到订阅 —— title 里
@@ -711,10 +1209,36 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     expect(badge).not.toContain("'显示偏好'")
   })
 
-  it('浮层收窄到 280px、进度条 3px、双层柔和阴影', () => {
-    expect(styles).toMatch(/\.dim-jh-badgePop \{[^}]*width: 280px/)
+  it('浮层宽度 400px（四段分档）、双层柔和阴影', () => {
+    /**
+     * ⚠️ 原为 280px。2026-11-18 用户要求加宽：
+     * 「积分界面可能两行显示不全，那就把积分界面改宽度增加，反正就是不能再让
+     *  积分界面高度增加了」。
+     *
+     * 分档从两段变四段后（永久/长期/短期/临期），280px 放不下 ⇒ 换行 ⇒
+     * **每个账号多占一行** ⇒ 弹窗高度暴涨。用户明确选「加宽不加高」。
+     *
+     * ⚠️ 本用例锁的是「加宽这件事真的发生了」，不是锁具体数字 ——
+     *    但数字必须写死：改成 280 会回到要换行的形态，那是功能回归。
+     */
+    expect(styles).toMatch(/\.dim-jh-badgePop \{[^}]*width: 530px/)
     // 双层柔和阴影
     expect(styles).toMatch(/\.dim-jh-badgePop \{[^}]*box-shadow: 0 1px 2px[^}]*0 8px 24px/)
+  })
+
+  /**
+   * ★★ **四段分档必须单行不换行**（用户 2026-11-18：「不能再让积分界面高度增加」）。
+   *
+   * 只加宽弹窗是不够的：若 `.dim-jh-badgeRowNote` 允许折行，窄屏（300px）下
+   * 四段仍会折成两行 ⇒ 每个账号多一行 ⇒ 高度照样涨。
+   * 三条 CSS 缺一不可（缺 `overflow: hidden` 时 `text-overflow` 不生效 —— 本仓踩过）。
+   */
+  it('★★ 分档说明行必须单行 + 省略号三件套（否则换成高度增长）', () => {
+    const rule = /\.dim-jh-badgeRowNote \{[^}]*\}/.exec(styles)?.[0]
+    expect(rule, '.dim-jh-badgeRowNote 规则必须存在').toBeDefined()
+    expect(rule, '必须禁止折行 —— 折行就是「高度增加」，用户明确不许').toMatch(/white-space:\s*nowrap/)
+    expect(rule, '必须有省略号').toMatch(/text-overflow:\s*ellipsis/)
+    expect(rule, 'ellipsis 要生效必须配 overflow: hidden').toMatch(/overflow:\s*hidden/)
   })
 
   /**
@@ -733,7 +1257,9 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     const inline = anchor![1]
     for (const decl of [
       "position: 'absolute'",
-      'right: 0',
+      // ★ 2026-11-18：居中于胶囊（原 right: 0 右对齐）
+      "left: '50%'",
+      "transform: 'translateX(-50%)'",
       "bottom: 'calc(100% + 8px)'",
       "maxHeight: '58vh'",
       "overflowY: 'auto'",
@@ -774,14 +1300,78 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     expect(badge).not.toMatch(/return React\.createElement\('div', \{ className: 'dim-jh-badgePop'/)
   })
 
+  /**
+   * ★★ **弹窗居中于胶囊**（用户 2026-11-18：「弹窗居中于胶囊……
+   * 「我不是要求弹窗跟胶囊一样大，只是显示位置而已」）。
+   *
+   * ## 沿革（三次对齐的取舍）
+   *
+   * | 对齐 | 实现 | 问题 |
+   * |---|---|---|
+   * | 右对齐（原状）| `right: 0` | 弹窗偏左，压住左侧模型选择器 |
+   * | 左对齐（中途）| `left: 0` | ⚠️ 胶囊在输入区最右，530px 必溢出窗口 |
+   * | **居中（现在）** | `left: 50% + translateX(-50%)` | 两侧对称展开，视觉最平衡 |
+   *
+   * ⚠️ 居中后右侧可能溢出（取决于输入区宽度）⇒ 由 `useLayoutEffect` 收敛。
+   */
+  it('★★ 弹窗居中于胶囊：left 50% + translateX(-50%)，且收敛保留 -50%', () => {
+    // ① 内联与样式表都必须居中
+    const css = styles.match(/\.dim-jh-badgePop \{([^}]*)\}/)![1]
+    expect(css, '样式表必须居中').toMatch(/left: 50%/)
+    expect(css, '样式表必须带 -50% 位移').toMatch(/transform: translateX\(-50%\)/)
+    const inlineRaw = badge.match(/const POPOVER_ANCHOR_STYLE = Object\.freeze\(\{([\s\S]*?)\}\)/)![1]
+    // ⚠️ 剥注释再断言：注释里写着「原来是 right: 0」，不剥会误判为残留
+    const inline = inlineRaw.replace(/\/\*[\s\S]*?\*\//g, '')
+    expect(inline, '内联必须居中').toContain("left: '50%'")
+    expect(inline, '内联必须带 -50% 位移').toContain("transform: 'translateX(-50%)'")
+    // ② 不得再有右对齐残留（同样剥注释）
+    const cssBody = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    expect(cssBody, '不得有 right: 0').not.toMatch(/right: 0/)
+    expect(inline, '不得有 right: 0').not.toMatch(/right: 0/)
+  })
+
+  /**
+   * ⚠️⚠️ **收敛时必须保留 `-50%`**（真实陷阱）。
+   *
+   * 若把 `translateX(calc(-50% - Npx))` 写成 `translateX(-Npx)`，
+   * 居中位移被抹掉 ⇒ 弹窗从「中心对齐」退回「左边缘对齐」，整体右移半个宽度。
+   * 这种错在单次打开时看着「只是偏了一点」，很难发现。
+   */
+  it('★★ 溢出收敛必须保留 -50%（否则居中被抹掉）', () => {
+    /**
+     * ⚠️ 锚点必须用**收敛 effect 独有的**字符串（`overflowRight`），
+     * 不能用 `useLayoutEffect` —— 本文件还有别的 useLayoutEffect，
+     * 取第一个会切到无关代码上，断言假红/假绿。
+     */
+    const anchorIdx = badge.indexOf('const overflowRight = Math.max(0, Math.round(rect.right - viewportWidth))')
+    expect(anchorIdx, '应存在右侧溢出计算').toBeGreaterThan(-1)
+    const effect = badge.slice(anchorIdx - 600, anchorIdx + 800)
+    expect(effect, '收敛处必须写 calc(-50% - Npx)').toMatch(/translateX\(calc\(-50% - \$\{shift\}px\)\)/)
+    // ⚠️ 反向：不得出现「只有 -Npx、没有 -50%」的写法
+    expect(effect, '不得丢失 -50%').not.toMatch(/translateX\(-?\$\{shift\}px\)/)
+    // 测量前必须先复位到基础居中值（否则位移累积）
+    expect(effect, '测量前必须复位 transform').toMatch(/element\.style\.transform = 'translateX\(-50%\)'/)
+  })
   it('内联定位与样式表规则逐条一致（两处同义判据，改一处必须改另一处）', () => {
     // 样式表侧（CSS 长写法 → 内联 camelCase 写法）
     const css = styles.match(/\.dim-jh-badgePop \{([^}]*)\}/)![1]
     expect(css).toMatch(/position: absolute/)
     expect(css).toMatch(/bottom: calc\(100% \+ 8px\)/)
-    expect(css).toMatch(/right: 0/)
-    expect(css).toMatch(/width: 280px/)
-    expect(css).toMatch(/max-width: min\(280px, 86vw\)/)
+    /**
+     * ★★ **2026-11-18：`right: 0`（右对齐）→ 居中于胶囊**（用户要求
+     * 「弹窗居中于胶囊……只是显示位置而已」）。
+     *
+     * 三处必须同时改，漏一处就会错位（本用例就是为此存在）：
+     * 1. 样式表 `.dim-jh-badgePop`
+     * 2. 内联 `POPOVER_ANCHOR_STYLE`
+     * 3. `useLayoutEffect` 收敛时**必须保留** `translateX(-50%)`（否则居中被抹掉）
+     */
+    expect(css, '左偏移 50% 才是居中').toMatch(/left: 50%/)
+    expect(css, '不得再有 right: 0（那会退回右对齐）').not.toMatch(/right: 0/)
+    expect(css, '必须自带 -50% 位移').toMatch(/transform: translateX\(-50%\)/)
+    // ⚠️ 2026-11-18 加宽 280 → 400（四段分档放不下，用户要求「加宽不加高」）
+    expect(css).toMatch(/width: 530px/)
+    expect(css).toMatch(/max-width: min\(530px, 92vw\)/)
     expect(css).toMatch(/max-height: 58vh/)
     expect(css).toMatch(/overflow-y: auto/)
     expect(css).toMatch(/z-index: 40/)
@@ -798,10 +1388,12 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
    */
   it('窄屏宽度（width/max-width）不得内联，否则压不掉 media query', () => {
     const inline = badge.match(/const POPOVER_ANCHOR_STYLE = Object\.freeze\(\{([\s\S]*?)\}\)/)![1]
-    expect(inline).not.toMatch(/(^|[^\w])width: 280/)
+    // ⚠️ 数字跟着样式表走（现为 400），判据是「不得内联 width」这件事本身
+    expect(inline).not.toMatch(/(^|[^\w])width: \d/)
     expect(inline).not.toMatch(/(^|[^\w])maxWidth:/)
     // 窄屏规则必须还留在样式表里
-    expect(styles).toMatch(/@media \(max-width: 720px\) \{ \.dim-jh-badgePop \{[^}]*width: 220px/)
+    // ⚠️ 窄屏 220 → 300（220px 下四段必然折行 = 高度增长，用户明确不许）
+    expect(styles).toMatch(/@media \(max-width: 720px\) \{ \.dim-jh-badgePop \{[^}]*width: 400px/)
   })
 
   /**
@@ -1127,8 +1719,19 @@ describe('用量徽标：号多了以后的两条整理（2026-10-03 用户要�
   const badge = read('plugin-src/client/usage-badge.js')
   const styles = read('plugin-src/client/jet-hub-styles.js')
 
-  it('折叠阈值是 5，且「展开其余 N 个」由可见文案如实报数', () => {
-    expect(badge).toMatch(/export const CREDITS_COLLAPSED_LIMIT = 5;/)
+  /**
+   * ★ 折叠阈值 5 → **15**（2026-11-18 用户要求）。
+   *
+   * 依据：账号行从两行压成一行（29px → 14px）、工具行从两行并成一行（72px → 33px）
+   * ⇒ 同样的 58vh 预算能放的号翻倍。用户明确「先写 15，之后按效果再调，不要环境变量」。
+   *
+   * ⚠️ 这里锁的是**常量字面量**（不是「读起来像 15」）：改成别的值必须有人复核
+   * 高度预算（固定开销 201px + 15×14px = 411px；700px 窗口 58vh=406px 会差 5px）。
+   */
+  it('折叠阈值是 15（常量，不是环境变量），且「展开其余 N 个」由可见文案如实报数', () => {
+    expect(badge).toMatch(/export const CREDITS_COLLAPSED_LIMIT = 15;/)
+    // ⚠️ 反向：不得改成读环境变量（用户 2026-11-18 明确「不需要环境变量，写常量就行」）
+    expect(badge, '不得把折叠阈值做成环境变量').not.toMatch(/process\.env\.[A-Z_]*COLLAPSED/)
     expect(badge).toMatch(/展开其余 \$\{hidden\} 个账号/)
     expect(badge).toMatch(/creditsExpanded \? '收起' : /)
   })
@@ -1142,18 +1745,62 @@ describe('用量徽标：号多了以后的两条整理（2026-10-03 用户要�
     expect(sumBlock).toContain('view.groups.map')
     expect(sumBlock).not.toContain('creditsExpanded')
     // 脚注（失败账号数所在处）同样不看展开状态
-    expect(badge).toMatch(/function renderFoot\(\)/)
-    const foot = badge.slice(badge.indexOf('function renderFoot()'), badge.indexOf('function balanceLine'))
-    expect(foot.length).toBeGreaterThan(0)
+    // ⚠️ 2026-11-18：`renderFoot` 改名为 `renderCreditsFoot`（拆分页签后它只属于积分页）
+    expect(badge).toMatch(/function renderCreditsFoot\(\)/)
+    const foot = badge.slice(badge.indexOf('function renderCreditsFoot()'), badge.indexOf('function balanceLine'))
+    expect(foot.length, '应能截取到 renderCreditsFoot 的函数体').toBeGreaterThan(0)
     expect(foot).not.toContain('creditsExpanded')
   })
 
   it('排序与折叠都走纯函数 orderCreditRows（组件里不再各写一份，逻辑由 badge-model.spec 锁）', () => {
     expect(badge).toMatch(/import \{[\s\S]*?orderCreditRows[\s\S]*?\} from '\.\/badge-model\.js'/)
-    expect(badge).toMatch(/orderCreditRows\(accounts, \{/)
+    /**
+     * ⚠️ 2026-11-18 改：选项对象整体搬进 `creditOrderOptionsOf()`（`badge-model.js`）。
+     *
+     * 原断言是 `orderCreditRows\(accounts, \{` —— 那次重构会让它变红（好事，
+     * 说明它至少能发现**结构**变化），但它守不住本次审计实测的六种「留着但失效」：
+     * 逐个删掉 `imminentDays` / `allowPermanent` 写死 / 删 `rotationStartId` /
+     * 删 `windowDays` / `strictManualOrder` 写死，**六格全绿**。
+     * ⇒ 六个输入已收进纯函数并由 `rotation-parity.spec.ts` 行为级钉死，
+     *   本文件只留「接线存在性」，**其局限如实登记在这里**。
+     */
+    expect(badge).toMatch(/orderCreditRows\(accounts, creditOrderOptionsOf\(\{/)
     expect(badge).toMatch(/limit: CREDITS_COLLAPSED_LIMIT/)
     // ⚠️ 组件里不得再自带排序实现：两份必然分叉（且组件的实现测不到，因为没装 react）
     expect(codeOf(badge)).not.toMatch(/function balanceOrder\(/)
+  })
+
+  it('★★ 渲染出口必须消费 orderCreditRows 的 `shown`（排序结果不得被丢弃）', () => {
+    /**
+     * 2026-11-18 正向审计 M7 实测：把渲染出口 `shown.map(...)` 改成
+     * `accounts.map(...)`（= **排序结果整条丢弃、弹窗退回原始池序**），
+     * 既有 112 条用例**全绿**。
+     *
+     * ⚠️ 局限如实登记：这是**源码文本断言**，挡不住「`shown.map` 留着但被
+     *    `if (false)` 包住」。真正行为化需要渲染该组件，而它依赖宿主注入的
+     *    `react`（esbuild external，本仓 node_modules 里没有）⇒ 做不到。
+     *    本仓已四次记录「源码断言挡不住留着但失效」；这里只能提高门槛
+     *    （精确到片段 + 反面断言 + 同时要求 `hidden` 被消费）。
+     */
+    /**
+     * ⚠️ 必须先按**原文**定位再切片、最后才剥注释：`codeOf()` 会删掉注释，
+     * 用它处理过的字符串去比原文算出的下标 ⇒ 切到空串（我第一版就这么红过）。
+     */
+    const startIdx = badge.indexOf("key: 'credits', className: 'dim-jh-badgeSection'")
+    expect(startIdx, '应能定位到积分页 section').toBeGreaterThan(0)
+    // 积分页 section 的终点：`hidden === 0` 的折叠按钮是本 section 最后一个元素，
+    // 之后是 `renderNote` 的定义（下一个顶层函数）。
+    const endIdx = badge.indexOf('  /** 一行灰色小字；空串返回 `null`（不占位）。 */', startIdx)
+    expect(endIdx, '应能定位到积分页 section 的终点').toBeGreaterThan(startIdx)
+    const credits = codeOf(badge.slice(startIdx, endIdx))
+    expect(credits.length, '应能截取到积分页 section').toBeGreaterThan(0)
+    expect(credits, '积分行必须由 `shown` 渲染').toContain('shown.map((row) =>')
+    expect(credits, '积分行不得直接渲染 `accounts`（会丢掉排序结果）').not.toMatch(/accounts\.map\(/)
+    /**
+     * `hidden` 必须被消费：折叠提示是「还有 N 个」的唯一来源，若它被丢弃，
+     * `limit` 折叠看起来仍正常（列表短了）但用户不知道还有多少号。
+     */
+    expect(codeOf(badge)).toMatch(/hidden === 0/)
   })
 
   it('展开状态随渠道切换重置（否则会显得「折叠时灵时不灵」）', () => {
@@ -1336,12 +1983,23 @@ describe('独立池（AStudio 星火积分）：设置页与徽标弹窗两处�
 describe('徽标 tooltip 标题：短语不得再拼后缀（!135 回归的守卫）', () => {
   const badge = codeOf(read('plugin-src/client/usage-badge.js'))
 
+  /**
+   * ⚠️ 2026-11-18 改：单行化后长期/短期**不再把 countdown 放进正文**
+   *（「长期 1600（最早 12月3日到期）」一条就吃掉半行，后面几段全被省略号截掉）。
+   * ⇒ 改为 `段文字 积分 · countdown` 进 tooltip。
+   *
+   * 本用例守的**不变式没变**：`countdown` 是完整短语，**绝不能再拼「后」**。
+   */
   it('title 直接用 countdown，不再拼「后」', () => {
-    // 正：title 由 countdown 直接构成
-    expect(badge, 'title 必须来自 part.countdown').toContain('最早作废：${part.countdown}')
+    // 正：长期/短期的 tooltip 由 countdown 直接构成
+    // ⚠️ 2026-11-18：长期/短期改成**三行** tooltip（含「还有 N 天」+ 用途说明）
+    expect(badge, '长期/短期 tooltip 必须用三行结构')
+      .toContain("lines.push(part.key === 'longTerm' ? '不着急，最后才用' : '临期用完后优先消耗')")
     // 反：不得出现「拼了后缀」的形态
     expect(badge, '不得对 countdown 再拼「后」（混合批次时它是完整短语）')
       .not.toContain('${part.countdown}后')
+    // 反：临期段的 tooltip 也不得出现双「后」
+    expect(badge, '临期 tooltip 不得出现「…后到期后」').not.toContain('后到期后')
   })
 })
 
@@ -1479,5 +2137,58 @@ describe('徽标三段分成行也必须接日期提示', () => {
 
   it('★ `expiryDateHints` 必须真的从 credit-expiry 引入（否则运行时 ReferenceError）', () => {
     expect(source).toMatch(/import \{[\s\S]{0,600}expiryDateHints[\s\S]{0,600}\} from '\.\/credit-expiry\.js'/)
+  })
+})
+
+/**
+ * ★★ **供应商关闭后徽标不得渲染**（Gitee issue IKWS0A，2026-11-21 用户报障）。
+ *
+ * 报障：`workbuddy` 供应商关闭后，输入区右侧徽标**仍显示该渠道并持续查询额度**；
+ * 且当同一 id 被另一个插件占用（**字面同名、上游不同**）时，徽标显示的名称与
+ * 实际消耗额度的渠道不一致。
+ *
+ * ## 为什么做源码级断言
+ *
+ * 本仓库对 `plugin-src/client/*` 的既有做法就是源码级（react 不在依赖里，
+ * 组件无法在单测内渲染）。本文件已有大量同款断言。
+ *
+ * ⚠️ 它挡不住 `if (false) return null` 这种旁路 —— 这是源码文本断言的已知弱点，
+ *    故同时断「组件依赖了那个 prop」这条更结构化的形态（漏注入会让
+ *    `closed` 恒 false ⇒ 修复静默失效，而徽标看起来一切正常）。
+ */
+describe('IKWS0A：供应商关闭后徽标不渲染', () => {
+  const read = (rel: string): string =>
+    require('node:fs').readFileSync(require('node:path').resolve(__dirname, rel), 'utf8')
+      .replace(/\r\n/g, '\n')
+
+  it('★★ 注入侧：`index.js` 必须提供 `readProviderClosed`（漏注入 ⇒ 修复静默失效）', () => {
+    const source = read('../../plugin-src/client/index.js')
+    /**
+     * ⚠️ 必须**锚定行首缩进 + 完整形态**，不能只 `toContain('readProviderClosed:')`：
+     * 我第一版就是这么写的，实测**无牙** —— 把键名改成 `__unused_readProviderClosed:`
+     * 后该断言仍然通过（子串还在），而修复**已静默失效**（prop 拿不到 ⇒ closed 恒 false）。
+     */
+    expect(source, '必须注入 readProviderClosed').toMatch(/^ {6}readProviderClosed: \(provider\) =>/m)
+    // 且必须走轻量端点，不能复用 provider.status（它有 fullCatalogIds，最长 2000ms）
+    expect(source).toContain("rpcCall('provider.closed'")
+    // 就地折算成布尔，不把查表责任漏给上层
+    expect(source).toContain('value?.closed?.[provider] === true')
+  })
+
+  it('★★ 消费侧：`usage-badge.js` 必须有「关闭 ⇒ 不渲染」门控', () => {
+    const source = read('../../plugin-src/client/usage-badge.js')
+    // 轮询关闭状态（用户可能在会话开着时去关供应商）
+    expect(source).toContain('readProviderClosed')
+    expect(source).toContain('ACTIVE_PROVIDER_POLL_MS')
+    // 门控本体
+    expect(source, '关闭时必须 return null（从而 UsageBadgeActive 不挂载 ⇒ 60s 余额轮询也停）')
+      .toContain('if (closed) return null;')
+    // 既有门控必须逐字还在（本仓库对这两行有逐字断言，改动它们是高危）
+    expect(source).toContain('if (!supportsCreditBalance(provider)) return null;')
+  })
+
+  it('★ 判据打在**重定向之前**的 provider 上（聚合时不得误判 `aggregate`）', () => {
+    const source = read('../../plugin-src/client/usage-badge.js')
+    expect(source, '必须保留重定向前的原始 provider').toContain('const rawProvider = state?.current?.provider;')
   })
 })

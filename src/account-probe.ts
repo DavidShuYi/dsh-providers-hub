@@ -29,7 +29,9 @@
  *    `getAvailableAccount`（自动选择，只认启用账号）。
  */
 
-import { createUserMessage, LlmError, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LobsteraiRestrictionError } from './lobsterai-safety.js'
+import { createUserMessage, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import {
   creditExhaustedResetAtMs,
   explicitRateResetAtMs,
@@ -43,6 +45,7 @@ import { runtimeOf } from './provider-runtime.js'
 import type { BuddyCredential } from './buddy.js'
 import type { LobsteraiCredential } from './lobsterai.js'
 import type { QoderCredential } from './qoder.js'
+import type { QoderTrafficProvider } from './qoder-traffic-guard.js'
 import type { ClineCredential } from './cline.js'
 import type { ZcodeCredential } from './zcode.js'
 import type { TraeCredential } from './trae.js'
@@ -126,6 +129,8 @@ const PROBE_TIMEOUT_MS = 120_000
  * 真实的 {@link AccountPool} 结构上即满足此接口。
  */
 export interface ProbePool {
+  markAccountPolicyBlocked?(id: string, message: string): Promise<void>
+  qoderTrafficGuardEnabled?(provider: QoderTrafficProvider): boolean
   /** 按 id 查找账号（含已停用）。 */
   findAccount(id: string): ProviderAccountEntry | undefined
   /** 列出某 provider 的全部账号（含已停用）。 */
@@ -156,6 +161,37 @@ export interface ProbeDeps {
   probe?: (entry: ProviderAccountEntry, modelId: string) => Promise<ProbeModelResult>
   /** 单次探测超时；默认 {@link PROBE_TIMEOUT_MS}。 */
   timeoutMs?: number
+  /**
+   * 「账号只有 `policyBlockedAtMs`、没有 `modelRateLimits` 标记」时，
+   * **仅本次探测**补测的模型列表（不写入 `modelRateLimits`）。
+   *
+   * 由 RPC 层用目录模型注入（纯函数层零网络、不猜模型）。只有**全部通过**
+   * 才允许 `clearAccountPolicyBlocked` —— 与既有「证据强度足够」纪律一致。
+   */
+  blockedFallbackModels?: readonly string[] | ((entry: ProviderAccountEntry) => readonly string[] | undefined)
+}
+
+/**
+ * 该账号是否只能靠「目录模型补测」来验证账号级封禁是否解除。
+ *
+ * 判据只有一份，`retestAccount` 与 RPC 的 `account.retest` / `account.retestAll`
+ * 都走它：无 `modelRateLimits` 且有 `policyBlockedAtMs`（既有账号级封禁，
+ * 例如 raccoon 200109 / buddy 11140）。两侧各自写一份会漂移。
+ */
+export function needsPolicyFallbackProbe(entry: ProviderAccountEntry): boolean {
+  return Object.keys(entry.modelRateLimits ?? {}).length === 0
+    && typeof entry.policyBlockedAtMs === 'number'
+    && entry.policyBlockedAtMs > 0
+}
+
+/**
+ * 本次重测**真正清除的模型限流标记数**。
+ *
+ * 账号级封禁补测（`probeOnly`）的 `cleared` 只是探测样本，没有任何模型限流标记
+ * 被清除 ⇒ 计 0；RPC 的 `clearedCount` 与 `retestAllAccounts` 的汇总都用它。
+ */
+export function clearedRateLimitCount(result: ProbeAccountResult): number {
+  return result.probeOnly === true ? 0 : result.cleared.length
 }
 
 /**
@@ -204,6 +240,7 @@ export function adapterForProbe(
   refName: string,
   credential: unknown,
   entry?: ProviderAccountEntry,
+  options?: { qoderTrafficGuardEnabled?: boolean },
 ): LlmAdapter {
   const runtime = runtimeOf(provider)
   if (runtime?.probe === undefined) {
@@ -211,7 +248,7 @@ export function adapterForProbe(
     //    探测必然失败而限流标记永远清不掉（zcode / gemini 各踩过一次）。
     throw new Error(`${provider} 没有探测适配器（该 provider 不支持重测）`)
   }
-  return runtime.probe.createProbeAdapter(refName, credential, entry)
+  return runtime.probe.createProbeAdapter(refName, credential, entry, options)
 }
 
 /** 用真实适配器对指定账号的指定模型发一次最小请求。 */
@@ -220,6 +257,8 @@ async function probeWithAdapter(
   credential: ProbeCredential,
   modelId: string,
   timeoutMs: number,
+  options?: { qoderTrafficGuardEnabled?: boolean },
+  pool?: ProbePool,
 ): Promise<ProbeModelResult> {
   const signal = AbortSignal.timeout(timeoutMs)
 
@@ -302,7 +341,7 @@ async function probeWithAdapter(
   // `tests/unit/account-probe-adapter.spec.ts` 的对应用例；
   // 「登记了哪些家、哪些家刻意不登记」由 `index.ts` 的 `probeById` 头注释
   // 与 `PROBE_EXEMPT` 说明，本处不再重复一份易腐的清单。
-  const adapter = adapterForProbe(entry.provider, entry.credentialRef, credential, entry)
+  const adapter = adapterForProbe(entry.provider, entry.credentialRef, credential, entry, options)
   try {
     for await (const _chunk of adapter.stream({
       provider: entry.provider,
@@ -323,6 +362,14 @@ async function probeWithAdapter(
     return { modelId, ok: true }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof LobsteraiRestrictionError && entry.provider === 'lobsterai') {
+      try {
+        await pool?.markAccountPolicyBlocked?.(entry.id, error.message)
+      } catch {
+        // 标记落盘失败不能打断整个重测循环：本模型照样返回失败结果。
+      }
+      return { modelId, ok: false, message: error.message }
+    }
     if (isRateLimitFailure(error)) {
       // [patch-codearts-probe-ratelimit] 上游的重置时刻是**滚动**的：每次撞限流都会
       // 把它往后推。这里必须把它解析出来一并回传，否则调用方只能保留存储里的旧值，
@@ -407,11 +454,24 @@ async function probeWithAdapter(
 /** 默认探测实现：解析该账号凭据后用真实适配器发请求。 */
 function makeDefaultProbe(pool: ProbePool, timeoutMs: number) {
   return async (entry: ProviderAccountEntry, modelId: string): Promise<ProbeModelResult> => {
+    if (entry.provider === 'lobsterai') {
+      const account = pool.findAccount(entry.id)
+      // ⚠️ **只看上游受限标记**：`enabled === false` 是用户手动停用（只影响自动选号），
+      // 手动停用的账号仍要能重测（「重测/重置」是用户唯一的自救入口）。
+      // 「重测被 policy 拦」是有意的：受限账号发起探测只会再撞一次上游限制，
+      // 清标记后（重置）一步即可重测。
+      if (!account || account.policyBlockedAtMs) {
+        return { modelId, ok: false, message: 'LobsterAI 账号受限，未发起探测' }
+      }
+    }
     const credential = await pool.resolveCredentialForAccount(entry.id)
     if (credential === undefined) {
       return { modelId, ok: false, message: '无法确认：凭据不可用' }
     }
-    return probeWithAdapter(entry, credential, modelId, timeoutMs)
+    const qoderTrafficGuardEnabled = entry.provider === 'qoder' || entry.provider === 'qodercn'
+      ? pool.qoderTrafficGuardEnabled?.(entry.provider)
+      : undefined
+    return probeWithAdapter(entry, credential, modelId, timeoutMs, { qoderTrafficGuardEnabled }, pool)
   }
 }
 
@@ -430,33 +490,54 @@ export async function retestAccount(
   }
 
   const modelIds = Object.keys(entry.modelRateLimits ?? {})
+  // ⚠️ 账号级封禁（如 raccoon [200109]、buddy 11140）**不写** `modelRateLimits`。
+  //    若只遍历 `modelIds`，`length === 0` 会提前返回 ⇒ 「重测」一发都不发、
+  //    也永远不会调 `clearAccountPolicyBlocked`，账号级封禁变成只能手动重置。
+  //    由调用方注入 `blockedFallbackModels` 补测（**只探测、不写入 `modelRateLimits`**），
+  //    且只有全部通过才走下方 `clearAccountPolicyBlocked`。
+  const blockedWithoutModels = needsPolicyFallbackProbe(entry)
+  const fallbackModels = typeof deps.blockedFallbackModels === 'function'
+    ? deps.blockedFallbackModels(entry)
+    : deps.blockedFallbackModels
+  const probeOnlyIds = blockedWithoutModels
+    ? (fallbackModels ?? []).filter((id) => typeof id === 'string' && id.length > 0)
+    : []
+  const targetModels = modelIds.length > 0 ? modelIds : [...new Set(probeOnlyIds)]
   const result: ProbeAccountResult = {
     accountId,
     nickname: entry.nickname,
-    tested: modelIds.length,
+    tested: targetModels.length,
     cleared: [],
     stillLimited: [],
+    ...(blockedWithoutModels ? { probeOnly: true } : {}),
   }
-  if (modelIds.length === 0) return result
+  if (targetModels.length === 0) return result
 
   const probe = deps.probe ?? makeDefaultProbe(pool, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
-  for (const modelId of modelIds) {
+  for (const modelId of targetModels) {
     const outcome = await probe(entry, modelId)
     if (outcome.ok) result.cleared.push(modelId)
     else result.stillLimited.push(outcome)
   }
 
   // 只有实测通过的模型才清除标记；仍受限/无法确认的一律保留。
-  if (result.cleared.length > 0) {
+  // ⚠️ 账号级封禁补测路径（`probeOnlyIds`）**刻意不清** `modelRateLimits`：
+  //    那条路径本来就不写模型冷却，`cleared` 里的模型名只是探测样本，清池会误删旧冷却。
+  if (modelIds.length > 0 && result.cleared.length > 0) {
     await pool.clearModelRateLimits(accountId, result.cleared)
   }
   // [patch-codearts-probe-ratelimit] 对「仍受限且上游给出了新重置时刻」的模型，
   // 把**新时刻**写回存储。不写回的话，存储会一直停在第一次撞限流的旧时刻；
   // 旧时刻过期后 UI 不再渲染「限额重置」（卡片空白），而账号实际仍在受限，
   // 选号逻辑也会误判为可用。上游时刻是滚动的，每次重测都可能往后推。
-  for (const outcome of result.stillLimited) {
-    if (outcome.resetTimeMs === undefined) continue
-    await pool.updateModelRateLimit(accountId, outcome.modelId, outcome.resetTimeMs)
+  // ⚠️ 只写回**真实存在模型限流标记**的那些模型。
+  //    账号级封禁补测（`probeOnly`）本来就没有 `modelRateLimits`，往池里写
+  //    `updateModelRateLimit` 会凭空造出逐模型冷却（正是 200109 事故要消灭的形态）。
+  if (modelIds.length > 0) {
+    for (const outcome of result.stillLimited) {
+      if (outcome.resetTimeMs === undefined) continue
+      await pool.updateModelRateLimit(accountId, outcome.modelId, outcome.resetTimeMs)
+    }
   }
   /**
    * ★ 全部被测模型**都通过** ⇒ 这个账号显然没被封（Gitee issue IKS2MV）：
@@ -490,7 +571,7 @@ export async function retestAllAccounts(
   }
   return {
     accounts,
-    clearedCount: accounts.reduce((sum, a) => sum + a.cleared.length, 0),
+    clearedCount: accounts.reduce((sum, a) => sum + clearedRateLimitCount(a), 0),
   }
 }
 

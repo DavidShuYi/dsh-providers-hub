@@ -8,6 +8,7 @@ import {
   registerLobsteraiLlm,
 } from '../../src/lobsterai-adapter.js'
 import { LOBSTERAI } from '../../src/lobsterai-product.js'
+import { priceFactorFromName } from '../../src/aggregate-core.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -240,6 +241,58 @@ describe('LobsterAI 远端模型参数解析', () => {
     const [zero] = parseLobsteraiModels({ code: 0, data: [{ modelId: 'm2', costMultiplier: 0 }] })
     expect(zero).not.toHaveProperty('costMultiplier')
   })
+
+  // 订阅闸门三件套：`accessible` / `subscriptionPriority` / `restrictionHint`。
+  // ⚠️ 这三个键远端**恒定下发**（2026-11-17 实测 21/21 条目都有），
+  // 但本仓此前一个都没读 —— 于是「订阅专享」的模型在选择器里看起来完全可用。
+  it('解析 accessible / subscriptionPriority / restrictionHint', () => {
+    const [model] = parseLobsteraiModels({
+      code: 0,
+      data: [{
+        modelId: 'qwen4-max',
+        modelName: 'Qwen4-Max',
+        accessible: false,
+        subscriptionPriority: true,
+        restrictionHint: '该模型仅限有效订阅用户使用',
+      }],
+    })
+    expect(model).toMatchObject({
+      accessible: false,
+      subscriptionPriority: true,
+      restrictionHint: '该模型仅限有效订阅用户使用',
+    })
+  })
+
+  it('订阅三件套缺失时留 undefined（不填 false —— 「没声明」≠「不可用」）', () => {
+    const [model] = parseLobsteraiModels({ code: 0, data: [{ modelId: 'bare' }] })
+    expect(model).not.toHaveProperty('accessible')
+    expect(model).not.toHaveProperty('subscriptionPriority')
+    expect(model).not.toHaveProperty('restrictionHint')
+  })
+
+  it('脏布尔（字符串 / 数字）按明确值读，方向是 fail-closed（宁可标「不可用」也不假装可用）', () => {
+    // 对抗审计 P2-1：原先只认 `typeof === 'boolean'` ⇒ `'false'` / `0` 被丢掉
+    // ⇒ 受限模型在选择器里显示成**完全可用**（fail-open）。改成三态读法：认
+    // `true`/`false`、数字 `1`/`0`、字符串 `'true'`/`'false'`/`'1'`/`'0'`，
+    // 其余才当「没声明」。
+    // ⚠️ 真机 21/21 条目全是合法布尔或 null ⇒ 这是**防御性收紧、零实测**。
+    const [model] = parseLobsteraiModels({
+      code: 0, data: [{ modelId: 'm', accessible: 'false', subscriptionPriority: 'false' }],
+    })
+    expect(model.accessible, '字符串 \'false\' 必须读成「不可用」，丢掉就是 fail-open').toBe(false)
+    expect(model.subscriptionPriority, '字符串 \'false\' 必须读成「非专享」').toBe(false)
+
+    const [numeric] = parseLobsteraiModels({
+      code: 0, data: [{ modelId: 'n', accessible: 0, subscriptionPriority: 1 }],
+    })
+    expect(numeric.accessible, '数字 0 必须读成「不可用」').toBe(false)
+    expect(numeric.subscriptionPriority, '数字 1 必须读成「专享」').toBe(true)
+
+    // 「没声明」仍然是 absent —— 不许把缺失读成 false（那会让所有模型都标「不可用」）。
+    const [bare] = parseLobsteraiModels({ code: 0, data: [{ modelId: 'bare-2' }] })
+    expect(bare).not.toHaveProperty('accessible')
+    expect(bare).not.toHaveProperty('subscriptionPriority')
+  })
 })
 
 describe('LobsterAI 模型列表 query', () => {
@@ -325,6 +378,71 @@ describe('LobsteraiAdapter 模型目录', () => {
     })
     const models = await adapter.listModels('lobsterai')
     expect(models).toEqual([{ provider: 'lobsterai', id: 'remote-only', name: 'Remote Only', inputModalities: ['text'] }])
+  })
+
+  /**
+   * 订阅闸门：`accessible:false` / `subscriptionPriority:true` / `restrictionHint`。
+   *
+   * 2026-11-17 实测（未订阅账号）：`qwen4-max` 与 `kimi-k3.1-pro-highspeed`
+   * 是 `accessible:false` + `subscriptionPriority:true` +
+   * 「该模型仅限有效订阅用户使用」，而本仓此前三个字段一个都没读 ⇒
+   * 选择器里它们看起来和别的模型一模一样，选了才知道不能用。
+   *
+   * 三条判据（每条都对应一个已经踩得到的分叉）：
+   * 1. **不得隐藏**（`accessible` 是账号级事实，官方客户端对订阅账号照常显示它）；
+   * 2. 选择器名必须带短标签（menu 只渲染 `name`，`description` 进不了 menu）；
+   * 3. 原因整句进 `description`（**追加**，不改写上游原文）。
+   */
+  describe('订阅闸门（accessible / subscriptionPriority / restrictionHint）', () => {
+    const remote = [
+      {
+        id: 'qwen4-max', name: 'Qwen4-Max', costMultiplier: 0.71,
+        accessible: false, subscriptionPriority: true,
+        restrictionHint: '该模型仅限有效订阅用户使用',
+        description: '新一代旗舰多模态模型。',
+      },
+      {
+        id: 'region-locked', name: 'Region', accessible: false,
+        restrictionHint: '该模型暂未在本地区开放',
+      },
+      // 已订阅账号：同一条目录也可能给 `accessible:true` + `subscriptionPriority:true`
+      { id: 'subscriber-ok', name: 'Sub OK', costMultiplier: 1, accessible: true, subscriptionPriority: true },
+      { id: 'plain', name: 'Plain', costMultiplier: 0.06, accessible: true },
+    ]
+    const adapterOf = () => makeAdapter(() => textSse('x'), { fetchRemoteModels: async () => remote }).adapter
+
+    it('不可用条目**仍在目录里**（隐藏会让「订阅后能多用什么」不可见）', async () => {
+      const models = await adapterOf().listModels('lobsterai')
+      expect(models.map((m) => m.id)).toEqual(['qwen4-max', 'region-locked', 'subscriber-ok', 'plain'])
+    })
+
+    it('选择器名带短标签：订阅专享 =「需订阅」，其它不可用 =「不可用」', async () => {
+      const models = await adapterOf().listModels('lobsterai')
+      const byId = new Map(models.map((m) => [m.id, m]))
+      // ⚠️ 倍率必须在**末尾**：`priceFactorFromName`（src/aggregate-core.ts）是
+      // 末尾锚定的正则，`'X · x0.71 · 需订阅'` 实测返回 Infinity ⇒ 聚合把这条
+      // 当成**最贵**的候选排到最后（限免时更糟：`'· x0 · 需订阅'` 连 0 倍率都丢）。
+      expect(byId.get('qwen4-max')?.name).toBe('Qwen4-Max · 需订阅 · x0.71')
+      expect(byId.get('region-locked')?.name).toBe('Region · 不可用')
+    })
+
+    it('已订阅账号不画标签（`accessible:true` 时 `subscriptionPriority` 不参与判定）', async () => {
+      const models = await adapterOf().listModels('lobsterai')
+      const byId = new Map(models.map((m) => [m.id, m]))
+      expect(byId.get('subscriber-ok')?.name).toBe('Sub OK · x1')
+      expect(byId.get('plain')?.name).toBe('Plain · x0.06')
+    })
+
+    it('restrictionHint 追加到 description（原文逐字保留，只多一行）', async () => {
+      const models = await adapterOf().listModels('lobsterai')
+      const byId = new Map(models.map((m) => [m.id, m]))
+      expect(byId.get('qwen4-max')?.description)
+        .toBe('新一代旗舰多模态模型。\n该模型仅限有效订阅用户使用')
+      // 没有 description 的条目：hint 就是全部描述
+      expect(byId.get('region-locked')?.description).toBe('该模型暂未在本地区开放')
+      // 没有 hint 的条目：描述原样（不得被追加空行）
+      expect(byId.get('plain')?.description).toBeUndefined()
+    })
   })
 
   // ── 目录门控：没有已登录账号就不显示该 provider 的模型 ──
@@ -1097,7 +1215,108 @@ describe('LobsteraiAdapter SSE 消费', () => {
       JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
     ]))
     const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
-    expect(usage).toMatchObject({ usage: { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 } })
+    expect(usage).toMatchObject({
+      usage: { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, totalTokens: 1010 },
+    })
+  })
+
+  it('★★ 上游明确上报 cached_tokens=0 时必须保留（不能折成「没上报」）', async () => {
+    // PR #122 的核心语义：`0` = 这次没命中，`undefined` = 上游没上报。
+    // 旧实现是 `cachedTokens > 0 ? { cacheReadTokens } : {}` ⇒ 明确 0 被丢掉，
+    // 面板上「命中率 0%」与「渠道不给这个数」就分不出来（前者该显示 0%，后者该不显示）。
+    const { adapter } = makeAdapter(() => sseResponse([
+      JSON.stringify({
+        choices: [{ delta: { content: 'x' } }],
+        usage: {
+          prompt_tokens: 1000, completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 0 },
+        },
+      }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    ]))
+    const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
+    expect(usage).toMatchObject({
+      usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+    })
+  })
+
+  it('★★ 透传 cache_write_tokens 并计入 totalTokens（#288）', async () => {
+    const { adapter } = makeAdapter(() => sseResponse([
+      JSON.stringify({
+        choices: [{ delta: { content: 'x' } }],
+        usage: {
+          prompt_tokens: 1000, completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 5 },
+        },
+      }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    ]))
+    const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
+    expect(usage).toMatchObject({
+      usage: {
+        inputTokens: 195,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 5,
+        totalTokens: 1010,
+      },
+    })
+  })
+
+  it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+    // 守卫 M20d：去掉 `> 0` 门会让 0 被输出。
+    for (const details of [
+      { cached_tokens: 800, cache_write_tokens: 0 },
+      { cache_write_tokens: 0 },
+    ]) {
+      const { adapter } = makeAdapter(() => sseResponse([
+        JSON.stringify({
+          choices: [{ delta: { content: 'x' } }],
+          usage: {
+            prompt_tokens: 1000, completion_tokens: 10,
+            prompt_tokens_details: details,
+          },
+        }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      ]))
+      const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage') as
+        { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage?.usage).toMatchObject({
+        inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+        outputTokens: 10,
+        totalTokens: 1010,
+      })
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除；read + write > prompt 时 input 钳到 0', async () => {
+    const collectUsage = async (usage: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const { adapter } = makeAdapter(() => sseResponse([
+        JSON.stringify({ choices: [{ delta: { content: 'x' } }], usage }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      ]))
+      const chunk = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage') as
+        { usage: Record<string, unknown> } | undefined
+      return chunk!.usage
+    }
+    const writeOnly = await collectUsage({
+      prompt_tokens: 1000, completion_tokens: 10,
+      prompt_tokens_details: { cache_write_tokens: 5 },
+    })
+    expect(writeOnly).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+    expect(writeOnly).not.toHaveProperty('cacheReadTokens')
+    const clamped = await collectUsage({
+      prompt_tokens: 100, completion_tokens: 10,
+      prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 50 },
+    })
+    expect(clamped).toEqual({
+      inputTokens: 0,
+      outputTokens: 10,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 50,
+      totalTokens: 140,
+    })
   })
 
   it('上游把错误放进 SSE 帧时抛出 SERVER 错误', async () => {
@@ -1292,5 +1511,443 @@ describe('registerLobsteraiLlm', () => {
     })
     expect(configurable).toEqual([])
     expect(adapters).toEqual(['lobsterai'])
+  })
+})
+
+/**
+ * 跨 PR 契约：展示名 × 聚合价格 × 上游脏串。
+ *
+ * PR #113（订阅闸门标签）与 PR #114（限免归零）改的是**同一个** `displayNameFor`，
+ * 两者叠加后名字形如 `名称 · 需订阅 · x0.71`。这组用例钉住合并时定的硬约束：
+ * 1. **倍率必须在末尾** —— `priceFactorFromName`（`src/aggregate-core.ts`）是末尾锚定
+ *    正则，标签跟在后面就解析失败、返回 `Infinity`；而聚合用这个值给候选排序 ⇒
+ *    带标签的模型会被当成**最贵**的排到最后（限免时更糟：`0` 倍率一起丢）。
+ * 2. 上游名字是**不可信字符串** —— 控制符 / 零宽字符 / 超长必须在拼接前净化。
+ */
+describe('跨 PR 契约：展示名 × 聚合价格 × 上游脏串', () => {
+  const T0 = Date.parse('2026-11-17T12:00:00+08:00')
+  const IN_WINDOW = { limitedFreeStartMs: T0 - 3_600_000, limitedFreeEndMs: T0 + 3_600_000 }
+
+  const catalogOf = (remote: readonly Record<string, unknown>[]) =>
+    makeAdapter(() => textSse('x'), { now: () => T0, fetchRemoteModels: async () => remote })
+      .adapter.listModels('lobsterai')
+
+  it('★★★ 标签在前、倍率在末尾 —— 聚合的价格解析必须拿得到数（不是 Infinity）', async () => {
+    const models = await catalogOf([
+      { id: 'gated', name: 'Gated', costMultiplier: 0.71, accessible: false, subscriptionPriority: true },
+      { id: 'gated-free', name: 'GatedFree', costMultiplier: 0.5, accessible: false, subscriptionPriority: true, limitedFree: true, limitedFreeActive: true, ...IN_WINDOW },
+      { id: 'locked', name: 'Locked', accessible: false },
+    ])
+    const byId = new Map(models.map((m) => [m.id, m]))
+    expect(byId.get('gated')?.name).toBe('Gated · 需订阅 · x0.71')
+    expect(byId.get('gated-free')?.name, '限免那一格倍率必须仍是 x0 且仍在末尾').toBe('GatedFree · 需订阅 · x0')
+
+    expect(priceFactorFromName(byId.get('gated')!.name)).toBeCloseTo(0.71, 10)
+    expect(
+      priceFactorFromName(byId.get('gated-free')!.name),
+      '限免的 0 倍率丢了 ⇒ 聚合按原价排序、把本来免费的模型排到最后',
+    ).toBe(0)
+    // 反向对照：把标签放回末尾（PR #113 原来的形态）就解析不到 —— 这就是本契约的理由。
+    expect(priceFactorFromName('Gated · x0.71 · 需订阅')).toBe(Number.POSITIVE_INFINITY)
+  })
+
+  it('★★ 上游名字里的控制符 / 零宽字符必须净化，且不许把两个词粘连成一个', async () => {
+    const models = await catalogOf([
+      { id: 'dirty', name: 'Weird\u0000Name\nWith\tTabs\u200bZero', costMultiplier: 1 },
+      { id: 'long', name: 'L'.repeat(200), costMultiplier: 1 },
+      { id: 'blank', name: '\u0000\n\u200b', costMultiplier: 1 },
+    ])
+    const byId = new Map(models.map((m) => [m.id, m]))
+    expect(byId.get('dirty')?.name, '控制符要变空格（不能拼成 WeirdName），零宽直接删').toBe('Weird Name With TabsZero · x1')
+    expect(byId.get('long')!.name.length, '超长名字必须截断（80 含省略号）').toBeLessThanOrEqual(80 + ' · x1'.length)
+    expect(byId.get('long')!.name.endsWith('\u2026 · x1')).toBe(true)
+    expect(byId.get('blank')?.name, '整串都是脏字符时回落 id，不许留下前导分隔符').toBe('blank · x1')
+  })
+
+  it('★ `restrictionHint` 是纯空白时不得追加空行（trim 之后才判「有没有」）', async () => {
+    const models = await catalogOf([
+      { id: 'trail', name: 'Trail', description: '原文\n', restrictionHint: '   ', costMultiplier: 1 },
+      { id: 'both', name: 'Both', description: '原文\n', restrictionHint: ' 仅限订阅 ', costMultiplier: 1 },
+    ])
+    const byId = new Map(models.map((m) => [m.id, m]))
+    expect(byId.get('trail')?.description, '纯空白 hint 不是「有原因」').toBe('原文')
+    expect(byId.get('both')?.description, '两端都 trim 之后只留一个换行').toBe('原文\n仅限订阅')
+  })
+})
+
+describe('LobsterAI 限时免费（limitedFree 四件套）', () => {
+  /**
+   * 判据逐字来自官方客户端 asar（2026-11-17 考古）：
+   * - 红 chip 文案 = i18n `modelLimitedFreeBadge`「限时免费 / Limited-time free」；
+   * - 画不画 = `!presetId && model.limitedFreeActive`（@32509033）—— 本仓**只采纳后半个
+   *   条件**：载荷里从未观测到 `presetId`，凭空加闸门等于替上游发明判据（2026-11-18
+   *   对抗审计 P1-3，已在 docs 与 README 如实登记）；
+   * - 倍率 = `model.limitedFreeActive ? 0 : readPositiveNumber(costMultiplier)`
+   *   且 `showCostMultiplier` 多一条 `|| limitedFreeActive === true`（@107483653 /
+   *   @32506862）⇒ 客户端画 `x0.00`，**不是**原倍率；
+   * - 起止是字符串（客户端直接 `Date.parse`，@32483752）。
+   *
+   * ⚠️ 实测 21/21 条目此刻都**没有**活动，所以这些用例全是 fixture ——
+   * 上游真正的窗口格式尚未取证（见 PR body 的边界登记）。
+   */
+  const T0 = Date.parse('2026-11-17T12:00:00+08:00')
+  const IN_WINDOW = { limitedFreeStartMs: T0 - 3_600_000, limitedFreeEndMs: T0 + 3_600_000 }
+  const OUT_OF_WINDOW = { limitedFreeStartMs: T0 + 3_600_000, limitedFreeEndMs: T0 + 7_200_000 }
+
+  it('此刻限免 ⇒ 倍率归零成 x0 + 一枚「限时免费」徽标', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        { id: 'free-now', name: 'Free Now', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: true },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    // ⚠️ 断言**字面量 `x0`**（不是 `x0.05`）：客户端展示的是免费价，按原价估成本
+    // 正是 issue #101「活动信息与请求实际不符」的同一形态。
+    expect(model!.name).toBe('Free Now · x0')
+    expect(model!.badge).toEqual({ text: { en: 'Limited-time free', zh: '限时免费' }, tone: 'neutral' })
+  })
+
+  it('没有活动时 badge 键**缺席**（不是 undefined 键）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [{ id: 'plain', name: 'Plain', costMultiplier: 0.05 }],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect(model!.name).toBe('Plain · x0.05')
+    expect('badge' in (model as object)).toBe(false)
+  })
+
+  it('倍率归零只认 limitedFreeActive，不认 limitedFree（声明≠生效）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        { id: 'declared-not-on', name: 'Declared', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: false },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect(model!.name).toBe('Declared · x0.05')
+    // 没给窗口、快照说「没开」⇒ 不画（timeDeclared:false + snapshotActive:false）。
+    expect('badge' in (model as object)).toBe(false)
+  })
+
+  it('声明了起止就按窗口现算：快照说没开但此刻在窗口内 ⇒ 照画', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        { id: 'windowed', name: 'Windowed', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: false, ...IN_WINDOW },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect(model!.badge).toMatchObject({ text: { zh: '限时免费' } })
+    // ⚠️ 倍率必须**跟着徽标一起**归零：只让徽标按窗口现算、倍率仍读快照，就会装配出
+    // 「限时免费 chip + x0.05」的自相矛盾一行（本 PR 自审抓出的缺陷）。
+    expect(model!.name).toBe('Windowed · x0')
+  })
+
+  it('窗口结束后徽标消失（同一个候选、只推进时钟）', async () => {
+    // ⚠️ 必须**同一个适配器**推进时钟：换成两个适配器会变成「两次目录装配」，
+    // 测不到「装配时刻现算」这条判据本身。
+    let now = T0
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => now,
+      fetchRemoteModels: async () => [
+        { id: 'windowed', name: 'Windowed', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: false, ...IN_WINDOW },
+      ],
+    })
+    const [inside] = await adapter.listModels('lobsterai')
+    expect(inside!.badge).toBeDefined()
+    now = T0 + 7_200_000
+    const [outside] = await adapter.listModels('lobsterai')
+    expect('badge' in (outside as object)).toBe(false)
+  })
+
+  it('窗口还没开始 ⇒ 不画（窗口外不许说「限时免费」）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        { id: 'future', name: 'Future', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: true, ...OUT_OF_WINDOW },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    // 声明了窗口 ⇒ `promotionRunningAt` 第 1 支只看窗口，**不看**快照。
+    expect('badge' in (model as object)).toBe(false)
+    // ★ 快照说「免费」但窗口说「还没开始」⇒ 倍率也**不许**归零。这一格方向是刻意的：
+    // 夸大优惠（已过期/未开始还写 x0）正是 issue #101 的红线方向；宁可少报。
+    expect(model!.name).toBe('Future · x0.05')
+  })
+
+  it('★ 行内自洽：徽标在 ⟺ 名字以 x0 结尾（同一个事实只有一个判据）', async () => {
+    // 六个状态一次过：只要徽标与倍率来自两个判据，就至少有一个状态会分叉。
+    const cases = [
+      { id: 'off', flags: {}, window: {}, badge: false },
+      { id: 'snapshot-on', flags: { limitedFree: true, limitedFreeActive: true }, window: {}, badge: true },
+      { id: 'declared-off', flags: { limitedFree: true, limitedFreeActive: false }, window: {}, badge: false },
+      { id: 'window-in', flags: { limitedFree: true, limitedFreeActive: false }, window: IN_WINDOW, badge: true },
+      { id: 'window-in-stale-on', flags: { limitedFree: true, limitedFreeActive: true }, window: IN_WINDOW, badge: true },
+      { id: 'window-future-snapshot-on', flags: { limitedFree: true, limitedFreeActive: true }, window: OUT_OF_WINDOW, badge: false },
+    ]
+    for (const item of cases) {
+      const { adapter } = makeAdapter(() => textSse('x'), {
+        now: () => T0,
+        fetchRemoteModels: async () => [
+          { id: item.id, name: item.id, costMultiplier: 0.05, ...item.flags, ...item.window },
+        ],
+      })
+      const [model] = await adapter.listModels('lobsterai')
+      const hasBadge = 'badge' in (model as object)
+      const showsFree = model!.name.endsWith(' · x0')
+      expect({ id: item.id, hasBadge, showsFree }).toEqual({ id: item.id, hasBadge: item.badge, showsFree: item.badge })
+    }
+  })
+
+  it('起止是 null 时按「没声明时间」处理（按键存在判定会把 21/21 全判成在跑）', async () => {
+    const body = {
+      code: 0,
+      data: [{
+        modelId: 'null-window',
+        modelName: 'Null Window',
+        limitedFree: true,
+        limitedFreeActive: true,
+        limitedFreeStartAt: null,
+        limitedFreeEndAt: null,
+      }],
+    }
+    const models = parseLobsteraiModels(body)
+    expect(models[0]!.limitedFreeStartMs).toBeUndefined()
+    expect(models[0]!.limitedFreeEndMs).toBeUndefined()
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => models,
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    // 两个键都在、值都是 null ⇒ 只有快照能为真，徽标照常画（不是「全天在跑」那种假成立）。
+    expect(model!.badge).toMatchObject({ text: { zh: '限时免费' } })
+  })
+
+  /**
+   * ★★★ 单边窗口（2026-11-18 对抗审计 P1-2 的回归用例）。
+   *
+   * 修前 `windowed` 用 `||`（一端即可），配上 `promotionWithinAbsoluteWindow`
+   * 「缺失的一端不设约束」⇒ 只给起点就是一条**无上界**窗口：实测在 `T0 + 400 天`
+   * 仍 `promotionRunningAt === true`、仍画「限时免费」、倍率仍 `x0` ——
+   * 用户按免费估成本、实际按原价计费（issue #101 的红线方向）。
+   * 只给终点则相反：活动还没开始就归零。
+   *
+   * 上游 21/21 条目的起止此刻都是 `null`（常态形态）⇒「另一端漏发/被清空」是
+   * 可预期输入，不是假想。
+   */
+  it('★★★ 只给起点、没给终点 ⇒ 不认窗口（否则是「永久免费」：无上界）', async () => {
+    let now = T0
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => now,
+      fetchRemoteModels: async () => [
+        {
+          id: 'only-start',
+          name: 'OnlyStart',
+          costMultiplier: 0.05,
+          limitedFree: true,
+          limitedFreeActive: false,
+          limitedFreeStartMs: T0 - 3_600_000,
+        },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect('badge' in (model as object), '单边窗口不许当窗口用 —— 宁可少报').toBe(false)
+    expect(model!.name, '倍率也不许归零').toBe('OnlyStart · x0.05')
+    // 关键一格：原形态在这里仍画（无上界），所以这条断言是「永久免费」的直接回归判据。
+    now = T0 + 400 * 24 * 3_600_000
+    const [later] = await adapter.listModels('lobsterai')
+    expect('badge' in (later as object), '400 天后仍不许画（原形态会一直挂着）').toBe(false)
+    expect(later!.name).toBe('OnlyStart · x0.05')
+  })
+
+  it('★★★ 只给终点、没给起点 ⇒ 不认窗口（否则「活动还没开始就免费」）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        {
+          id: 'only-end',
+          name: 'OnlyEnd',
+          costMultiplier: 0.05,
+          limitedFree: true,
+          limitedFreeActive: false,
+          limitedFreeEndMs: T0 + 3_600_000,
+        },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    // 修前：无下界 ⇒ 此刻就在「窗口内」⇒ 徽标 + x0（活动其实还没开始）。
+    expect('badge' in (model as object)).toBe(false)
+    expect(model!.name).toBe('OnlyEnd · x0.05')
+  })
+
+  it('★★ 单边窗口不并进 dailyUnusable：快照说此刻免费时照样画（少报也别吞真信息）', async () => {
+    // 为什么单边是「退回快照」而不是「与读不懂同档」：`limitedFreeActive` 是上游对
+    // **此刻**的直接断言，比用半条窗口推算更权威；把单边升级成 dailyUnusable 会把
+    // 「上游说现在免费」一起屏蔽，既少报又与「声明≠生效」的分层冲突。
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        {
+          id: 'only-start-active',
+          name: 'OnlyStartActive',
+          costMultiplier: 0.05,
+          limitedFree: true,
+          limitedFreeActive: true,
+          limitedFreeStartMs: T0 - 3_600_000,
+        },
+      ],
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect(model!.badge).toMatchObject({ text: { zh: '限时免费' } })
+    expect(model!.name, '徽标在就必须一起归零（行内自洽）').toBe('OnlyStartActive · x0')
+  })
+
+  it('起止是字符串时按 Date.parse 折成毫秒（客户端就是 Date.parse 它）', () => {
+    const models = parseLobsteraiModels({
+      code: 0,
+      data: [{
+        modelId: 'iso',
+        modelName: 'ISO',
+        limitedFree: true,
+        limitedFreeStartAt: '2026-11-22T15:59:59Z',
+        limitedFreeEndAt: '2026-11-23T15:59:59+08:00',
+      }],
+    })
+    expect(models[0]!.limitedFreeStartMs).toBe(Date.parse('2026-11-22T15:59:59Z'))
+    expect(models[0]!.limitedFreeEndMs).toBe(Date.parse('2026-11-23T15:59:59+08:00'))
+  })
+
+  it('读不懂的起止按「没给」处理（fail-closed，不猜格式）', () => {
+    const models = parseLobsteraiModels({
+      code: 0,
+      data: [{
+        modelId: 'junk',
+        modelName: 'Junk',
+        limitedFree: true,
+        limitedFreeActive: true,
+        limitedFreeStartAt: 'soon',
+        limitedFreeEndAt: 1794931200,
+      }],
+    })
+    expect(models[0]!.limitedFreeStartMs).toBeUndefined()
+    expect(models[0]!.limitedFreeEndMs).toBeUndefined()
+    // ⚠️ 两个都读不懂 ⇒ 必须标记（否则「没给起止」与「给了但读不懂」会被合并成
+    // 同一个形状，后者就退回快照那一支 = 替上游的烂数据背书）。
+    expect(models[0]!.limitedFreeWindowUnreadable).toBe(true)
+  })
+
+  it('null 起止**不算**读不懂（上游「没有活动」是正常形态）', () => {
+    const models = parseLobsteraiModels({
+      code: 0,
+      data: [{ modelId: 'nulls', modelName: 'Nulls', limitedFreeStartAt: null, limitedFreeEndAt: null }],
+    })
+    expect(models[0]!.limitedFreeWindowUnreadable).toBeUndefined()
+  })
+
+  /**
+   * ★ 空串这一格：`readInstantField` 把它当「没给」（返回 undefined），
+   * 于是 `isUnreadableInstant` **也必须**不把它算成「读不懂」—— 否则一个空字符串
+   * 会把整条活动升级成 fail-closed（永远画不出来），而解析层的另一半已经把它
+   * 当「上游没声明」。两个函数对「能解析」的定义必须逐格相同。
+   */
+  it('空串起止按「没给」处理（与解析层的另一半同判据）', () => {
+    const models = parseLobsteraiModels({
+      code: 0,
+      data: [{
+        modelId: 'blank',
+        modelName: 'Blank',
+        limitedFree: true,
+        limitedFreeActive: true,
+        limitedFreeStartAt: '',
+        limitedFreeEndAt: '',
+      }],
+    })
+    expect(models[0]!.limitedFreeStartMs).toBeUndefined()
+    expect(models[0]!.limitedFreeEndMs).toBeUndefined()
+    expect(models[0]!.limitedFreeWindowUnreadable).toBeUndefined()
+  })
+
+  /**
+   * ★ 边界：**只解析到一头**。
+   *
+   * `promotionWithinAbsoluteWindow` 对缺失的一端不设约束 ⇒ 若把「终点读丢」当成
+   * 「没有终点」，就得到一条无上界窗口：活动结束后徽标永远挂着（issue #101 的
+   * 红线方向）。本仓在腾讯 `validUntil: 'soon'` 上真踩过（挂到 2030）。
+   */
+  /**
+   * ★ 可诊断性：读不懂的起止与「上游没办活动」**症状完全同形**（都没有徽标）。
+   * 不留一条日志就永远查不出来 —— 与「目录未声明 maxTokens 时告警一次」同一条理由。
+   * 每次成功拉取**最多一条**（不按模型刷屏）。
+   */
+  it('起止读不懂时打一条告警（每条目录一次，不按模型刷屏）', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const models = parseLobsteraiModels({
+        code: 0,
+        data: [
+          { modelId: 'a', modelName: 'A', limitedFree: true, limitedFreeStartAt: 'soon', limitedFreeEndAt: 'later' },
+          { modelId: 'b', modelName: 'B', limitedFree: true, limitedFreeStartAt: 1794931200 },
+          { modelId: 'c', modelName: 'C', limitedFree: true, limitedFreeActive: true },
+        ],
+      })
+      const { adapter } = makeAdapter(() => textSse('x'), { now: () => T0, fetchRemoteModels: async () => models })
+      await adapter.listModels('lobsterai')
+      const matches = warn.mock.calls.filter((call) => String(call[0]).includes('限免起止无法解析'))
+      expect(matches).toHaveLength(1)
+      expect(String(matches[0]![0])).toContain('a,b')
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('起止只读懂一半 ⇒ 徽标不画、倍率不归零（fail-closed，不当无上界窗口用）', async () => {    const models = parseLobsteraiModels({
+      code: 0,
+      data: [{
+        modelId: 'half',
+        modelName: 'Half',
+        costMultiplier: 0.05,
+        limitedFree: true,
+        limitedFreeActive: true,
+        // 起点好、终点坏 —— 上游「截至某时」那句话读不懂。
+        limitedFreeStartAt: '2026-11-17T00:00:00+08:00',
+        limitedFreeEndAt: 'until further notice',
+      }],
+    })
+    expect(models[0]!.limitedFreeStartMs).toBe(Date.parse('2026-11-17T00:00:00+08:00'))
+    expect(models[0]!.limitedFreeEndMs).toBeUndefined()
+    expect(models[0]!.limitedFreeWindowUnreadable).toBe(true)
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => models,
+    })
+    const [model] = await adapter.listModels('lobsterai')
+    expect('badge' in (model as object)).toBe(false)
+    expect(model!.name).toBe('Half · x0.05')
+    // 没有可排的边界 —— 读不懂的条目本来就没有边界（不许据此排一个定时器）。
+    expect(adapter.nextPromotionEdgeAt()).toBeUndefined()
+  })
+
+  it('nextPromotionEdgeAt 给出最近的活动边界（供全局播报器排程）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [
+        { id: 'far', name: 'Far', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: false, ...OUT_OF_WINDOW },
+        { id: 'near', name: 'Near', costMultiplier: 0.05, limitedFree: true, limitedFreeActive: false, ...IN_WINDOW },
+      ],
+    })
+    await adapter.listModels('lobsterai')
+    // 近的是 `near` 的终点（此刻在窗口内，下一次变化是它结束）。
+    expect(adapter.nextPromotionEdgeAt()).toBe(T0 + 3_600_000)
+  })
+
+  it('没有任何活动时 nextPromotionEdgeAt 为 undefined（不排定时器）', async () => {
+    const { adapter } = makeAdapter(() => textSse('x'), {
+      now: () => T0,
+      fetchRemoteModels: async () => [{ id: 'plain', name: 'Plain', costMultiplier: 0.05 }],
+    })
+    await adapter.listModels('lobsterai')
+    expect(adapter.nextPromotionEdgeAt()).toBeUndefined()
   })
 })

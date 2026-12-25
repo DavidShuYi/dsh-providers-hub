@@ -34,11 +34,12 @@
  * `undefined` / `null` / `{}`。
  */
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { ModelscopeAdapter } from '../../src/modelscope-adapter.js'
 import { MODELSCOPE, MODELSCOPE_FALLBACK_MODELS } from '../../src/modelscope-product.js'
+import { isModelscopeSlotCoolingDown, MODELSCOPE_RETIRED_MODEL_IDS } from '../../src/modelscope-adapter.js'
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -57,9 +58,12 @@ describe('★ ModelScope 接线完整性（迁移后：黑名单走账号池）'
    * ⚠️ 判据是「**真跑**并断言返回值为空/不含该 id」，不是源码文本。
    */
   it('★ 池里的黑名单模型不得出现在 listModels（真实过滤，非恒真）', async () => {
-    const fallback = MODELSCOPE_FALLBACK_MODELS[0]
-    const second = MODELSCOPE_FALLBACK_MODELS[1]
-    expect(second, '兜底表至少要两个模型，本用例才有「过滤掉一个、留下一个」可断言')
+    // ⚠️ 不能按下标硬取：表里前两条（`-Flash-0731` / `-V4-Pro`）2026-11-16 已实测下线，
+    //    不再进目录 ⇒ 拿它们当样本会假红。取「仍在服务」的前两条。
+    const live = MODELSCOPE_FALLBACK_MODELS.filter((m) => !MODELSCOPE_RETIRED_MODEL_IDS.has(m.id))
+    const fallback = live[0]
+    const second = live[1]
+    expect(second, '兜底表至少要两个在服务的模型，本用例才有「过滤掉一个、留下一个」可断言')
       .toBeDefined()
 
     const adapter = new ModelscopeAdapter({
@@ -115,7 +119,10 @@ describe('★ ModelScope 接线完整性（迁移后：黑名单走账号池）'
    * ⚠️ 这一条防「① 的红来自别的原因」（例如目录本来就空）。
    */
   it('★ 判据自检：不给池时不过滤（第 ① 条的红因此有来源）', async () => {
-    const second = MODELSCOPE_FALLBACK_MODELS[1]
+    // ⚠️ 不能写 `MODELSCOPE_FALLBACK_MODELS[1]`：2026-11-16 起已下线的 id 不再进目录，
+    //    而表里第 2 条正好是 `deepseek-ai/DeepSeek-V4-Pro`（已下线）⇒ 断言会假红。
+    //    取「第一条仍然在服务的」当样本。
+    const second = MODELSCOPE_FALLBACK_MODELS.find((m) => !MODELSCOPE_RETIRED_MODEL_IDS.has(m.id))
     const adapter = new ModelscopeAdapter({
       slots: async () => [{ id: 'a1', apiKey: 'ms-0123456789abcdefghij' }],
       product: MODELSCOPE,
@@ -124,5 +131,57 @@ describe('★ ModelScope 接线完整性（迁移后：黑名单走账号池）'
     const ids = (await adapter.listModels(MODELSCOPE.id)).map((m) => m.id)
     expect(ids, '不给池时应列出全部兜底模型 —— 否则第 ① 条的「红」来源可疑')
       .toContain(second!.id)
+  })
+})
+
+
+describe('★ ModelScope 目录活模型与模型级冷却窗口守卫', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('目录必须包含仍在服务的 ZhipuAI/GLM-5.2（防止误列退役名单）', async () => {
+    expect(MODELSCOPE_RETIRED_MODEL_IDS.has('ZhipuAI/GLM-5.2')).toBe(false)
+    const adapter = new ModelscopeAdapter({
+      slots: async () => [{ id: 'a1', apiKey: 'ms-0123456789abcdefghij' }],
+      product: MODELSCOPE,
+      // 不给 fetchRemoteCatalog ⇒ 走兜底表；活模型必须留在目录里。
+    } as never)
+    const ids = (await adapter.listModels(MODELSCOPE.id)).map((m) => m.id)
+    expect(ids).toContain('ZhipuAI/GLM-5.2')
+  })
+
+  it('15 分钟冷却读端：未到期跳过该模型槽，到 until（T+900000）恢复', () => {
+    vi.useFakeTimers()
+    const T = 1_800_000_000_000
+    vi.setSystemTime(T)
+    const until = T + 900_000
+    const limits = { 'Org/Model': until }
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(true)
+    vi.setSystemTime(until - 1)
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(true)
+    vi.setSystemTime(until)
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(false)
+    // 其它模型不受影响；目录路径（modelId 缺省/空串）刻意不判定。
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Other')).toBe(false)
+    expect(isModelscopeSlotCoolingDown(limits, undefined)).toBe(false)
+    expect(isModelscopeSlotCoolingDown(limits, '')).toBe(false)
+    expect(isModelscopeSlotCoolingDown(undefined, 'Org/Model')).toBe(false)
+  })
+
+  it('★ index.ts 的 modelscope slots 必须真的调用冷却过滤谓词（只写不读会静默失效）', () => {
+    const source = readFileSync(REPO + 'src/index.ts', 'utf8')
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join('\n')
+    const at = code.indexOf('registerModelscopeLlm(')
+    expect(at).toBeGreaterThan(-1)
+    const tail = code.slice(at, at + 4000)
+    const end = tail.indexOf('\n  })')
+    const call = end > 0 ? tail.slice(0, end) : tail
+    expect(call, 'modelscope slots() 没有调用 isModelscopeSlotCoolingDown ⇒ 冷却标记写了也没人读')
+      .toMatch(/isModelscopeSlotCoolingDown\([^)]*entry\.modelRateLimits[^)]*modelId[^)]*\)/)
   })
 })

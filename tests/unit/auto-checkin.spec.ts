@@ -8,6 +8,8 @@ import {
   describeChannel,
   describeRun,
   isAutoCheckinExcluded,
+  isAutoCheckinOptedIn,
+  doubaoCheckinEnabled,
   DEFAULT_AUTO_CHECKIN_TIMES,
   isUnsupportedCheckin,
   latestDueSlotKey,
@@ -92,7 +94,12 @@ function ok(partial: Partial<RpcCreditsClaimAllResponse['summary']> = {}): Badge
   return { ok: true, value: { results: [], summary } }
 }
 
-/** 构造一个「不支持每日签到」的错误信封（`claimAll` 的 cline / raccoon / workbuddy 分支）。 */
+/**
+ * 构造一个「不支持每日签到」的错误信封（`claimAll` 的 cline / raccoon 分支）。
+ *
+ * ⚠️ workbuddy 已从这类渠道里移除（2026-11-15）：国际版**有**签到端点，
+ * 见 `docs/agent-notes/providers-workbuddy-intl-checkin.md`。
+ */
 function unsupported(message = 'Cline 不支持每日签到（其后端没有签到接口）'): BadgeRpcResult<RpcCreditsClaimAllResponse> {
   return { ok: false, error: { code: 'bad-request', message } }
 }
@@ -102,6 +109,8 @@ function makeRunner(options: {
   initial?: Partial<AutoCheckinDoc>
   providers?: string[]
   claim?: AutoCheckinDeps['claim']
+  /** ★ 领取后的余额强刷桩（默认只记账，不起网络）。 */
+  refreshBalances?: AutoCheckinDeps['refreshBalances']
   now?: () => number
   delayMs?: number
 } = {}) {
@@ -109,6 +118,8 @@ function makeRunner(options: {
   const store = memoryStore({ enabled: true, ...options.initial })
   const calls: string[] = []
   const warnings: string[] = []
+  /** ★ `refreshBalances` 的调用记录（渠道 id，按调用顺序）。 */
+  const refreshes: string[] = []
   const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = []
   const deps: AutoCheckinDeps = {
     store: store.store,
@@ -117,6 +128,7 @@ function makeRunner(options: {
       calls.push(provider)
       return ok({ claimed: 1, totalCredit: 100 })
     }),
+    refreshBalances: options.refreshBalances ?? (async (provider) => { refreshes.push(provider) }),
     now: options.now === undefined ? time.now : options.now,
     delayMs: options.delayMs,
     schedule: (fn, ms) => {
@@ -126,8 +138,196 @@ function makeRunner(options: {
     },
     warn: (message) => warnings.push(message),
   }
-  return { runner: createAutoCheckin(deps), store, calls, warnings, scheduled, time }
+  return { runner: createAutoCheckin(deps), store, calls, refreshes, warnings, scheduled, time }
 }
+
+describe('魔搭自动签到开关', () => {
+  it('默认参加全局调度', async () => {
+    const { runner, calls } = makeRunner({ providers: ['modelscope'] })
+    expect(runner.modelscopeEnabled()).toBe(true)
+    await runner.runIfDue()
+    expect(calls).toEqual(['modelscope'])
+  })
+
+  it('独立关闭后仍执行其他渠道，重开后从下个时段恢复', async () => {
+    const { runner, store, calls, time } = makeRunner({ providers: ['buddy', 'modelscope'] })
+    await runner.setModelscopeEnabled(false)
+    expect(sanitizeAutoCheckin(store.current()).modelscopeEnabled).toBe(false)
+    await runner.runIfDue()
+    expect(calls).toEqual(['buddy'])
+    expect(runner.state().enabled).toBe(true)
+
+    await runner.setModelscopeEnabled(true)
+    expect(store.current().modelscopeEnabled).toBeUndefined()
+    time.set(utc8MomentMs('2026-10-02', '21:01'))
+    await runner.runIfDue()
+    expect(calls).toEqual(['buddy', 'buddy', 'modelscope'])
+  })
+})
+
+/**
+ * ZCode 参加自动签到的 **opt-in** 开关（默认关）。
+ *
+ * 与上面魔搭那一组**判据相反**，所以必须单独成组而不是并进去：魔搭是「缺席 = 开」，
+ * ZCode 是「缺席 = 关」。两组锁的其实是同一句话 —— 有代价的渠道只能被用户点出来。
+ *
+ * ⚠️ ZCode 的代价不在「请求数」而在「副作用」：`claim` 会拉起 headful Chromium
+ * 产阿里云 captcha，配额按**设备**限流。故本组除默认值外，还锁「失败后同一个
+ * 时段不再拉第二次浏览器」（否则退避重试会一路烧设备级配额）。
+ */
+describe('ZCode 自动签到（opt-in，默认关）', () => {
+  it('★ 默认不参加调度：其余渠道照常，zcode 一个请求都不发', async () => {
+    const { runner, calls } = makeRunner({ providers: ['buddy', 'zcode'] })
+    expect(runner.zcodeEnabled()).toBe(false)
+    await runner.runIfDue()
+    expect(calls).toEqual(['buddy'])
+    // 跳过不等于失败：总开关仍是开的（否则用户会以为自动签到挂了）
+    expect(runner.state().enabled).toBe(true)
+  })
+
+  it('打开后随全局时段领取；关闭 ⇒ 落盘**删键**（不是落 false）', async () => {
+    const { runner, store, calls } = makeRunner({ providers: ['zcode'] })
+    await runner.setZcodeEnabled(true)
+    expect(store.current().zcodeEnabled).toBe(true)
+    expect(runner.zcodeEnabled()).toBe(true)
+    await runner.runIfDue()
+    expect(calls).toEqual(['zcode'])
+
+    await runner.setZcodeEnabled(false)
+    expect(Object.hasOwn(store.current(), 'zcodeEnabled')).toBe(false)
+    expect(runner.zcodeEnabled()).toBe(false)
+    // 关掉之后同一个时段不再打上游（面板那格回到「需手动签到」）
+    calls.length = 0
+    await runner.runIfDue()
+    expect(calls).toEqual([])
+  })
+
+  /**
+   * ⚠️⚠️ **2026-11-23 改写**（PR #142 把 `doubao` 移出排除表后，原用例的前提没了）。
+   *
+   * 原用例断言「zcode 开关只放行 zcode、不影响**排除表里其余渠道**（doubao）」——
+   * 但 `doubao` 已不在排除表里，**排除表现在只剩下 zcode 自己**，
+   * 「其余渠道」这个样本消失了 ⇒ 原断言既测不到东西也会红。
+   *
+   * ⇒ 改成直接守卫 PR #142 的**新事实**：
+   * ① 排除表**只剩** zcode（doubao 已移出）；
+   * ② zcode 仍默认关、`setZcodeEnabled(true)` 后才会跑（opt-in 语义没被 #142 带歪）。
+   */
+  it('★ 排除表现在只剩 zcode（doubao 已移出）；zcode 仍是 opt-in', async () => {
+    expect(isAutoCheckinExcluded('dycode' as never), '不存在的渠道不该被排除').toBe(false)
+    expect(isAutoCheckinExcluded('doubao'), 'PR #142：doubao 已移出排除表').toBe(false)
+    expect(isAutoCheckinExcluded('zcode'), 'zcode 仍是排除表里唯一的成员（有代价：阿里云 captcha 设备配额）').toBe(true)
+
+    /**
+     * 行为侧只断言**一轮**：未打开 zcode 开关时，doubao 在链里、zcode 不在。
+     *
+     * ⚠️ 不再断言第二轮 —— `runIfDue()` 有**每轮水位线**（今天跑过就不再跑），
+     * 第二轮 `setZcodeEnabled(true)` 之后 `runIfDue()` 会因水位直接返回（实测 `[]`）。
+     * 「打开 zcode 开关后它才进链」由本文件另一条 `★★ 整轮不记账时…` 覆盖。
+     */
+    const { runner, calls } = makeRunner({ providers: ['doubao', 'zcode'] })
+    await runner.runIfDue()
+    expect(calls, 'zcode 默认关（opt-in）；doubao 已在默认链里').toEqual(['doubao'])
+  })
+
+  it('★★ 整轮不记账时，失败的 zcode 仍推进**自己**的水位线 ⇒ 不再拉第二次浏览器', async () => {
+    const calls: string[] = []
+    // 「验证码超时」**不是** `isUnsupportedCheckin` 的两种文案之一 ⇒ 走真实失败分支
+    const failing = async (): Promise<BadgeRpcResult<RpcCreditsClaimAllResponse>> => {
+      calls.push('zcode')
+      return { ok: false, error: { code: 'bad-request', message: '验证码超时' } }
+    }
+    const { runner, store } = makeRunner({ providers: ['zcode'], claim: failing })
+    await runner.setZcodeEnabled(true)
+    await runner.runIfDue()
+    expect(calls).toEqual(['zcode'])
+    // 整轮没有任何渠道证明「今天」⇒ 日级/时段级水位线**照旧不推进**（旧语义保留）
+    expect(store.current().lastSlot).toBe('')
+    // ……但它自己的逐渠道水位线必须已经推进，否则 30 分钟一轮的退避重试会
+    // 把设备级 captcha 配额一路烧穿（一天最多 48 次）。
+    expect(store.current().providerSlots?.zcode).toBe(slotKey('2026-10-02', '09:00'))
+    // 再跑一轮（模拟退避到点）：这一次必须是零请求。
+    calls.length = 0
+    await runner.runIfDue()
+    expect(calls).toEqual([])
+  })
+
+  it('★★★ `ok: true` 但逐 plan 全失败（zcode 的真实失败形态）也必须推进水位线', async () => {
+    /**
+     * 2026-11-21 正向审计 P1：PR 的「有代价渠道失败不在本时段重试」原先只挂在
+     * `throw` 与 `!result.ok` 两条腿，而 **zcode 的真实失败形态是第三条腿** ——
+     * HTTP 成功、`ok: true`，而逐 plan 的 `failed` 里写着 `3007`（captcha 被拒）
+     * 或 `3012`（风控）。
+     *
+     * 此时 `coversToday === 0` ⇒ provider 不进 `proven` ⇒ 被当 `lagging`
+     * **反复补领**。而 zcode 单渠道池没有 3 小时窗口，09:00→21:00 约 33 次退避
+     * ⇒ 每天约 66 次 × 每次一棵 **headful** 浏览器（`--headless` 过不了 captcha）
+     * + 1~2 枚**设备级** captcha（上游 150/小时），3012 还有 30min→24h→停用的冷却。
+     *
+     * 上一条用例（`!ok`）与本条是**同一条不变式的两个入口**，缺任一条都会
+     * 让这个保护只覆盖一半。
+     */
+    const calls: string[] = []
+    const softFail = async (): Promise<BadgeRpcResult<RpcCreditsClaimAllResponse>> => {
+      calls.push('zcode')
+      return {
+        ok: true,
+        value: {
+          summary: {
+            claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 0, failed: 1,
+          },
+        },
+      }
+    }
+    const { runner, store } = makeRunner({ providers: ['zcode'], claim: softFail })
+    await runner.setZcodeEnabled(true)
+    await runner.runIfDue()
+    expect(calls).toEqual(['zcode'])
+    // 逐渠道水位线必须推进（判据是「今天什么都没证明」，不是「报错了」）
+    expect(store.current().providerSlots?.zcode).toBe(slotKey('2026-10-02', '09:00'))
+    // 再跑一轮（模拟退避到点）：必须零请求 —— 修前这里是 ['zcode']（反复补领）
+    calls.length = 0
+    await runner.runIfDue()
+    expect(calls).toEqual([])
+  })
+
+  it('★★ 反向：部分成功时**不压制**（少领比不领更糟）', async () => {
+    /**
+     * 判据必须是「记账口径 `coversToday === 0`」而不是「`summary.failed > 0`」：
+     * 一次调用可能领到 1 个 plan、另有 1 个失败 —— 这时已经证明过今天，
+     * 若按 `failed > 0` 压制，用户会**少领一次**。这条钉住方向。
+     */
+    const partial = async (): Promise<BadgeRpcResult<RpcCreditsClaimAllResponse>> => ({
+      ok: true,
+      value: {
+        summary: {
+          claimed: 1, totalCredit: 100, alreadyClaimed: 0, inactive: 0, failed: 1,
+        },
+      },
+    })
+    const { runner, store } = makeRunner({ providers: ['zcode'], claim: partial })
+    await runner.setZcodeEnabled(true)
+    await runner.runIfDue()
+    /**
+     * 判据看**整轮水位线是否推进**，不看 `providerSlots`：
+     * `providerSlots.zcode` 在「今天已处理」时**本来就会写**（那是正常路径的
+     * 「这条渠道今天处理过了」），拿它区分不了「正常记账」与「失败压制」。
+     *
+     * 两者的区别在 `lastSlot`：失败压制时整轮**不记账** ⇒ `lastSlot` 保持空且
+     * `lastResult` 写「本轮未计入今日，稍后重试」；部分成功时 `coversToday > 0`
+     * ⇒ `proven` ⇒ 整轮记账 ⇒ `lastSlot` 推进。
+     */
+    expect(store.current().lastSlot).not.toBe('')
+  })
+
+  it('isAutoCheckinOptedIn 只认显式 `true`（脏数据不放行）', () => {
+    expect(isAutoCheckinOptedIn('zcode', { zcodeEnabled: true })).toBe(true)
+    expect(isAutoCheckinOptedIn('zcode', {})).toBe(false)
+    // 别的渠道没有这一格
+    expect(isAutoCheckinOptedIn('doubao', { zcodeEnabled: true })).toBe(false)
+    expect(isAutoCheckinOptedIn('buddy', { zcodeEnabled: true })).toBe(false)
+  })
+})
 
 describe('自动签到：日界与配置', () => {
   it('日界按 UTC+8 算（跨 16:00Z 才换日）', () => {
@@ -258,15 +458,15 @@ describe('自动签到：执行判据', () => {
       claim: async (provider) => {
         calls.push(provider)
         if (provider === 'cline' || provider === 'raccoon') return unsupported()
-        if (provider === 'workbuddy') return unsupported('WorkBuddy 国际版不支持每日签到（其后端没有签到接口）')
         return ok({ alreadyClaimed: 1 })
       },
     })
     await runner.runIfDue()
     const state = runner.state()
     expect(calls).toHaveLength(5)
-    // 跳过 3 个、正常 2 个；摘要里明说跳过的数量，且不出现「失败」
-    expect(state.lastResult).toContain('3 个渠道不支持签到')
+    // 跳过 2 个（cline / raccoon）、正常 3 个（含 workbuddy，2026-11-15 起它可签）；
+    // 摘要里明说跳过的数量，且不出现「失败」
+    expect(state.lastResult).toContain('2 个渠道不支持签到')
     expect(state.lastResult).not.toContain('失败')
     expect(warnings.some((w) => w.includes('不支持每日签到'))).toBe(false)
   })
@@ -695,13 +895,14 @@ describe('自动签到：排除「签到有代价」的渠道', () => {
       .filter((d) => d.autoCheckinExcluded === true)
       .map((d) => d.id)
       .sort()
-    // ⚠️ 2026-11-03 加 doubao（签到要带 a_bogus 签名，需起浏览器 ⇒ 与 zcode 同型排除）。
+    // ⚠️ 2026-11-22：doubao 已移出排除表（签到只起一次 headless 浏览器，代价可接受）。
+    //    zcode 仍留（阿里云 captcha 按设备限流，属第三方配额消耗）。
     expect(
       excluded,
       '排除表与 registry 漂移：多出 = 有家被误排除（用户会失去自动签到），'
       + '少出 = 有家「签到有代价」却没被排除（每次启动都会拉起 headful 浏览器）',
-    ).toEqual(['doubao', 'zcode'])
-    // ⚠️ 写死 `['doubao', 'zcode']` 是**有意**的：新增同样要起浏览器/产 captcha 的家时，
+    ).toEqual(['zcode'])
+    // ⚠️ 写死 `['zcode']` 是**有意**的：新增同样要产第三方 captcha 的家时，
     //    这条会先红，逼作者复核「它是不是也该进排除表」（而不是静默漏掉）。
   })
 })
@@ -1445,5 +1646,275 @@ describe('★★ 自动签到：时段记账与逐渠道补领', () => {
     expect(store.current().pendingSlot).toBe('')
     expect(store.current().lastSlot).toBe(slotKey('2026-10-18', '09:00'))
     expect(store.current().lastResult).toContain('放弃补领')
+  })
+})
+
+/**
+ * ⚠️⚠️ **魔搭独立开关（PR #83）的存储语义。**
+ *
+ * 本仓的红线是「缺席 = 开」（`enabled !== false` 惯例），而魔搭这一格**必须**
+ * 用同一个惯例 —— 否则升级后所有既有用户会被静默关掉（而 PR 的卖点正是
+ * 「默认参加全局调度」）。
+ *
+ * 反过来，只有**用户真的点过「关」**才允许落盘 `modelscopeEnabled: false`；
+ * `'false'`（字符串）/ `0` / `null` 这些「不是用户点出来的值」必须当**开**处理
+ * —— 与 `enabled` 那格的注释逐字同源。
+ *
+ * ⚠️ 未覆盖（已在 `reports/pr83-audit.md` 如实登记）：调度器的 skip 分支
+ * （`doc.modelscopeEnabled === false ⇒ continue`）与 RPC `modelscope.autoCheckin`
+ * 的 get/set 接线 —— 前者需要完整 runner 夹具、后者需要 RPC 栈，本轮未补。
+ */
+describe('魔搭独立开关（PR #83）的 sanitize 语义', () => {
+  it('★ 缺席 ⇒ 不落键（= 走「默认开」）', () => {
+    expect(Object.hasOwn(sanitizeAutoCheckin({}), 'modelscopeEnabled')).toBe(false)
+  })
+
+  it('★★★ 用户点了「关」⇒ 必须落 false', () => {
+    expect(sanitizeAutoCheckin({ modelscopeEnabled: false }).modelscopeEnabled).toBe(false)
+  })
+
+  it('★★ 非 false 的一切值都当「开」（不落键）—— 与 `enabled` 那格同源', () => {
+    for (const raw of [true, 'false', 0, null, undefined, 1, '']) {
+      const doc = sanitizeAutoCheckin({ modelscopeEnabled: raw })
+      expect(Object.hasOwn(doc, 'modelscopeEnabled'), `raw=${String(raw)} 不该落键`).toBe(false)
+    }
+  })
+})
+
+/**
+ * ⚠️⚠️ **ZCode opt-in 的存储语义 —— 与上面那组逐字相反。**
+ *
+ * 上一组的红线是「缺席 = 开」，这一组的红线是「缺席 = **关**」。两条红线共同的
+ * 上游约束是「只有用户真的点过才算数」，但默认值方向相反，于是落盘形态也必须相反：
+ * 魔搭是「关才落 `false`」，ZCode 是「**开才落 `true`**」。
+ *
+ * 为什么值得单独一组：把判据写成 `!== false`（照抄上一组）会让一次 `git revert`
+ * 或一次脏数据把「用户没同意」变成「宿主每天替他起浏览器」，而这条链的代价按
+ * **设备**限流，面板上又没有痕迹。`'true'` / `1` 这些不是用户点出来的值必须当关。
+ */
+describe('ZCode opt-in 的 sanitize 语义', () => {
+  it('★ 缺席 ⇒ 不落键（= 走「默认关」）', () => {
+    expect(Object.hasOwn(sanitizeAutoCheckin({}), 'zcodeEnabled')).toBe(false)
+    expect(sanitizeAutoCheckin({}).zcodeEnabled).toBeUndefined()
+  })
+
+  it('★★★ 用户点了「开」⇒ 必须落 true', () => {
+    expect(sanitizeAutoCheckin({ zcodeEnabled: true }).zcodeEnabled).toBe(true)
+  })
+
+  it('★★ 非 true 的一切值都当「关」（不落键）—— 与 `modelscopeEnabled` 那组相反', () => {
+    for (const raw of [false, 'true', 0, 1, null, undefined, '']) {
+      const doc = sanitizeAutoCheckin({ zcodeEnabled: raw })
+      expect(Object.hasOwn(doc, 'zcodeEnabled'), `raw=${String(raw)} 不该落键`).toBe(false)
+    }
+  })
+
+  it('★ 往返：`true` 落盘后重新读出仍是 true（否则开关活不过一次重启）', () => {
+    expect(sanitizeAutoCheckin(sanitizeAutoCheckin({ zcodeEnabled: true })).zcodeEnabled).toBe(true)
+  })
+
+  it('★ 与 `modelscopeEnabled` 互不干扰（两格判据不同方向，不能互相覆盖）', () => {
+    const doc = sanitizeAutoCheckin({ modelscopeEnabled: false, zcodeEnabled: true })
+    expect(doc.modelscopeEnabled).toBe(false)
+    expect(doc.zcodeEnabled).toBe(true)
+  })
+})
+
+describe('豆包自动签到开关（2026-11-22 用户需求）', () => {
+  it('doubaoCheckinEnabled：缺席跟随 registry，有值以用户表态为准（三态）', () => {
+    // 缺席 ⇒ 与 registry 的默认口径一致（默认口径随另一条改动而变，故这里比着算）
+    expect(doubaoCheckinEnabled({})).toBe(isAutoCheckinExcluded('doubao') === false)
+    expect(doubaoCheckinEnabled({ doubaoEnabled: true })).toBe(true)
+    expect(doubaoCheckinEnabled({ doubaoEnabled: false })).toBe(false)
+  })
+
+  it('用户关掉豆包 ⇒ 一次 claim 都不发，文案是「自动签到已关闭」', async () => {
+    const { runner, calls, store } = makeRunner({
+      providers: ['doubao', 'buddy'],
+      initial: { doubaoEnabled: false },
+    })
+    await runner.runIfDue()
+    // ⚠️ 判据是「没打上游」：豆包签到的代价是起一次浏览器，多余调用比多一条
+    //    状态文字贵得多。
+    expect(calls).toEqual(['buddy'])
+    expect(store.current().channels.find((entry) => entry.provider === 'doubao')?.text)
+      .toBe('自动签到已关闭')
+    // 而且它不该拖住整轮水位线（进 unretryable）
+    expect(store.current().pendingSlot).toBe('')
+  })
+
+  it('用户打开豆包 ⇒ 即使 registry 把它登记成「有代价」也要真的 claim', async () => {
+    const { runner, calls, store } = makeRunner({
+      providers: ['doubao', 'buddy'],
+      initial: { doubaoEnabled: true },
+    })
+    await runner.runIfDue()
+    // 只在 registry 仍把它排除时才有判别力（默认纳入后这条恒真，不算白测：
+    // 它守的是「用户开关不能反过来把默认参加的家挡掉」）。
+    expect(calls).toContain('doubao')
+    expect(store.current().channels.find((entry) => entry.provider === 'doubao')?.text)
+      .not.toBe('需手动签到')
+  })
+
+  it('setDoubaoEnabled 两个方向都落盘（三态：删键等于抹掉用户表态）', async () => {
+    const { runner, store } = makeRunner()
+    expect(runner.doubaoEnabled()).toBe(isAutoCheckinExcluded('doubao') === false)
+    await runner.setDoubaoEnabled(false)
+    expect(store.current().doubaoEnabled).toBe(false)
+    expect(runner.doubaoEnabled()).toBe(false)
+    expect(runner.state().doubaoCheckinEnabled).toBe(false)
+    await runner.setDoubaoEnabled(true)
+    expect(store.current().doubaoEnabled).toBe(true)
+    expect(runner.doubaoEnabled()).toBe(true)
+    expect(runner.state().doubaoCheckinEnabled).toBe(true)
+  })
+
+  it('sanitize：true / false 都保留，脏值一律丢弃（= 跟随 registry）', () => {
+    expect(sanitizeAutoCheckin({ doubaoEnabled: false }).doubaoEnabled).toBe(false)
+    expect(sanitizeAutoCheckin({ doubaoEnabled: true }).doubaoEnabled).toBe(true)
+    expect(Object.hasOwn(sanitizeAutoCheckin({}), 'doubaoEnabled')).toBe(false)
+    for (const raw of ['false', 'true', 0, 1, null]) {
+      expect(Object.hasOwn(sanitizeAutoCheckin({ doubaoEnabled: raw }), 'doubaoEnabled'),
+        `raw=${String(raw)} 不该落键`).toBe(false)
+    }
+    // 往返：落盘后重新读出仍是同一个值（否则开关活不过一次重启）
+    expect(sanitizeAutoCheckin(sanitizeAutoCheckin({ doubaoEnabled: false })).doubaoEnabled).toBe(false)
+  })
+})
+
+/**
+ * ★★★ **「有代价」与「默认进链」必须解耦**（PR #142 的真实缺陷，2026-11-23 主理修复）。
+ *
+ * ## 缺陷
+ *
+ * 原先 `costly = isAutoCheckinExcluded(provider)` —— 一个字段承重两个**方向相反**的语义：
+ * 「默认进不进链」与「失败要不要重试」。PR #142 为了让豆包默认进链把它置 `false`，
+ * 顺手把「失败不重试」也关掉了 ⇒ 一次失败、甚至一次 **`inactive`**
+ *（「今天没活动」这种**正常态**）之后，下一轮又 claim ⇒ 又起 N 个浏览器。
+ * 纯豆包池 30 分钟封顶 ⇒ N=10 时最多 **480 次/天**（同一路径下 zcode 是零请求）。
+ *
+ * ## 用例要守的行为
+ *
+ * 豆包**一次 `inactive`** 之后，**推进一个时段再跑**，**不得**再次 `claim`
+ *（`inactive` 不是失败，但它已经付过一次起浏览器的代价）。
+ *
+ * ⚠️ 必须推进时间：`runIfDue()` 有 30 分钟时段闸门，不推进的话第二轮
+ * 会因时段没到直接返回 ⇒ 用例**恒真**、测不到任何东西（本仓踩过这种假绿）。
+ */
+describe('有代价渠道（豆包）：一次 inactive 后不得在本日重试', () => {
+  it('★★★ 起浏览器跑过一次（inactive）⇒ 推进 31 分钟后仍不再 claim', async () => {
+    let now = NOON_UTC8
+    const calls: string[] = []
+    const { runner } = makeRunner({
+      providers: ['doubao'],
+      now: () => now,
+      claim: async () => {
+        calls.push('doubao')
+        return {
+          ok: true,
+          value: { summary: { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 1, failed: 0 } },
+        }
+      },
+    })
+    await runner.runIfDue()
+    expect(calls, '第一轮应当真的跑一次').toEqual(['doubao'])
+
+    now += 31 * 60 * 1000   // 推进 31 分钟 ⇒ 跨过一个时段
+    await runner.runIfDue()
+    expect(
+      calls,
+      '豆包一次尝试 = 一棵 headless Chromium（失败地板 30.1s）⇒ 本日不得因子句「今天没活动」再起一次',
+    ).toEqual(['doubao'])
+  })
+
+  it('★★★ 对照：普通渠道（无代价）失败后应当**照常重试**（别把判据改过头）', async () => {
+    let now = NOON_UTC8
+    const calls: string[] = []
+    const { runner } = makeRunner({
+      providers: ['buddy'],
+      now: () => now,
+      claim: async () => {
+        calls.push('buddy')
+        return { ok: false, error: { code: 'bad-request', message: '上游抖动' } }
+      },
+    })
+    await runner.runIfDue()
+    now += 31 * 60 * 1000
+    await runner.runIfDue()
+    expect(calls.length, '普通渠道不该被这条判据连坐').toBeGreaterThan(1)
+  })
+})
+
+/**
+ * ★★ **自动签到领到新积分后必须强刷余额缓存**
+ *（2026-12-12 独立对抗审计 P2，issue #241 的**另一半**）。
+ *
+ * ## 缺陷
+ *
+ * `src/auto-checkin.ts` 原先**零处**涉及余额缓存：自动签到领到了积分，面板仍显示
+ * 旧值，直到 TTL（120 秒）过期或手动点「刷新积分」。PR #242 只修了**手动**
+ * 一键签到那条路，自动签到这条完全没接 —— 而 issue #241 报的正是「签到后余额不刷新」。
+ *
+ * ## 落点（为什么不需要给客户端发信号）
+ *
+ * 自动签到是**宿主侧**执行体，余额缓存也在同一进程 ⇒ 装配层直接调同一个
+ * `credits.balances` 端点 + 同样的 `{ force: true, afterMutation: true }` 载荷
+ * （见 `src/jet-hub-rpc.ts` 的 `refreshBalances` 接线）。本组锁执行体这一侧：
+ * **只有真领到的渠道**才触发，且**绝不**因为余额刷新失败/卡住而影响签到结果。
+ */
+describe('★★ 自动签到后强刷余额（issue #241 的另一半）', () => {
+  const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  it('★ 有新增领取（claimed > 0）⇒ 逐渠道触发一次强刷', async () => {
+    const { runner, refreshes, calls } = makeRunner({ providers: ['buddy', 'qoder'] })
+    await runner.runIfDue()
+    expect(calls, '先完成领取').toEqual(['buddy', 'qoder'])
+    expect(refreshes, '★ 每个真领到的渠道都要强刷一次').toEqual(['buddy', 'qoder'])
+  })
+
+  it('★ 今日已领（claimed === 0）⇒ 一次强刷都不发（与手动路径同判据）', async () => {
+    const { runner, refreshes, calls } = makeRunner({
+      providers: ['buddy'],
+      claim: async (provider) => { calls.push(provider); return ok({ claimed: 0, alreadyClaimed: 1 }) },
+    })
+    await runner.runIfDue()
+    expect(calls).toEqual(['buddy'])
+    expect(refreshes, '★ 余额没变，交给 TTL 兜底').toEqual([])
+  })
+
+  it('★ 只对「有新领取」的渠道刷：混合结果时逐个判，不看整轮合计', async () => {
+    const { runner, refreshes } = makeRunner({
+      providers: ['buddy', 'qoder'],
+      claim: async (provider) => provider === 'buddy'
+        ? ok({ claimed: 2, totalCredit: 200 })
+        : ok({ claimed: 0, alreadyClaimed: 1 }),
+    })
+    await runner.runIfDue()
+    expect(refreshes).toEqual(['buddy'])
+  })
+
+  it('★★ 强刷抛错不得影响签到结果与水位线（fire-and-forget）', async () => {
+    const { runner, store, warnings } = makeRunner({
+      providers: ['buddy'],
+      refreshBalances: async () => { throw new Error('余额接口 503') },
+    })
+    await runner.runIfDue()
+    await flushAsync()
+    // 签到照常记账：这是**写操作**的结果，不能被一次只读刷新拖累。
+    expect(store.current().lastSlot).not.toBe('')
+    expect(runner.state().ranToday).toBe(true)
+    expect(runner.state().lastResult).toContain('领取成功')
+    expect(warnings.join('\n'), '失败要留痕，不能静默').toContain('余额接口 503')
+  })
+
+  it('★★ 强刷永不返回也不得卡住本轮（水位线照常推进）', async () => {
+    const { runner, store } = makeRunner({
+      providers: ['buddy'],
+      refreshBalances: () => new Promise<never>(() => {}),
+    })
+    // ⚠️ 若实现改回 `await deps.refreshBalances(...)`，这一句会挂到用例超时。
+    await runner.runIfDue()
+    expect(store.current().lastSlot).not.toBe('')
+    expect(runner.state().lastResult).toContain('领取成功')
   })
 })

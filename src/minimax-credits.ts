@@ -4,10 +4,17 @@
  * ## 端点（asar UI chunk 直读，实测通过）
  *
  * ```
- * GET  {host}/minimax-cloud/api/v1/signin/status?timezone_id=<IANA>
- * POST {host}/minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>   body {}
+ * GET  {host}/minimax-cloud/api/v1/signin/status?timezone_id=<IANA>&<官方设备参数…>
+ * POST {host}/minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>&<官方设备参数…>   body {}
  * GET  {host}/minimax-cloud/api/v1/credit/details
  * ```
+ *
+ * ## ⚠️ 签到两个端点必须带官方客户端签名（2026-12-16）
+ *
+ * 裸 `Authorization: Bearer` 请求在 2026-12-16 起会被上游「假成功」：HTTP 200 +
+ * `claim_result: 1` + `points: 400`，但积分不落账、`signin/status` 仍可领。
+ * 必须用 `minimax-signin.ts` 的官方形态（完整设备参数 + `yy` / `x-timestamp` /
+ * `x-signature` + `User-Agent: MiniMaxCode`）。详见 `src/minimax-signin.ts` 文件头。
  *
  * ## ⚠️ 四个必须记住的点
  *
@@ -31,7 +38,9 @@ import {
   type MinimaxProduct,
 } from './minimax-product.js'
 import { describeMinimaxGeoRoute, minimaxFetch, minimaxHeadersFor, type MinimaxCredential } from './minimax.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
+import { buildMinimaxSignedSigninRequest, MINIMAX_CHECKIN_UNAVAILABLE_CODE } from './minimax-signin.js'
 
 /** 单日状态（asar `SigninDayStatus`）。 */
 export const MINIMAX_SIGNIN_STATUS = Object.freeze({
@@ -267,6 +276,45 @@ function unwrapEnvelopeData(payload: Record<string, unknown>): Record<string, un
 }
 
 /**
+ * 若该 URL 是签到端点，返回官方签名形态的请求；其余端点（`credit/details` 等）
+ * 返回 `not-signin`，保持原来的 Bearer 请求逐字节不变。
+ *
+ * ⚠️ **签到端点构造失败必须 fail-closed**（2026-12-17 审计跟进）：不能像初版那样
+ * `catch { return undefined }` 静默退回裸 Bearer —— 那正是本 PR 要消灭的「假成功」
+ * 形态（HTTP 200 + `claim_result: 1` 但积分不落账）。失败时返回可操作的错误文案。
+ */
+type SignedSigninLookup =
+  | { kind: 'not-signin' }
+  | { kind: 'signed'; url: string; headers: Headers }
+  | { kind: 'error'; message: string }
+
+function signedSigninRequestFor(
+  url: string,
+  credential: MinimaxCredential,
+  init: { method: string; body?: string },
+  product: MinimaxProduct,
+): SignedSigninLookup {
+  let pathName: string
+  try {
+    pathName = new URL(url).pathname
+  } catch {
+    return { kind: 'not-signin' }
+  }
+  if (pathName !== MINIMAX_SIGNIN_STATUS_PATH && pathName !== MINIMAX_SIGNIN_CLAIM_PATH) {
+    return { kind: 'not-signin' }
+  }
+  try {
+    const signed = buildMinimaxSignedSigninRequest(product, credential, pathName, init.method, init.body)
+    return { kind: 'signed', url: signed.url, headers: signed.headers }
+  } catch (error) {
+    return {
+      kind: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+/**
  * 发一次请求并拆信封。
  *
  * ⚠️ **业务码在 `base_resp.status_code`**，且 `invalid timezone_id` 也是 HTTP 200
@@ -283,6 +331,15 @@ async function requestEnvelope(
   xff: string | undefined,
 ): Promise<EnvelopeResult> {
   try {
+    // ⚠️ 签到两个端点必须发官方客户端签名形态（2026-12-16 实测：裸请求假成功、
+    // 积分不落账）。其余端点 `signedSigninRequestFor` 返回 `not-signin`，行为不变；
+    // 签到端点构造失败返回 `error`，走 fail-closed（绝不退回裸 Bearer）。
+    const signedSignin = signedSigninRequestFor(url, credential, init, product)
+    if (signedSignin.kind === 'error') {
+      // ⚠️ fail-closed：绝不静默退回裸 Bearer（那会被上游「假成功」骗过）。
+      return { ok: false, code: -1, message: signedSignin.message }
+    }
+    const requestUrl = signedSignin.kind === 'signed' ? signedSignin.url : url
     // ⚠️ 必须传**真正的 `Headers` 实例**，不能 `{...headers}` 摊平成普通对象 ——
     // 后者会被 fetch 正常接受（看不出问题），但调用方拿到的 `.headers` 不再有
     // `.get()`，任何「断言某个头没被误设」的检查都会崩（写用例时实测到了）。
@@ -293,7 +350,17 @@ async function requestEnvelope(
       // ⚠️ 走 `minimaxHeadersFor`：国际站会附上用户设置的 `X-Forwarded-For`
       //（绕开 Akamai 按出口 IP 的地理分流，见 `src/minimax.ts` 的 `withMinimaxXff`）。
       const headers = minimaxHeadersFor(credential, xff, product.id)
-      if (init.body !== undefined) headers.set('Content-Type', 'application/json')
+      if (signedSignin.kind === 'signed') {
+        // 官方签名头：yy / x-timestamp / x-signature / User-Agent: MiniMaxCode。
+        // Authorization 与 Accept 已由 minimaxHeadersFor 设置，这里只补官方头；
+        // 国际站的 X-Forwarded-For 仍保留。
+        for (const name of ['Accept', 'Content-Type', 'User-Agent', 'yy', 'x-timestamp', 'x-signature']) {
+          const value = signedSignin.headers.get(name)
+          if (value !== null) headers.set(name, value)
+        }
+      } else if (init.body !== undefined) {
+        headers.set('Content-Type', 'application/json')
+      }
       return {
         method: init.method,
         headers,
@@ -318,7 +385,7 @@ async function requestEnvelope(
      * 「凭据失效」逐字同形，事后无法区分）。
      */
     let geoRouted = false
-    const response = await minimaxFetch(url, buildInit, {
+    const response = await minimaxFetch(requestUrl, buildInit, {
       fetcher,
       onGeoRoute: () => { geoRouted = true },
     })
@@ -419,6 +486,17 @@ async function requestEnvelope(
       : {}
     const statusCode = finiteNumber(baseResp.status_code)
     const statusMsg = typeof baseResp.status_msg === 'string' ? baseResp.status_msg : ''
+    if (statusCode === MINIMAX_CHECKIN_UNAVAILABLE_CODE) {
+      // 上游对该账号不开放每日签到积分领取（HTTP 200 + 业务码 1406010471）。
+      // 2026-12-16 实测：国际版账号 9m8y1 的 signin/status 与 signin/claim 无论
+      // 插件请求还是官方 CLI 0.8.8 签名形态都返回该码，而同账号 credit/details 正常。
+      // 这是上游账号资格限制，不是凭据失效、代理或插件故障；仍按失败返回，只把原因讲清楚。
+      return {
+        ok: false,
+        code: statusCode,
+        message: `上游未对该账号开放每日签到积分（${statusCode}）：${statusMsg || 'Daily check-in Credits are currently unavailable for this account.'}`,
+      }
+    }
     if (statusCode !== undefined && statusCode !== 0) {
       return { ok: false, code: statusCode, message: statusMsg || `业务错误 ${statusCode}` }
     }
@@ -488,7 +566,7 @@ function withTimezone(
  */
 export async function fetchMinimaxSigninStatus(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<CheckinStatus | null> {
@@ -515,7 +593,7 @@ export async function fetchMinimaxSigninStatus(
  */
 export async function fetchMinimaxSigninStatusDetailed(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<{ status: CheckinStatus | null; error?: string }> {
@@ -524,7 +602,8 @@ export async function fetchMinimaxSigninStatusDetailed(
     MINIMAX_SIGNIN_STATUS_PATH,
     resolveMinimaxTimezoneId(),
   )
-  const result = await requestEnvelope(url, credential, { method: 'GET' }, fetcher, product, xff)
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  const result = await requestEnvelope(url, credential, { method: 'GET' }, effectiveFetcher, product, xff)
   if (!result.ok) return { status: null, error: result.message }
   const panel = parseMinimaxSigninPanel(unwrapEnvelopeData(result.payload))
   if (panel === undefined) {
@@ -543,7 +622,7 @@ export async function fetchMinimaxSigninStatusDetailed(
  */
 export async function claimMinimaxDailyCheckin(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<ClaimOutcome> {
@@ -552,7 +631,8 @@ export async function claimMinimaxDailyCheckin(
     MINIMAX_SIGNIN_CLAIM_PATH,
     resolveMinimaxTimezoneId(),
   )
-  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, fetcher, product, xff)
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, effectiveFetcher, product, xff)
   if (!result.ok) {
     return { kind: 'failed', code: result.code, message: result.message }
   }
@@ -638,7 +718,7 @@ export async function claimMinimaxDailyCheckin(
  */
 export async function fetchMinimaxCreditBalance(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<CreditBalance | null> {
@@ -656,12 +736,81 @@ export async function fetchMinimaxCreditBalance(
  */
 export async function fetchMinimaxCreditBalanceDetailed(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<{ balance: CreditBalance | null; error?: string }> {
-  const url = `${product.apiHost}${MINIMAX_CREDIT_DETAILS_PATH}`
-  const result = await requestEnvelope(url, credential, { method: 'GET' }, fetcher, product, xff)
+  /**
+   * ★★★ **必须带 `page_size`**（issue #141，2026-11-23 用户报障）。
+   *
+   * ## 缺陷
+   *
+   * 该端点**默认只返回最近 20 个积分包**，而本函数把可见包的 `remaining_amount`
+   * 求和当余额 ⇒ **被挤出 20 条窗口的包，其剩余额度从界面上消失**。
+   *
+   * 用户每天签到新增一个包（400 / 1000 分），**最老的一个被挤出窗口** ⇒
+   * 当被挤出的包余额接近新增包金额时，**界面总额彻底不动** ——
+   * 这就是「明明显示签到成功、积分却不涨」的直接原因，且**误差随天数单调扩大**。
+   *
+   * ## 实测证据（issue #141 作者，真实账号，2026-11-22）
+   *
+   * `minimaxintl`，`total_count = 23`：
+   *
+   * | 请求 | `details` 条数 | Σ `remaining_amount` |
+   * |---|---|---|
+   * | 默认（无参数）| 20 | **11600.00** |
+   * | `?page_size=50` | 23 | **12781.43** |
+   *
+   * 差额 1181.43 分来自被截断的 3 个包（400 + 400 + 381.43）。
+   * `minimax`（国内站）一侧同为 24 条、默认只回 20 条。
+   *
+   * ## 为什么取 1000
+   *
+   * ## ⚠️ 为什么是 **100** 而不是 1000（GitHub issue #162，2026-11-25 用户报障）
+   *
+   * `d12448ae`（#141 的修复）取的是 **1000**，理由是「每天一个包 ⇒ 1000 天 ≈ 2.7 年
+   * 长期用户也不撞第二次截断」。**这个论证是错的**：
+   *
+   * - 该积分包有**有效期**，实测 **29.07–30.00 天**（15 个不同取值）；
+   * - **服务端只回未过期的包**（本函数下方注释已写）；
+   * - ⇒ **活包数量天然被封在 30 个上下**，与「用户用了多久」无关。
+   *
+   * ⇒ **100 相对活包数有 3 倍以上余量，1000 换不来任何额外能力**，
+   *   只换来一次确定的 **400**：
+   *
+   * | `page_size` | 结果 |
+   * |---|---|
+   * | `50` | 200（作者真机实测 23/24 条）|
+   * | **`100`** | **200，全量** |
+   * | `1000` | **400** |
+   *
+   * ⚠️ **`1000` 从未实测过** —— 原注释（本段之前）自己就写着这句话，
+   *   而我却还是用了它。这是本次报障的直接原因。
+   *   **往上调在这条端点上恰好是反直觉的：调大只会让整次余额查询失败。**
+   *
+   * 残余风险（若上游哪天活包真超过 100）：`total_count` 是自检点，
+   * 见下方注释；根治要循环分页（`page` 参数**未实测**，猜错会死循环，不猜）。
+   */
+  const bareUrl = `${product.apiHost}${MINIMAX_CREDIT_DETAILS_PATH}`
+  const sizedUrl = `${bareUrl}?page_size=100`
+  /**
+   * ⚠️⚠️ **带 `page_size` 失败必须回退到不带参数**（2026-11-23 对抗审计 P1-3）。
+   *
+   * 这一点很重要，因为**如果只加参数、不加回退，修复可能比原缺陷更糟**：
+   *
+   * - 作者真机只验证过 `page_size=50`，**`1000` 从未实测**；
+   * - 若上游校验上限并回 **4xx** ⇒ 本函数返回 `{ balance: null, error }`
+   *   ⇒ 折算层判 `UNUSABLE` ⇒ **minimax 从聚合轮换里静默消失**
+   *   —— 用户丢的是「整家渠道」，而不是「少算几百分」。
+   *
+   * ⇒ 先按大窗口取；**失败才退**回裸请求（拿到 20 条 = 旧行为，至少能用）。
+   *    这样最坏情况退化成修复前的样子，不会比修复前更差。
+   */
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  let result = await requestEnvelope(sizedUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
+  if (!result.ok) {
+    result = await requestEnvelope(bareUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
+  }
   if (!result.ok) return { balance: null, error: result.message }
   // ⚠️ 余额响应是**平铺**的（`details` / `total_count` 与 `base_resp` 同级，
   // 无 `data`）；`unwrapEnvelopeData` 对这种形状会原样返回顶层。
@@ -672,6 +821,20 @@ export async function fetchMinimaxCreditBalanceDetailed(
   if (details === undefined && finiteNumber(data.total_count) === undefined) {
     return { balance: null, error: '余额响应形状不符合预期（服务端可能改版）' }
   }
+  /**
+   * ⚠️ **`total_count` 是记录总数、不是余额**（`fetchMinimaxCreditBalance` 已踩过这个坑）。
+   * 但它恰好是**截断的自检点**：`details.length < total_count` 说明这次仍被截断。
+   *
+   * 本轮**刻意不动返回值**（余额仍是有意义的，弹错会让一次上游改版把整块变红），
+   * 只把它写进注释并登记为残余风险 —— 若哪天真的超过 `page_size=100`，
+   * 这里就是复发点，届时改用循环分页（`page` 参数未实测，猜错会死循环）。
+   *
+   * ⚠️ **已知残留（issue #162 提出）**：带参数失败回退到裸请求时**静默**——
+   *   用户只会看到「余额少算了」而不知道退化了。当前不改返回值（契约风险），
+   *   但**活包天然 ≤30**（29.07–30.00 天有效期），100 有 3 倍余量，
+   *   所以这条残留的现实触发概率很低。若将来 `total_count` 真的超过 `details.length`，
+   *   那说明活包数变了，此时才值得动返回值（加一个 `truncated` 标记）。
+   */
   // ⚠️ 余额 = 各包 `remaining_amount` 之和；缺失 `details` ⇒ 0（真的为 0）。
   let total = 0
   const packages: CreditPackage[] = []

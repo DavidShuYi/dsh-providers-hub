@@ -36,6 +36,7 @@ import {
   type TraeRemoteModel,
 } from './trae.js'
 import { jwtExpiresAtMs } from './buddy.js'
+import { isCatalogFreshFor } from './model-catalog.js'
 import { TRAE, type TraeProduct } from './trae-product.js'
 import {
   buildTraeLoginURL,
@@ -53,6 +54,7 @@ import {
   syncAccountExpiry,
   type ExpiryAccessors,
 } from './expiry-sync.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * TRAE 凭据 → 账号池有效期所需的提取器（`refreshAll` 与按需续期共用一份）。
@@ -184,7 +186,7 @@ export class TraeAuth extends Service {
 
   constructor(ctx: Context, private readonly options: TraeAuthOptions = {}) {
     const product = options.product ?? TRAE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = this.product.defaultCredentialRef
   }
@@ -509,7 +511,7 @@ export class TraeAuth extends Service {
    * > 用 trae provider 登录后用户名字显示无法区分各个用户，有其他名字昵称或者
    * > 手机尾号之类的信息可以区分吗？
    *
-   * 服务端的 `ScreenName` 是**按 uid 自动生成的默认名**（`用户26815487395`
+   * 服务端的 `ScreenName` 是**按 uid 自动生成的默认名**（`用户00000000000`
    * 这种），四个账号形态完全一致，一屏列出来认不出谁是谁。
    * `GetUserInfo` 会下发 `NonPlainTextMobile`（脱敏手机号），实测可区分。
    *
@@ -659,7 +661,7 @@ export class TraeAuth extends Service {
     // 命中缓存直接返回（**含空结果**）—— 见 `modelsCache` 的字段注释：
     // 适配器不缓存空结果，没有这一层就会在未登录时反复发真实请求。
     const cached = this.modelsCache
-    if (cached !== undefined && Date.now() - cached.at < TraeAuth.MODELS_CACHE_TTL_MS) {
+    if (cached !== undefined && isCatalogFreshFor(this.product.id, cached.at, Date.now(), TraeAuth.MODELS_CACHE_TTL_MS)) {
       return cached.models
     }
     const models = await this.fetchModelsUncached(pool)
@@ -680,6 +682,11 @@ export class TraeAuth extends Service {
       credential = parseCredential(resolved.value)
       if (credential === undefined) return []
     }
+    return this.fetchAccountModels(credential)
+  }
+
+  /** 按账号读取，不能复用另一个账号的目录或权益缓存。 */
+  async fetchAccountModels(credential: TraeCredential, fetcher: typeof fetch = this.fetchImpl): Promise<TraeRemoteModel[]> {
     if (credential.access_token.length === 0) return []
 
     try {
@@ -708,7 +715,7 @@ export class TraeAuth extends Service {
         show_custom_model: true,
       }
       const url = `${this.product.agentHost}${TRAE_BATCH_MODELS_PATH}`
-      const response = await this.fetchImpl(url, {
+      const response = await fetcher(url, {
         method: 'POST',
         headers: traeSOLOHeaders(credential, this.product, false),
         body: JSON.stringify(bodyObj),

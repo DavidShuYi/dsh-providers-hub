@@ -60,7 +60,9 @@ describe('适配器必须把 sessionId 透传给 resolveCredential', () => {
       it('★ 类型签名含第二参 `sessionId`', () => {
         const source = read(file)
         expect(source).toMatch(
-          /resolveCredential\??:\s*\(\s*modelId\?\s*:\s*string\s*,\s*sessionId\?\s*:\s*string\s*\)/,
+          // 第三参（可选，如 lobsterai 的 `selection?: { accountId?: string }`）
+          // 是合法扩展：`[^)]*` 容忍它，但第二参 `sessionId` 仍然必须存在。
+          /resolveCredential\??:\s*\(\s*modelId\?\s*:\s*string\s*,\s*sessionId\?\s*:\s*string[^)]*\)/,
         )
       })
 
@@ -78,6 +80,15 @@ describe('适配器必须把 sessionId 透传给 resolveCredential', () => {
   }
 })
 
+describe('lobsterai：选择回调的第三参 selection 必须被用上（PR #272）', () => {
+  const source = read('lobsterai-adapter.ts')
+
+  it('★ 调用点把 selection 传给 resolveCredential，并读出 selection.accountId', () => {
+    expect(source).toMatch(/resolveCredential\(\s*options\.model\s*,\s*options\.sessionId\s*,\s*selection\s*\)/)
+    expect(source).toMatch(/selection\.accountId/)
+  })
+})
+
 describe('autoclaw（内部私有转发，形态不同）', () => {
   const source = read('autoclaw-adapter.ts')
 
@@ -92,4 +103,43 @@ describe('autoclaw（内部私有转发，形态不同）', () => {
   it('★ stream 调用处传 options.sessionId', () => {
     expect(source).toMatch(/this\.resolveCredential\(model,\s*options\.sessionId\)/)
   })
+})
+
+/**
+ * 槽制适配器（`options.slots()` 返回**完整有序序列**，不是单凭据）的同一类守卫。
+ *
+ * 为什么单列一段：上面那张 `ADAPTERS` 表守的是 `resolveCredential`，槽制渠道
+ * 压根没有那个选项 ⇒ **结构性看不见**。而槽制同样会踩「签名窄于实现」：
+ * `slots: (modelId?) => …` 时 `tsc` 不报错，接线层拿不到 sessionId，
+ * 「同一会话优先同一个号」**静默失效且零报错**。
+ *
+ * ⚠️ 只登记**真正消费 sessionId**的槽制渠道。modelscope 也是槽制但目前不做
+ * 会话亲和（`slots(modelId)` 一参），不在此表；它若要接均衡，必须连同签名一起进来。
+ */
+const SLOT_ADAPTERS = ['marvis-adapter.ts']
+
+describe('槽制适配器必须把 sessionId 透传给 slots()', () => {
+  for (const file of SLOT_ADAPTERS) {
+    describe(file, () => {
+      it('★ `slots` 的类型签名含第二参 `sessionId`', () => {
+        const source = read(file)
+        expect(source).toMatch(
+          /slots:\s*\(\s*modelId\?\s*:\s*string\s*,\s*sessionId\?\s*:\s*string\s*\)/,
+        )
+      })
+
+      it('★ 推理路径的调用点传了 `options.sessionId`', () => {
+        const source = read(file)
+        // 裸的 `slots(options.model)` 一律不许出现（少传第二参 = 亲和失效）。
+        expect(source.match(/slots\(\s*options\.model\s*\)/g) ?? []).toEqual([])
+        expect(source).toMatch(/slots\(options\.model,\s*options\.sessionId\)/)
+      })
+
+      it('★ 目录路径仍然不传（`this.options.slots()` 裸调用必须恰好一处）', () => {
+        const source = read(file)
+        // 只数真实调用（`this.options.slots()`），不数注释里的 `slots()` 写法。
+        expect(source.match(/this\.options\.slots\(\s*\)/g) ?? []).toHaveLength(1)
+      })
+    })
+  }
 })

@@ -118,7 +118,7 @@ describe('★★ system 恒为官方 3 块，调用方 system 走 messages（405
     expect(system).toHaveLength(3)
     // ② 前三块的身份段自检（35 + 2608 + environment），别只数块数。
     expect(system[0]?.text).toHaveLength(35)
-    expect(system[1]?.text).toHaveLength(2608)
+    expect(system[1]?.text).toHaveLength(3039)
     expect(system[2]?.text?.startsWith('# Environment')).toBe(true)
     // ③ caller 绝不能出现在 system 里（放回去 = 405）
     expect(JSON.stringify(system), '调用方 system 又回到 system 数组里了 ⇒ 必然 405+3012')
@@ -199,10 +199,13 @@ describe('★★ X-Session-Id 必须按账号分开（不能全池共用一个�
 
 describe('★★ 版本号：门控口径与凭据口径各司其职，且脏值不得出网', () => {
   it('★★ 门控版 = max(凭据, 门槛值)，且是语义化比较不是字符串比较', () => {
-    expect(zcodeVersionGatedAppVersion({ app_version: '3.14.3' })).toBe('3.17.1')
-    // 字符串比较会在这里判错（'3.9.0' > '3.16.3'）⇒ 会**降级**
-    expect(zcodeVersionGatedAppVersion({ app_version: '3.9.0' })).toBe('3.17.1')
-    expect(zcodeVersionGatedAppVersion({ app_version: '3.17.2' })).toBe('3.17.2')
+    expect(zcodeVersionGatedAppVersion({ app_version: '3.14.3' })).toBe('4.0.0')
+    // 字符串比较会在这里判错（'3.9.0' > '4.0.0'）⇒ 会**降级**
+    expect(zcodeVersionGatedAppVersion({ app_version: '3.9.0' })).toBe('4.0.0')
+    // ⚠️ 3.19.0 低于新门槛 4.0.0（真机实测它拿不到投放）⇒ 必须被抬
+    expect(zcodeVersionGatedAppVersion({ app_version: '3.19.0' })).toBe('4.0.0')
+    // 门槛之上才「不降级」
+    expect(zcodeVersionGatedAppVersion({ app_version: '4.1.0' })).toBe('4.1.0')
     // 语义化比较（与门槛值无关）：3.16.10 的 patch 比 3.16.3 大，但按字符串比 '3.16.10' < '3.16.3'
     expect(compareZcodeAppVersion('3.16.10', '3.16.3')).toBe(1)
     expect(compareZcodeAppVersion('3.17.10', '3.17.1')).toBe(1)
@@ -221,7 +224,7 @@ describe('★★ 版本号：门控口径与凭据口径各司其职，且脏值
     for (const value of dirty) {
       // 门控口径：回落门槛值（绝不让预发布号「看起来更大」而绕过门控）
       expect(zcodeVersionGatedAppVersion({ app_version: value }), `门控口径漏了 ${JSON.stringify(value)}`)
-        .toBe('3.17.1')
+        .toBe('4.0.0')
       // 非门控口径：回落兜底值（绝不让脏值进 URL/头）
       const plain = zcodeCredentialAppVersion({ app_version: value })
       expect(plain, `凭据口径放行了脏值 ${JSON.stringify(value)}`).not.toContain('\r')
@@ -235,7 +238,7 @@ describe('★★ 版本号：门控口径与凭据口径各司其职，且脏值
   it('★★ 头里的版本可以被显式覆盖成与 query 一致（同一请求只有一个版本号）', () => {
     const credential = { device_mid: 'mid-A', app_version: '3.14.3' }
     // 默认：门控口径（405 的修法）
-    expect(buildZcodeHeaders(credential)['X-ZCode-App-Version']).toBe('3.17.1')
+    expect(buildZcodeHeaders(credential)['X-ZCode-App-Version']).toBe('4.0.0')
     // 带 query app_version 的站点必须显式传同一个值，否则同请求两个版本号
     const pinned = buildZcodeHeaders(credential, { appVersion: zcodeCredentialAppVersion(credential) })
     expect(pinned['X-ZCode-App-Version']).toBe('3.14.3')
@@ -249,15 +252,24 @@ describe('★★ 版本号：门控口径与凭据口径各司其职，且脏值
       return new Response('{}', { status: 500 })
     }) as never
 
-    // ① 正常凭据：query 与头都应是凭据版本（而不是头 3.16.3 / query 3.14.3）
+    /**
+     * ① 正常凭据：query 与头都应是**同一个版本**（不是头一个、query 另一个）。
+     *
+     * ⚠️ 目录路径的版本**不是**凭据版本：`fetchZcodeModels` 会抬到
+     * `max(凭据版本, ZCODE_MODEL_CATALOG_MIN_APP_VERSION=4.1.2)` ——
+     * 凭据里记的是「登录那一刻」的客户端版本，用户后来升级 IDE 不会回头改它，
+     * 不抬就永远看不到新模型（Gitee IL0M2O 的 `glm-5.4`）。
+     * 本条只钉「头与 query 一致」这个不变量，版本值由目录门控决定。
+     */
     await fetchZcodeModels(
       { zcode_jwt: 'jwt', device_mid: 'mid-A', app_version: '3.14.3' } as never,
       fetchImpl,
     )
     expect(seen).toHaveLength(1)
     const first = seen[0]!
-    expect(new URL(first.url).searchParams.get('app_version')).toBe('3.14.3')
-    expect(first.headers['X-ZCode-App-Version'], '同一请求里出现了两个版本号').toBe('3.14.3')
+    const expectVersion = '4.1.2'
+    expect(new URL(first.url).searchParams.get('app_version')).toBe(expectVersion)
+    expect(first.headers['X-ZCode-App-Version'], '同一请求里出现了两个版本号').toBe(expectVersion)
 
     // ② 脏凭据：即使值里带换行，也不得进头/URL（且两边回落成同一个值）
     seen.length = 0
@@ -282,7 +294,7 @@ describe('★★ 诊断行必须渲染 system 块数（下次 405 报障的唯�
     const shape3 = describeZcodeRequestShape(
       [
         { type: 'text', text: 'a'.repeat(42) },
-        { type: 'text', text: 'b'.repeat(2608) },
+        { type: 'text', text: 'b'.repeat(3039) },
         { type: 'text', text: '# Environment' },
       ],
       messages as never,
@@ -345,15 +357,15 @@ describe('★★ 诊断行必须渲染 system 块数（下次 405 报障的唯�
     // 3012 必须仍是「别重试」的 PERMISSION（有冷却惩罚，降级成 SERVER 会白退避重试）
     expect((error as LlmError).code).toBe('PERMISSION')
     const message = String((error as LlmError).message)
-    // 凭据写 3.14.3 ⇒ 实际发出的是门槛版 3.17.1（与身份块同代）
-    expect(message).toContain('版本 3.17.1')
-    expect(message).toContain('身份块 2643 字符(35+2608)')
-    expect(message).toMatch(/身份块 2643 字符\(35\+2608\) · 版本 3\.17\.1 · 日期块/)
+    // 凭据写 3.14.3 ⇒ 实际发出的是门槛版 4.0.0（与身份块同代）
+    expect(message).toContain('版本 4.0.0')
+    expect(message).toContain('身份块 3074 字符(35+3039)')
+    expect(message).toMatch(/身份块 3074 字符\(35\+3039\) · 版本 4\.0\.0 · 日期块/)
   })
 
   it('★ 诊断行的版本与请求头同源（zcodeInferenceAppVersion 是唯一出口）', () => {
     const credential = { device_mid: 'mid-A', app_version: '3.14.3' }
-    expect(zcodeInferenceAppVersion(credential)).toBe('3.17.1')
+    expect(zcodeInferenceAppVersion(credential)).toBe('4.0.0')
     expect(zcodeInferenceAppVersion(credential))
       .toBe(buildZcodeHeaders(credential)['X-ZCode-App-Version'])
   })

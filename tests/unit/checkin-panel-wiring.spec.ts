@@ -25,7 +25,7 @@
  * hooks 按调用序槽位化、`useEffect(fn, deps)` 与**上一次提交的 deps** 逐项比较，
  * 变了才重跑。于是「闭包停在注册那一拍」这件事被如实还原。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** hooks 槽位（跨渲染保留，顺序即调用顺序）。 */
 let slots: Array<{ v?: unknown; cur?: unknown }> = []
@@ -169,6 +169,11 @@ const HOST_STATE = {
   lastAt: 0,
   channels: [],
   dismissed: false,
+  /**
+   * ★ 豆包自动签到开关的生效值（2026-11-22 用户需求）。客户端**不自己算**
+   * registry 默认值，只照这个字段渲染；缺字段时整块不渲染。
+   */
+  doubaoCheckinEnabled: true,
 }
 
 /**
@@ -193,6 +198,11 @@ function makeRpc(options: { failWrites?: string; hangWrites?: boolean } = {}): {
         return { autoCheckin: { ...HOST_STATE, times: (payload as { times?: string[] }).times ?? HOST_STATE.times } }
       }
       return { autoCheckin: HOST_STATE }
+    }
+    // 豆包自动签到开关（2026-11-22）：回 `{ enabled }`，与宿主同形（不是整份状态）。
+    if (method === 'doubao.autoCheckin') {
+      const want = (payload as { enabled?: unknown } | undefined)?.enabled
+      return { enabled: typeof want === 'boolean' ? want : HOST_STATE.doubaoCheckinEnabled }
     }
     return {}
   }
@@ -327,6 +337,34 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
     const writes = timeWrites(rpc.calls)
     expect(writes.length).toBe(1)
     expect(writes[0]!.times).toEqual(['10:00', '21:00'])
+  })
+
+  it('★ 豆包自动签到开关：关一下 ⇒ 必须发出 doubao.autoCheckin(enabled=false)（2026-11-22）', async () => {
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+    installDocument()
+    const rpc = makeRpc()
+    await render({ rpcCall: rpc.rpcCall })
+    ;(railAction('设置').props.onClick as () => void)()
+    await render({ rpcCall: rpc.rpcCall })
+    await render({ rpcCall: rpc.rpcCall })
+    // 判据是 aria-label？这里刻意用**可见文字**「豆包自动签到」找那一行 ——
+    // 用户看到的就是这四个字，文案被改走时本用例应当红。
+    const row = findAll((node) => node.type === 'label'
+      && textsIn([node]).includes('豆包自动签到'))[0]
+    expect(row, '设置弹窗里没有「豆包自动签到」这一行 ⇒ 开关没落地').toBeTruthy()
+    // ⚠️ 必须限定在**这一行**里找 checkbox：面板上还有「每天自动签到（两次）」与
+    //    「随机浮动」两个 checkbox，按「第一个 checkbox」取会拿到别人的开关。
+    const input = findAll((node) => node.type === 'input' && node.props?.type === 'checkbox'
+      && subtreeContains(row!, node))[0]
+    expect(input, '「豆包自动签到」这一行里没有开关').toBeTruthy()
+    // 勾选态来自宿主的 `doubaoCheckinEnabled`（HOST_STATE 里是 true）
+    expect(input.props.checked).toBe(true)
+    ;(input.props.onChange as (event: unknown) => void)({ target: { checked: false } })
+    await flush(10)
+    const writes = rpc.calls.filter((call) => call.method === 'doubao.autoCheckin')
+    // 判别力：把 onChange 改成什么都不发（或改回误发 'usage.autoCheckin'）⇒ 这里 0 次
+    expect(writes.length, '★ 点豆包开关后没有发出 doubao.autoCheckin 写请求').toBe(1)
+    expect(writes[0]!.payload).toEqual({ enabled: false })
   })
 
   it('★★ 保存成功路径必须 clearTimeout 掉 15 秒兜底定时器', async () => {
@@ -1163,6 +1201,15 @@ describe('底部操作行的「网关」按钮：运行态圆点必须接上（2
  * （本仓 `client-ui.md` 记的 `if (false)` 短路禁用）。
  */
 describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审计 F2）', { timeout: 30_000 }, () => {
+  // 这些用例只给 CodeArts 提供模拟状态，显式点击该渠道，不依赖侧栏首项。
+  function selectCodeArts() {
+    const row = find(node => node.props?.['data-provider'] === 'codearts')
+    expect(row).toBeDefined()
+    const tab = find(node => node.props?.role === 'tab' && subtreeContains(row!, node))
+    expect(tab).toBeDefined()
+    ;(tab!.props.onClick as () => void)()
+  }
+
   beforeEach(() => {
     slots = []
     committed = []
@@ -1171,12 +1218,32 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     root = undefined
   })
 
+  it('旧手动顺序不会覆盖侧栏 A–Z 排序，状态刷新也不会改掉用户的选择', async () => {
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+    const rpcCall = async (method: string) => {
+      if (method === 'provider.getOrder') {
+        return { order: ['zcode', 'codearts', 'buddy', 'accio'], closedFollowsOrder: true }
+      }
+      if (method === 'provider.status') return { statuses: { accio: { closed: true }, buddy: { closed: true } } }
+      return {}
+    }
+    await render({ rpcCall })
+    const rows = findAll(node => typeof node.props?.['data-provider'] === 'string')
+    const ids = rows.map(node => node.props['data-provider'])
+    expect(ids[0]).toBe('aggregate')
+    expect(ids.indexOf('codearts')).toBeGreaterThan(0)
+    expect(ids.indexOf('codearts')).toBeLessThan(ids.indexOf('zcode'))
+    expect(ids.slice(-2)).toEqual(['accio', 'buddy'])
+    const selected = () => find(node => node.props?.role === 'tab' && node.props['aria-selected'] === true)
+    expect(subtreeContains(rows[1], selected()!)).toBe(true)
+    selectCodeArts()
+    await render({ rpcCall })
+    expect(subtreeContains(find(node => node.props?.['data-provider'] === 'codearts')!, selected()!)).toBe(true)
+  })
+
   it('★★ 已有状态之后读失败 ⇒ 开关必须保持可点（只降级成「可能旧」，不是「全不可用」）', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
 
-    // ⚠️ 「已打开」而不是「已关闭」：页面有个一次性纠偏 effect 会把 `selected`
-    //    切到自定义序里第一个**已打开**的供应商，用「已关闭」会把 codearts
-    //    从渲染里换掉（本用例就找不到它了）。
     const OPEN = { models: { total: 3, disabled: 0 } }
     // ⚠️ 用**开关**而不是「第几次调用」来切失败：本文件的 react 替身里
     //    `useCallback` 每次渲染都返回新函数 ⇒ effect 依赖恒变 ⇒ 首屏就会
@@ -1196,7 +1263,9 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     try {
       // ⚠️ 多渲染几拍：本文件的 react 替身里 `root` 存的是**上一次**创建的
       //    元素，props 永远滞后一拍（状态更新要下一拍才反映出来）。
-      for (let i = 0; i < 6; i += 1) await render({ rpcCall })
+      await render({ rpcCall })
+      selectCodeArts()
+      for (let i = 1; i < 6; i += 1) await render({ rpcCall })
 
       // ⚠️ 本文件的 react 替身**不渲染子组件**（见 `__providersPanelForTest`
       //    的注释），所以拿不到真正的 `<button role=switch>`。退一步读**传给
@@ -1272,6 +1341,7 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     }
 
     await render({ rpcCall })
+    selectCodeArts()
     // 再渲染一拍 ⇒ effect 依赖（stub 里 `useCallback` 每次返回新函数）变化 ⇒
     // 发出第 2 次 `provider.status`（慢的那个）。
     await render({ rpcCall })
@@ -1322,6 +1392,8 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
       return {}
     }
 
+    await render({ rpcCall })
+    selectCodeArts()
     await render({ rpcCall })
     const panel = findAll(
       (node) => typeof node.type === 'function'
@@ -1400,5 +1472,322 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
       providerNoticeText(),
       '★ 恢复成功后那条 warn 必须消失（否则界面永久自相矛盾）',
     ).toBe('')
+  })
+})
+
+describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', { timeout: 30_000 }, () => {
+  afterEach(async () => {
+    (await import('../../src/provider-runtime.js')).clearProviderRuntimes()
+  })
+
+  beforeEach(async () => {
+    slots = []
+    committed = []
+    cursor = 0
+    pendingEffects = []
+    root = undefined
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+  })
+
+  async function world(options: {
+    providers?: string[]
+    alreadyClaimed?: boolean
+    claimError?: boolean
+    balanceError?: 'rpc' | 'account'
+    /** ★ 强刷请求**永不返回**（模拟宿主/网络卡死；2026-12-12 对抗审计 P1-2 的守卫用）。 */
+    balanceHang?: boolean
+    /**
+     * ★ 强刷请求**挂住直到 `releaseForce()`**（同上 P1-2）。
+     *
+     * ⚠️ 与 `hold()` 的区别是**挂在哪一层**：`hold()` 挂在共享缓存的取数原语上，
+     *    而页面挂载时自己也会读一次「当前选中渠道」的余额 ⇒ 那一枪会把 `hold()`
+     *    吃掉，于是「补读在飞」这个前提**根本没成立**（实测：守卫因此假绿，
+     *    把实现改回「补读在 busy 内」也照绿）。⇒ 要判「补读在飞」必须挂在
+     *    **强刷那一发 `rpcCall`** 上，与页面自身读取无关。
+     */
+    holdForce?: boolean
+    claimGate?: Promise<void>
+    partialFailure?: boolean
+  } = {}) {
+    const { createBalanceCache } = await import('../../src/balance-cache.js')
+    const { registerBalanceCache } = await import('../../src/provider-runtime.js')
+    const { registerJetHubRpc, JET_HUB_API_PATH } = await import('../../src/jet-hub-rpc.js')
+    const amounts: Record<string, number> = { codearts: 10, buddy: 20 }
+    const trace: string[] = []
+    let release: (() => void) | undefined
+    let releaseForce: (() => void) | undefined
+    let holdNextRead = false
+    const cache = createBalanceCache({
+      ttlMs: 120_000,
+      fetch: async (provider) => {
+        const total = amounts[provider]!
+        trace.push('fetch:' + provider + ':' + total)
+        if (holdNextRead) {
+          holdNextRead = false
+          await new Promise<void>((resolve) => { release = resolve })
+        }
+        return { total, packages: [], expiredTotal: 0 }
+      },
+    })
+    registerBalanceCache(cache)
+    const accounts = (provider: string) => ['codearts', 'buddy'].includes(provider)
+      ? [{ id: provider + '-a1', provider, nickname: '测试账号', enabled: false,
+          credentialRef: 'TEST_ACCOUNT', createdAt: 1, refreshable: false }]
+      : []
+    let handler: ((request: Request) => Promise<Response>) | undefined
+    const ctx = {
+      get: (name: string) => name === 'connection'
+        ? { fetch: { register: (config: { path: string; fetch: (r: Request) => Promise<Response> }) => {
+            if (config.path === JET_HUB_API_PATH) handler = config.fetch
+          } } }
+        : undefined,
+      inject: (_deps: string[], callback: (context: unknown) => void) => callback(ctx),
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => ({ value: '{"access_token":"test"}' }), set: async () => {}, unset: async () => {} },
+    }
+    registerJetHubRpc(ctx as never, {
+      listAccounts: async (provider: string) => accounts(provider),
+      listAccountsByProvider: async (provider: string) => accounts(provider),
+    } as never, {} as never)
+    const reads: Array<Record<string, unknown>> = []
+    const rpcCall = async (method: string, payload?: unknown): Promise<any> => {
+      const req = payload as Record<string, unknown> | undefined
+      if (method === 'credits.claimTargets') return { providers: options.providers ?? ['codearts', 'buddy'] }
+      if (method === 'credits.claimAll') {
+        const provider = req!.provider as string
+        trace.push('claim:' + provider)
+        await options.claimGate
+        if (!options.alreadyClaimed) amounts[provider] = (amounts[provider] ?? 0) + 100
+        // 模拟上游已经写入，但响应途中失败：仍需补读，不能只在 claim 的成功分支刷新。
+        if (options.claimError) throw new Error('领取响应丢失')
+        return { results: options.partialFailure ? [{ outcome: { kind: 'failed', message: '部分账号领取失败' } }] : [],
+          summary: { claimed: options.alreadyClaimed ? 0 : 1,
+          alreadyClaimed: options.alreadyClaimed ? 1 : 0, inactive: 0, failed: options.partialFailure ? 1 : 0,
+          totalCredit: options.alreadyClaimed ? 0 : 100 } }
+      }
+      if (method !== 'credits.balances') return {}
+      reads.push(req!)
+      // ★ 强刷永不返回：模拟「余额端点卡住」（链路半开 / 服务端阻塞）。
+      //   `rpcCall` 这一层没有任何超时 ⇒ 客户端的 15 秒兜底必须自己收尾。
+      if (req!.force === true && options.balanceHang) return new Promise<never>(() => {})
+      // ★ 强刷挂在 **rpcCall 这一层**（与页面自身的余额读取无关）⇒ 可以精确断言
+      //   「补读在飞时按钮的状态」。
+      if (req!.force === true && options.holdForce === true) {
+        await new Promise<void>((resolve) => { releaseForce = resolve })
+      }
+      if (req!.force === true && options.balanceError === 'rpc') throw new Error('余额接口超时')
+      if (req!.force === true && options.balanceError === 'account') {
+        return { accounts: [{ accountId: 'codearts-a1', balance: null, error: '单账号余额超时' }] }
+      }
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'checkin-test', method: 'jet-hub',
+          payload: { method, payload } }),
+      }))
+      const { result } = await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }
+      if (!result.ok) throw new Error(result.error?.message)
+      return result.value
+    }
+    const readTotal = async (provider: string) => (await rpcCall('credits.balances', { provider })).accounts[0].balance.total
+    return { rpcCall, readTotal, cache, reads, trace,
+      hold: () => { holdNextRead = true }, release: () => release!(),
+      releaseForce: () => releaseForce?.(),
+      setAmount: (provider: string, total: number) => { amounts[provider] = total } }
+  }
+
+  async function clickCheckin(rpcCall: (method: string, payload?: unknown) => Promise<unknown>) {
+    await render({ rpcCall })
+    ;(railAction('签到').props.onClick as () => void)()
+    await flush(12)
+    await render({ rpcCall })
+  }
+
+  it('预热旧余额后点页头签到，当前及随后切入的渠道都读到新余额，普通读取仍命中缓存', async () => {
+    const w = await world()
+    expect(await w.readTotal('codearts')).toBe(10)
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('codearts')).toBe(110)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(w.reads.filter((r) => r.force === true)).toEqual([
+      { provider: 'codearts', force: true, afterMutation: true },
+      { provider: 'buddy', force: true, afterMutation: true },
+    ])
+    // ⚠️ 顺序是 2026-12-12 对抗审计 P1-2 之后的形状：**先全部领取、再补读余额**
+    //    （补读移出了 `checkinBusy` 覆盖范围，不再夹在逐渠道循环里）。
+    expect(w.trace).toEqual(['fetch:codearts:10', 'fetch:buddy:20', 'claim:codearts',
+      'claim:buddy', 'fetch:codearts:110', 'fetch:buddy:120'])
+    expect(textsIn([root]).join('')).toContain('一键签到')
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  /**
+   * ★★ **只在本次真领到时强刷**（2026-12-12 独立对抗审计 P1-1）。
+   *
+   * 原实现只要 `supportsCreditBalance(provider)` 就无条件强刷 ⇒ 探针实测
+   * 「连点 2 次签到、1 渠道 3 账号 = 9 次上游请求」（TTL 完全不参与），
+   * qoder 系 `Promise.all` 并发时一次签到打 14 路。
+   */
+  it('★ 今日已领（claimed === 0）⇒ 一次强刷都不发，余额交给 TTL 兜底', async () => {
+    const w = await world({ providers: ['buddy'], alreadyClaimed: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    // 上游「其实变了」也不该回源：本次没有新增领取，余额就不会因为签到而变。
+    w.setAmount('buddy', 120)
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true), '★ claimed === 0 不得强刷').toEqual([])
+    // ⚠️ 只数**本渠道**的取数：页面自身还会为「当前选中渠道」读一次（与本条无关）。
+    expect(w.trace.filter((e) => e.startsWith('fetch:buddy'))).toEqual(['fetch:buddy:20'])
+    expect(await w.readTotal('buddy'), 'TTL 内仍是缓存值（这正是要保留的兜底）').toBe(20)
+    expect(textsIn([root]).join('')).toContain('今日已领')
+  })
+
+  it('★ 连点两次（都今日已领）⇒ 上游余额请求数不增加（放大探针）', async () => {
+    const w = await world({ providers: ['buddy'], alreadyClaimed: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    // ⚠️ 只数**本渠道**的取数（页面自身会为当前选中渠道读一次，与本条无关）。
+    const fetches = () => w.trace.filter((e) => e.startsWith('fetch:buddy'))
+    expect(fetches().length).toBe(1)
+    await clickCheckin(w.rpcCall)
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+    expect(fetches().length, '★ 反复点不得放大上游请求').toBe(1)
+  })
+
+  it('★ 领取响应异常（拿不到 claimed）⇒ 不猜、不刷；失败提示仍保留', async () => {
+    const w = await world({ providers: ['buddy'], claimError: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    // 异常路径没有 `summary` ⇒ 「未证明有新领取」⇒ 不回源（TTL / 手动刷新兜底）。
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+    expect(w.trace.filter((e) => e.startsWith('fetch:buddy'))).toEqual(['fetch:buddy:20'])
+    expect(textsIn([root]).join('')).toContain('领取响应丢失')
+  })
+
+  it('★ 同一渠道一分钟内只强刷一次（连点两次都真领到 ⇒ 只有一次回源）', async () => {
+    const w = await world({ providers: ['buddy'] })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true).length).toBe(1)
+    // 第二次点也「真领到」（金额再涨），但 60 秒最小间隔内不得再回源。
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true).length, '★ 最小间隔内不得再强刷').toBe(1)
+  })
+
+  it.each(['rpc', 'account'] as const)('余额补读 %s 失败独立提示，不能覆盖已经成功的签到结果', async (balanceError) => {
+    const w = await world({ providers: ['codearts'], balanceError })
+    await clickCheckin(w.rpcCall)
+    const text = textsIn([root]).join('')
+    expect(text).toContain('+100')
+    expect(text).toContain('余额刷新失败')
+    expect(text).toContain(balanceError === 'rpc' ? '余额接口超时' : '单账号余额超时')
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  it.each([{ providers: [] }, { providers: ['unknown'] }])('无目标或不支持余额的渠道 $providers 不会额外强刷余额', async ({ providers }) => {
+    const w = await world({ providers })
+    await clickCheckin(w.rpcCall)
+    // 页面本来会读取全局统计；这里只排除本次签到产生的强刷。
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+  })
+
+  it('部分账号领取失败仍补读成功到账的余额，汇总同时保留成功与失败', async () => {
+    const w = await world({ providers: ['buddy'], partialFailure: true })
+    await w.readTotal('buddy')
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(textsIn([root]).join('')).toContain('+100')
+    expect(textsIn([root]).join('')).toContain('部分账号领取失败')
+  })
+
+  it('签到期间切换渠道，完成后仍刷新全部已处理渠道', async () => {
+    let release!: () => void
+    const claimGate = new Promise<void>((resolve) => { release = resolve })
+    const w = await world({ claimGate })
+    await w.readTotal('codearts')
+    await w.readTotal('buddy')
+    await clickCheckin(w.rpcCall)
+    const buddyTab = byText('button', 'CodeBuddy (腾讯)')
+    expect(buddyTab).toBeDefined()
+    ;(buddyTab!.props.onClick as () => void)()
+    await render({ rpcCall: w.rpcCall })
+    expect(find((node) => node.props.provider === 'buddy')).toBeDefined()
+    release()
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('codearts')).toBe(110)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  it('领取后的强刷等待领取前在途查询，再读到新余额', async () => {
+    const w = await world({ providers: ['buddy'] })
+    w.hold()
+    const old = w.readTotal('buddy')
+    await flush(3)
+    await clickCheckin(w.rpcCall)
+    expect(w.trace).toContain('claim:buddy')
+    // ⚠️⚠️ 2026-12-12 独立对抗审计 P1-2：**这里原先是 `toBe(true)`**，
+    //    而它锁的正是要修的缺陷 —— 补读排在 `setCheckinBusy(false)` 之前 ⇒
+    //    余额查询卡住时签到按钮全程 disabled、后续渠道串行累加、无法取消。
+    //    ⇒ 现在补读移出 busy 覆盖范围：补读在飞时按钮必须**已经可用**。
+    expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已恢复可用').toBe(false)
+    w.release()
+    expect(await old).toBe(20)
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('buddy')).toBe(120)
+    // 页面全局统计也会查询其它渠道；只核对本次签到渠道的查询次序。
+    expect(w.trace.filter((event) => event.includes(':buddy'))).toEqual(['fetch:buddy:20', 'claim:buddy', 'fetch:buddy:120'])
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  /**
+   * ★★ **补读不得卡住签到按钮**（2026-12-12 独立对抗审计 P1-2）。
+   *
+   * 判据刻意是**状态位的先后**而不是「耗时」：只要补读仍在飞，按钮就必须已经
+   * 回到可用态 —— 修前这条恒红（补读排在 `setCheckinBusy(false)` 之前）。
+   */
+  it('★★ 补读在飞时签到按钮已可用（不被余额查询卡住）', async () => {
+    // ⚠️ 必须用 `holdForce`（挂在强刷那一发 rpcCall 上），**不能用 `hold()`**：
+    //    后者挂在共享缓存的取数原语上，会被页面挂载时那次「当前选中渠道」的读取
+    //    吃掉 ⇒ 「补读在飞」的前提不成立，本条守卫会假绿（实测：把实现改回
+    //    「补读在 busy 内」也照绿）。
+    const w = await world({ providers: ['buddy'], holdForce: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    // 此刻强刷仍在飞（rpcCall 未 settle）——修前补读排在 busy 之内，这里恒为 true。
+    expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已恢复可用').toBe(false)
+    w.releaseForce()
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('buddy')).toBe(120)
+  })
+
+  /**
+   * ★★ **补读自己必须会超时**（同一次审计 P1-2 的第二半）。
+   *
+   * `rpcCall` 直通宿主 `connection.rpc.call`，**那一层没有超时** ⇒ 余额端点卡住时
+   * 若不自己兜底，签到收尾（提示 / 重挂载）会永远等下去。
+   */
+  it('★★ 补读永不返回 ⇒ 15 秒后按失败收尾，按钮不会永久 disabled', { timeout: 60_000 }, async () => {
+    // ⚠️ 与「保存时刻超时」那条同款：`shouldAdvanceTime: true` 让 `flush()` 的
+    //    `setTimeout(resolve, 0)` 仍能推进，而 `advanceTimersByTimeAsync` 一次跨过 15 秒。
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const w = await world({ providers: ['buddy'], balanceHang: true })
+      const baselineTimers = vi.getTimerCount()
+      await clickCheckin(w.rpcCall)
+      expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已可用').toBe(false)
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flush(6)
+      await render({ rpcCall: w.rpcCall })
+      expect(railAction('签到').props.disabled, '★ 超时后按钮不得变成永久 disabled').toBe(false)
+      expect(textsIn([root]).join(''), '补读超时要如实提示，不能静默').toContain('补读超时')
+      // ⚠️ 兜底定时器必须已 `clearTimeout`：`Promise.race` 不会清另一侧，
+      //    每点一次就留一个 15 秒孤儿定时器（保存时刻那条兜底踩过同款）。
+      expect(vi.getTimerCount(), '超时兜底的定时器必须已清理').toBe(baselineTimers)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

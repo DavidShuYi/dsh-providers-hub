@@ -44,6 +44,13 @@ export type TraeErrorKind =
   | 'server'
   /** 其他 4xx / 业务错误。 */
   | 'client'
+  /**
+   * 上游端点级拒绝（HTTP 403 JSON `access_rejected`）—— 不是账号额度或凭证问题。
+   *
+   * 与 `soft-rate`（流内 4011 频率文案）严格区分：端点拒绝不换号、不刷新 token、
+   * 不写限流标记，由适配器立即快速失败（issue #292）。
+   */
+  | 'access-rejected'
 
 /**
  * 会话死亡标记。
@@ -67,11 +74,46 @@ const PLAN_LIMIT_MARKERS: readonly string[] = ['"code":1005', '1005']
 const QUOTA_EXCEEDED_MARKERS: readonly string[] = ['4008', '"code":4008', 'quota', 'exceeded the quota']
 
 /**
+ * 判定上游是否返回了「端点级拒绝」：HTTP 403 + JSON 体 `message` 含 `access_rejected`。
+ *
+ * 真实报文（GitHub #292）：`{"code":4011,"message":"access_rejected [U002]"}`，
+ * Content-Type 为 `application/json`，不是 SSE。
+ *
+ * ## 为什么判据同时要求「403」「JSON」「access_rejected」三个条件
+ *
+ * - 裸 `4011` 子串会误伤 `{"code":4011}` 或普通限流 JSON；上游的 4011 同时承担
+ *   设备形态拒绝、短时突发节流与端点拒绝多种含义；
+ * - 非 403（如 400/429）上的同名文案尚未取证，不擅自扩大；
+ * - 流内 `event:error` 的 `exceeded the rate limit` 文案是另一种形态（#291），
+ *   维持既有 `soft-rate` + 60s 短冷却不变（IL25VS 结论不适用于本形态）。
+ */
+export function isTraeEndpointRejection(status: number, body: string): boolean {
+  if (status !== 403) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return false
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+  const record = parsed as Record<string, unknown>
+  const nested = record.error !== null && typeof record.error === 'object' && !Array.isArray(record.error)
+    ? (record.error as Record<string, unknown>).message
+    : undefined
+  // 逐字段检查而非「取第一个字符串」：上游有的回 `message: ""` 同时把原因放在
+  // `msg` / `error.message` 里，空串不能把后面两条腿挡掉。
+  return [record.message, record.msg, nested].some(
+    value => typeof value === 'string' && value.toLowerCase().includes('access_rejected'),
+  )
+}
+
+/**
  * 按 HTTP 状态码 + 响应体判定错误类别。
  *
  * 判定顺序（对齐 Go 端 `Classify` + `SOLOStreamError.Kind`）：
  *
- * 1. body 含 1005 + plan → hard-plan
+ * 1. HTTP 403 JSON `access_rejected` → access-rejected（端点级拒绝，快速失败）
+ * 2. body 含 1005 + plan → hard-plan
  * 2. body 含 4008 → quota-exceeded（**先于 4011**，见实现处说明）
  * 3. body 含 4011 → soft-rate（频率超限）
  * 4. HTTP 401 + body 含 session-dead 标记 → session-dead（或直接 401）
@@ -85,6 +127,10 @@ const QUOTA_EXCEEDED_MARKERS: readonly string[] = ['4008', '"code":4008', 'quota
  * @param body 响应体原文（JSON 或纯文本均可，只做子串匹配）
  */
 export function classifyTraeError(status: number, body: string): TraeErrorKind {
+  // 0. 端点级拒绝优先于一切关键词：报文里同时含 4011（偶见附带额度/套餐字样）
+  //    也不能落入会写长冷却、刷新 token 或换号的分类。
+  if (isTraeEndpointRejection(status, body)) return 'access-rejected'
+
   const lower = body.toLowerCase()
 
   // 1. Plan 权益不足
@@ -105,6 +151,10 @@ export function classifyTraeError(status: number, body: string): TraeErrorKind {
   }
 
   // 3. 频率超限（4011）
+  //
+  // ⚠️ 4011 实测是**设备号形态拒绝**（文案却在说 rate limit）—— 归 `soft-rate`
+  // 是刻意保留的取舍（三条改法都更差），完整论据见
+  // {@link TRAE_STREAM_ERROR_KINDS} 的 4011 条目，别只改这里一处。
   if (body.includes('4011') || body.includes('"code":4011')) {
     return 'soft-rate'
   }
@@ -144,7 +194,35 @@ const TRAE_STREAM_ERROR_KINDS: Readonly<Record<number, TraeErrorKind>> = {
   1005: 'hard-plan',
   /** `ide_credits` 日配额耗尽 ⇒ 24h。 */
   4008: 'quota-exceeded',
-  /** 频率超限 ⇒ 60s。 */
+  /**
+   * 频率超限 ⇒ 60s。**实测其实是「设备号形态拒绝」，但刻意仍归此类**。
+   *
+   * ## 为什么（Gitee IL25VS 建议 3 的评估结论：不改，2026-12-13）
+   *
+   * 4011 的文案是 `exceeded the rate limit`，而 GitHub #239 的真机 ABAB 证明
+   * 它是**按设备号形态拒绝**（同账号、同一秒、只换设备头：hex32 → 4011 8/8，
+   * 15 位数字 → 200 SSE 8/8）—— 形态拒绝确实**等多久都不自愈**，报障者据此
+   * 认为「换号循环在 4011 下是空转」。三条候选改法都更差：
+   *
+   * 1. **不写冷却（换号一次即止）**：冷却的真实作用不是「等自愈」，而是
+   *    「60 秒内**别再为已知坏的账号花上游请求**」—— `AccountPool` 的
+   *    `candidateAccounts` 会把冷却中的账号排除，全池冷却时 `getAvailableAccount`
+   *    返回 `null`（**0 次上游请求**）。去掉标记后每次调用都会实打实打满
+   *    `TRAE_MAX_ROTATE`（3 个）账号 ⇒ **请求量放大 3 倍**，可用性一点没变；
+   *    只有个别账号坏时更糟：它在手动顺序里靠前，于是**每一次**调用都先撞它一次。
+   * 2. **长冷却（12h/24h）**：这正是 `AGENTS.md` §5.1 明令禁止的形态
+   *    （把一次上游形态变更放大成「全池一天不可用」）。认证/身份类失败
+   *    **不许**写长状态标记。
+   * 3. **改分类名**（另立 `identity-rejected`）：纯改名，行为不变，只会让
+   *    「可换号集合」与冷却表多一处漂移风险。
+   *
+   * ⇒ 真因已在**出站**修掉（`src/trae.ts` 的 `resolveSoloDeviceId`：对话头改为
+   * `uid` 派生的 15 位数字）。本格保持「换号 + 60s 短冷却」，它同时是
+   * 「真·突发节流」的合法兜底（形态探针里 16 位纯数字曾 4 发 1 次瞬时失败）。
+   * 详见 `docs/agent-notes/providers-trae.md` 的「设备号只接受『纯数字、≤ 16 位』」
+   * 一节（本仓库有一条源码级守卫：**请求头名的字面量只许出现在 `src/trae.ts`**，
+   * 故这里只描述语义，不写那个头名）。
+   */
   4011: 'soft-rate',
 }
 
@@ -214,10 +292,14 @@ export function isRotatableTraeStreamCode(code: number): boolean {
 /**
  * 该类别是否应当触发「换下一个账号」。
  *
- * 除 `none` 外的每一类都换号，对齐 Go 端 handler 的每个分支都以 `continue` 结尾。
+ * 除 `none` 与 `access-rejected` 外的每一类都换号。
+ *
+ * `access-rejected` 是端点级拒绝而非账号级限流：#292 真机 3 个账号 × 3 个模型
+ * 9/9 同时被拒。换号只会把请求放大到全池，还让最终错误变成误导性的
+ * 「所有账号均不可用」，故必须快速失败。
  */
 export function shouldRotateTraeAccount(kind: TraeErrorKind): boolean {
-  return kind !== 'none'
+  return kind !== 'none' && kind !== 'access-rejected'
 }
 
 /**
@@ -229,7 +311,7 @@ export function shouldRotateTraeAccount(kind: TraeErrorKind): boolean {
  * - `not-found`：短冷却
  * - `quota-exceeded`：配额超限（长冷却）
  *
- * `session-dead` 与 `server` / `client` 不记限流标记——它们不是限流。
+ * `session-dead`、`access-rejected` 与 `server` / `client` 不记限流标记——它们不是限流。
  */
 export function recordsTraeRateLimit(kind: TraeErrorKind): boolean {
   return kind === 'hard-plan' || kind === 'soft-rate' || kind === 'not-found' || kind === 'quota-exceeded'

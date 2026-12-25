@@ -20,8 +20,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -31,8 +32,10 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFresh, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
+import { ensureRaccoonSessionConfirmed } from './raccoon-iam-confirm.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import { looksLikeUpstreamProviderError } from './upstream-error.js'
 import { isRaccoonExpired, type RaccoonCredential } from './raccoon.js'
 import {
   RACCOON,
@@ -46,6 +49,8 @@ import {
 } from './raccoon-product.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import { planSessionTitleThinking } from './session-title.js'
+import { nextPromotionEdgeMs, promotionBadgeFor, raccoonPromotionCandidate } from './model-promotions.js'
+import type { PromotionCandidateRow } from './promotion-tooltip.js'
 import {
   registerAdapterIdempotent,
 } from './llm-register-compat.js'
@@ -170,15 +175,16 @@ export function raccoonReasoningInfo(): {
   return { efforts, defaultEffort }
 }
 
-/** 远端模型条目（已归一）。 */
-export interface RaccoonRemoteModel {
-  id: string
-  /** **已规范化**的展示名（含倍率）。 */
-  name: string
-  contextWindow: number
-  maxTokens: number
-  supportsImage: boolean
-}
+/**
+ * 远端模型条目（已归一）。
+ *
+ * ⚠️ **单一来源**在 `src/raccoon-auth.ts`（归一发生在那里）。本文件此前**另立**了一份
+ * 同名同形接口 —— 两套声明放一起，只要有人给一侧加字段，另一侧就静默看不到
+ * （`promotion` 字段本次就是这么漏的：类型检查直接报「Property 不存在」，
+ * 因为 adapter 用的是自己那份）。故改为 re-export，不保留第二份。
+ */
+export type { RaccoonRemoteModel } from './raccoon-auth.js'
+import type { RaccoonRemoteModel } from './raccoon-auth.js'
 
 /**
  * 只放行**安全正整数**。
@@ -287,6 +293,14 @@ export interface RaccoonAdapterOptions {
    * 缓存的**兜底表**会永久留在对话框里，远端目录真的落地也不重读。
    */
   onCatalogLoaded?: () => void
+  /**
+   * 日志出口（诊断用），目前只被**活动徽标**使用。
+   *
+   * ⚠️ 为什么必须有：上游一旦改 `billing_discounts` 的日期格式，症状就是
+   * 「徽标消失、全仓零日志」—— 那正是 issue #101 里最难查的形态
+   * （`hostedModelPresentation` 的解析层吞掉异常，客户端只是不画）。
+   */
+  warn?(message: string): void
 }
 
 // ── 请求级账号轮换（2026-10-05，用户报障「余额用完一个号就卡死」）────────
@@ -321,7 +335,7 @@ const RACCOON_RATE_LIMIT_COOLDOWN_MS = 3_600_000
  * 认证失败是**账号态**（凭据失效），不是「该模型冷却」；写标记会让池把无辜
  * 账号长期排除，且把网关侧故障放大成全池不可用。
  */
-export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'other'
+export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'policy' | 'upstream' | 'other'
 
 /**
  * 判定失败类别（文案 + 状态码双通道，与 `isRateLimited` 同构）。
@@ -346,7 +360,42 @@ export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'other'
  * 改动任一侧都必须同步另一侧，并跑 `tests/unit/loomy-adapter.spec.ts` 的
  * 「与 raccoon 对拍」段（同一批真实报文喂两个分类器，分叉即红）。
  */
+/**
+ * 商汤账号级「异常调用行为 / 临时限制使用」的结构化码（2026-12-24 真机取证）。
+ *
+ * 用户重测 RaccoonMason (3683) 时，全部 9 个模型都报
+ * `raccoon: 检测到异常调用行为，当前账号已被临时限制使用 [200109]`。
+ * 这是**账号级**风控（与 buddy 的 11140 同型），不是某个模型的限流或额度耗尽。
+ *
+ * ⚠️ 旧实现零识别 `200109` / 「异常调用行为」，于是走了 `isRateLimited` 的
+ * 「重置」文案兜底 ⇒ 给**每个模型**各写一条 `modelRateLimits` 冷却（实测 9 条），
+ * 既让账号在选号侧被逐模型筛空、又让用户看到「仍受限」却找不到恢复路径。
+ *
+ * 与 `auth` 同格处置：**换号、绝不写逐模型冷却**；
+ * 另外由 {@link isRaccoonAccountPolicyBlock} 单独标记账号级封禁。
+ */
+export const RACCOON_ABNORMAL_CALL_CODE = 200109
+
+/**
+ * 该报文是否是商汤账号级「异常调用行为」限制（结构化码 + 强措辞双通道）。
+ *
+ * ⚠️ 文案腿必须**两段强措辞共现**（「检测到异常调用行为」+「已被（临时）限制使用」），
+ * 不能只认 `异常调用行为` 四个字：普通错误说明、否定句（「未检测到异常调用行为」）
+ * 里也会出现它 ⇒ 把一次普通失败误判成账号级封禁，整号被排除选号。
+ * 结构化 `200109` 是强证据，单独出现即认（JSON 的 code 键或报文里的 `[200109]`）。
+ */
+export function isRaccoonAccountPolicyBlock(body: string): boolean {
+  if (body.length === 0) return false
+  if (/"code"\s*:\s*"?200109(?!\d)/.test(body) || /\[200109\]/.test(body)) return true
+  if (/未检测到异常调用行为|没有(?:检测到)?异常调用行为|不存在异常调用行为|未被(?:临时)?限制/.test(body)) return false
+  return /检测到异常调用行为/.test(body) && /已被?(?:临时)?限制使用/.test(body)
+}
+
 export function classifyRaccoonFailure(errorText: string, status: number): RaccoonFailureClass {
+  // 账号级异常调用限制优先于 401/403 与额度/限流文案判据：
+  // 报文同时带 200109 与 401/403 时，若先判状态码会归 auth ⇒ 只记成认证失败，
+  // 账号级封禁标记不会被写到「换号前」的路径。只换号、不写冷却。
+  if (isRaccoonAccountPolicyBlock(errorText)) return 'policy'
   // 认证类先判：403 可能只是权限/授权问题，绝不能落到 quota 而被写 24h 冷却。
   if (status === 401 || status === 403) return 'auth'
   const lower = errorText.toLowerCase()
@@ -364,6 +413,21 @@ export function classifyRaccoonFailure(errorText: string, status: number): Racco
     || (lower.includes('quota') && (lower.includes('exceeded') || lower.includes('exhausted')))
   if (quotaText || status === 402) return 'quota'
   if (status === 429) return 'rate'
+  /**
+   * ★ **上游网关 5xx**（2026-11-21 随 loomy issue #130 一并同构补齐）。
+   *
+   * loomy 侧有实测证据（单会话 51 次调用里 23 次网关 5xx：504 HTML 5 次 +
+   * 503 中文文案 18 次），raccoon 侧**本机没有 5xx 样本** —— 这一格是为守住
+   * 「`classifyLoomyFailure` 与 `classifyRaccoonFailure` **必须逐格同构**」
+   * 这条仓库红线（`loomy-adapter.spec.ts` 的「与 raccoon 对拍」用例逐条守着）
+   * 而**同步对齐**的，不是 raccoon 的独立发现。如实标注，别把它当成实测结论。
+   *
+   * 判据与 loomy **共用同一份实现** `src/upstream-error.ts`，且同样只多一道
+   * `status >= 500` 闸门（泛化会连 400 参数错一起收进来，白烧整池）。
+   * ⚠️ `upstream` **不写冷却** —— 见 {@link recordsRaccoonRateLimit}（只认
+   * `quota`/`rate`）：网关抖动不是「这个号坏了」。
+   */
+  if (status >= 500 && looksLikeUpstreamProviderError(errorText)) return 'upstream'
   return 'other'
 }
 
@@ -373,9 +437,27 @@ export function classifyRaccoonFailure(errorText: string, status: number): Racco
  * 可换：额度耗尽、限流、认证（另一号的 token 可能有效）。
  * 不可换：其余 4xx（400 参数错、404 路由错等）——换号无益，请求本身有问题，
  * 换谁都会失败；按原错误抛，避免吞成「均不可用」。
+ *
+ * ⚠️ 目前全仓没有调用点（请求路径用 {@link rotatesRaccoonAccount} 判类别）。
+ * 保留它是为了对外语义完整与既有测试；不要因为「没被调用」就删掉。
  */
 export function shouldRotateRaccoonAccount(errorText: string, status: number): boolean {
-  return classifyRaccoonFailure(errorText, status) !== 'other'
+  return rotatesRaccoonAccount(classifyRaccoonFailure(errorText, status))
+}
+
+/**
+ * ★★ **是否值得「换下一个账号」** —— `upstream`（上游网关 5xx）**不换号**。
+ *
+ * 与 loomy 同款、同理由（2026-11-21 正向审计用数据推翻我第一版的「参与换号」）：
+ * 主形态 `该模型服务暂时不可用` 是**模型级**故障，换账号大概率无效；
+ * 而换号的代价是「最坏 N 发全量 prompt」，比「同一个号 + 宿主重试」更贵。
+ *
+ * ⚠️ raccoon 侧**本机零 5xx 实测样本** —— 这一格是为守住
+ * 「`classifyLoomyFailure` 与 `classifyRaccoonFailure` **逐格同构**」而同步的，
+ * 不是 raccoon 的独立发现（同 {@link RaccoonFailureClass} 里那句标注）。
+ */
+export function rotatesRaccoonAccount(cls: RaccoonFailureClass): boolean {
+  return cls !== 'other' && cls !== 'upstream'
 }
 
 /**
@@ -527,6 +609,21 @@ export class RaccoonAdapter extends LlmAdapter {
    *    ⚠️ 与 `options.refresh`（HTTP 401 后的**凭据**重取）**不是同一件事**，
    *    两者同名纯属巧合，**不得合并**。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 冷却只能在**这里**解除：`RemoteCatalogGate.retryAt` 的 30 秒失败冷却
+   * 仍必须保护后台 20 分钟刷新器与普通读取路径，不得把 `reset()` 塞进 `refresh()`。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）。
+   * 失败时渠道可能退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await this.refresh()
+    return this.catalogAt !== 0
+  }
+
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
   }
@@ -549,6 +646,18 @@ export class RaccoonAdapter extends LlmAdapter {
     // ⚠️ 必须走夹子（issue IKS1L5）：兜底表/远端都可能声明 100_000，而上游硬校验
     // 1..65536 ⇒ 声明值会被 DSH 原样回传进每一轮请求，命中就整轮 400。
     const maxTokens = clampRaccoonMaxTokens(model.maxTokens ?? fallback?.maxTokens)
+    // ★ 徽标（issue #101）：上游的计费活动（`billing_status`/`billing_discounts`）。
+    // ⚠️ 时钟必须在**装配时刻**读（与目录新鲜度同一个注入时钟）：目录是 20 分钟一份的
+    // 快照，把徽标在解析时挑定并缓存正是 issue #101 要修的形态
+    // （「活动 11月22日结束，22 日之后还挂着一枚限时折扣」）。
+    // ⚠️ 窗口外**什么都不画**（`standingEligible: false`）：宿主徽标契约只有 text+tone，
+    // 没有悬停位去说「还没到点」。
+    const promotion = raccoonPromotionCandidate(
+      model.promotion, model.id, 'Asia/Shanghai', this.promotionWarn,
+    )
+    const badge = promotionBadgeFor(
+      promotion === undefined ? undefined : [promotion], this.nowMs(),
+    )
     return {
       id: model.id,
       name: model.name,
@@ -562,7 +671,72 @@ export class RaccoonAdapter extends LlmAdapter {
       // 思考档位（两态：深度思考 / 关闭思考）。实测确证见 `raccoonReasoningInfo`。
       // ⚠️ 所有模型一致 —— `extra_body.thinking` 是 provider 级方言，与模型无关。
       reasoning: raccoonReasoningInfo(),
+      // ⚠️ 省略即「本家没有活动可画」（宿主据此回落到裸 name + 倍率）；不写空值。
+      ...badge === undefined ? {} : { badge },
     }
+  }
+
+  /** 注入时钟（与目录 TTL 同一个 `options.now`，单测可推进）。 */
+  private nowMs(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  /**
+   * ★ 本家目录里的**未决**活动候选（方案 A：选择器悬停的数据来源）。
+   *
+   * ⚠️ 与 buddy 家**刻意不同**的一处：本家远端条目里**本来就带** `billing_discounts`
+   * 的原料，故在线路径有候选；而兜底表是编译期快照（红线「静态表必然腐坏」），
+   * **不带**活动 ⇒ 离线路径返回空，与「上游没有活动」同形（与 buddy 一致）。
+   *
+   * ⚠️ 逐条走 `raccoonPromotionCandidate`（与 `toCatalogEntry` **同一个**构造函数），
+   * 不另写一份解析：同一 schema 两套判据是本仓的复发缺陷形态。
+   *
+   * ⚠️ 交出去的是**未决候选**：徽标在装配时刻挑定并缓存正是 issue #101 要修的形态；
+   * 悬停侧（`plugin-src/client/model-label.js`）每次渲染重读时钟。
+   */
+  promotionCandidates(): readonly PromotionCandidateRow[] {
+    const rows: PromotionCandidateRow[] = []
+    for (const model of this.remoteModels ?? []) {
+      const promotion = raccoonPromotionCandidate(
+        model.promotion, model.id, 'Asia/Shanghai', this.promotionWarn,
+      )
+      if (promotion !== undefined) rows.push({ modelId: model.id, promotion })
+    }
+    return rows
+  }
+
+  /**
+   * ★ 本家的下一次活动边界（epoch ms），供 `promotion-edge-broadcast` 定时重算徽标。
+   *
+   * ⚠️⚠️ 不接这个 getter 的后果（2026-11-18 我实测）：raccoon 的 `start_at`/`end_at` 是
+   * 「绝对时刻窗口」，而目录缓存 20 分钟一轮 —— 边界时刻不触发重算 ⇒ 8:00 结束的活动
+   * 要在行上**多挂最长 20 分钟**，正是 issue #101 点名的那格（「活动过期而用户仍按优惠
+   * 期选择」）。同批接上这个 getter 的 lobsterai（PR #114）就是同型。
+   *
+   * ⚠️ **零网络**：只读 `remoteModels` 里已解析好的候选，不触发 `fetchRemoteModels`。
+   * 返回 `undefined` 是安全值 —— `nearestPromotionEdge` 逐源 try/catch、非有限数即跳过。
+   */
+  nextPromotionEdgeAt(nowMs: number = this.nowMs()): number | undefined {
+    const rows = this.promotionCandidates()
+    if (rows.length === 0) return undefined
+    return nextPromotionEdgeMs(rows.map((row) => row.promotion), nowMs)
+  }
+
+  /**
+   * 徽标解析的日志出口（与 `options.warn` 同一个通道），**按消息去重**。
+   *
+   * ⚠️ 必须去重：本回调挂在 `toCatalogEntry` 上，对**目录里每一条**、每次 `listModels`
+   * 都跑；不去重就是「每次打开选择器 × 每个坏条目」一行。
+   * ⚠️ 上限 64 条：长期运行的进程不该攒出一张没人读的字典；封顶后不再播，
+   * 也不清空（宁可少一条日志，也不要一个会自己长大的内存）。
+   */
+  private readonly promotionWarned = new Set<string>()
+
+  private readonly promotionWarn = (message: string): void => {
+    if (this.promotionWarned.has(message)) return
+    if (this.promotionWarned.size >= 64) return
+    this.promotionWarned.add(message)
+    this.options.warn?.(message)
   }
 
   private async loadCatalogEntries(): Promise<readonly CatalogEntry[]> {
@@ -611,6 +785,16 @@ export class RaccoonAdapter extends LlmAdapter {
         // ⚠️ **只在成功时**记时刻：失败不写，否则一次抖动会把上界刷新掉、
         //    下轮还要等满 20 分钟才发现上游没恢复。
         this.catalogAt = this.options.now?.() ?? Date.now()
+        /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-21。
+         *
+         * ⚠️ 本家**只有一个目录来源**（`fetchRemoteModels` 注入）⇒「拿到非空目录」
+         * 即 `complete`（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致）。
+         *
+         * ⚠️ 用 `syncCatalogEntries()` 而不是 `catalogEntries()`：后者是 async
+         * 且内部会 `await ensureRemoteModels()` ⇒ 在此处调用会重入闸门。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
         return true
       })
       if (this.remoteModels !== undefined
@@ -695,6 +879,23 @@ export class RaccoonAdapter extends LlmAdapter {
     if (credential === undefined || credential.access_token.length === 0) {
       throw new LlmError('raccoon: no usable credential; log in first', 'MISSING_CREDENTIAL')
     }
+    /**
+     * ★★★ **IAM 业务会话确认**（issue #147，本入口最关键）。
+     *
+     * 2026-11-14 起扫码登录换回的是 **IAM 令牌**，它不能直接调业务 API ——
+     * 不先打 `POST /api/web/auth/v1/iam/confirm`，`chat/completions` 会回
+     * `400 {"code":200901,"message":"iam_confirm_required"}`，用户看到的是
+     * 「登录成功但**完全没法发消息**」。
+     *
+     * ⚠️ **忽略返回值**：确认失败时下面那次对话请求会拿到 `200901` + `details`，
+     *    那个错误比这里编的准（issue 报告里也是这么建议的）。
+     * ⚠️ 幂等：按 `access_token` 去重 ⇒ 轮换到新号 / 续期后 token 变化会自动重新确认，
+     *    而同一令牌只发一次。
+     * ⚠️ 放在**凭据解析之后**（不是之前）：它需要 `access_token`。
+     */
+    await ensureRaccoonSessionConfirmed(
+      this.product, credential, this.options.fetchImpl ?? fetch, options.signal,
+    )
     /**
      * 当前请求实际使用的账号 id（请求级轮换的记账键）。
      *
@@ -823,6 +1024,18 @@ export class RaccoonAdapter extends LlmAdapter {
         throw new LlmError('raccoon: credential expired and refresh failed', 'AUTH', { status: response.status })
       }
       credential = refreshed
+      /**
+       * ★★★ **续期换了 token ⇒ 必须对新令牌重新确认**（2026-11-23，正向审计④）。
+       *
+       * 第一版只在 `stream()` 入口确认一次。但**续期会换 `access_token`**
+       *（`refresh_token` 轮换）⇒ 新令牌没确认过 ⇒ 接下来这次重发仍然 `200901`。
+       *
+       * ⚠️ 我的第一版 commit 写「含轮换到新号时的补确认」——**那句话对这个入口不实**，
+       *    审计实测：`iam/confirm` 只对 A 号发过，续期/换号后的 B 号**从未确认**。
+       */
+      await ensureRaccoonSessionConfirmed(
+      this.product, credential, this.options.fetchImpl ?? fetch, options.signal,
+    )
       // ⚠️ **必须跟着重新反查账号 id**（PR !71 审计发现）：`resolveCredential`
       // 是「池优先」的（`src/index.ts` 的 raccoon 分支先 `getAvailableAccount`
       // 再回退单凭据 ref），而 `refresh()` 续期的是**默认单凭据 ref**。
@@ -874,7 +1087,16 @@ export class RaccoonAdapter extends LlmAdapter {
        */
       let failureClass = classifyRaccoonFailure(errorText, status)
       const accountPool = this.options.accountPool
-      if (accountPool && failureClass !== 'other') {
+      // 账号级「异常调用行为 [200109]」：与 buddy 11140 同型，写**账号级封禁标记**
+      // （整账号排除选号、面板红条），绝不能走逐模型冷却（那会把 9 个模型
+      // 各写一条，误报成「该模型限流」且每轮都重新撞墙）。
+      if (accountPool && activeAccountId && isRaccoonAccountPolicyBlock(errorText)) {
+        await accountPool.markAccountPolicyBlocked?.(
+          activeAccountId,
+          errorDetail(errorText).slice(0, 200),
+        )
+      }
+      if (accountPool && rotatesRaccoonAccount(failureClass)) {
         const tried = new Set<string>()
         if (activeAccountId) tried.add(activeAccountId)
         const markCurrentAccount = async (): Promise<void> => {
@@ -898,6 +1120,10 @@ export class RaccoonAdapter extends LlmAdapter {
           if (!next || tried.has(next.entry.id)) break
           tried.add(next.entry.id)
           credential = next.credential
+          // ★ 换成**另一个账号** ⇒ 它的令牌从没确认过（见上一条同因）。
+          await ensureRaccoonSessionConfirmed(
+      this.product, credential, this.options.fetchImpl ?? fetch, options.signal,
+    )
           activeAccountId = next.entry.id
           response = await send()
           if (response.ok) {
@@ -913,6 +1139,12 @@ export class RaccoonAdapter extends LlmAdapter {
           errorText = await response.text().catch(() => '')
           status = response.status
           failureClass = classifyRaccoonFailure(errorText, status)
+          if (isRaccoonAccountPolicyBlock(errorText)) {
+            await accountPool.markAccountPolicyBlocked?.(
+              activeAccountId,
+              errorDetail(errorText).slice(0, 200),
+            )
+          }
           await markCurrentAccount()
           if (failureClass === 'other') {
             // 新账号失败但不是可换号类别：按原错误分类抛出（buddy 同款）。
@@ -922,8 +1154,15 @@ export class RaccoonAdapter extends LlmAdapter {
         throw new LlmError(
           `raccoon: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`,
           failureClass === 'rate' ? 'RATE_LIMIT'
-            : failureClass === 'auth' ? 'AUTH'
-              : 'QUOTA_EXCEEDED',
+            // ⚠️ 账号级 policy 封禁取 `PERMISSION_DENIED`，**绝不取 AUTH**：
+            // 宿主对 AUTH 有特殊处理（会替换成自己的登录指引文案），上游原文
+            // 「检测到异常调用行为…[200109]」会被丢掉；且它与凭据失效是两回事
+            // （重新登录解决不了）。status/message 原文原样保留。
+            : failureClass === 'auth' || failureClass === 'policy' ? 'PERMISSION_DENIED'
+              // ⚠️ 上游故障用 UPSTREAM（不在宿主可重试集合里 ⇒ 不被白重试 5 次；
+              //    也不是假原因 QUOTA_EXCEEDED）。详细理由见 loomy 同位置的注释。
+              : failureClass === 'upstream' ? 'UPSTREAM'
+                : 'QUOTA_EXCEEDED',
           { status },
         )
       }

@@ -924,3 +924,235 @@ npx tsc --noEmit --strict --target ES2023 --module NodeNext --moduleResolution N
 - 单元测试覆盖核心逻辑（签名、续期、参数构造、账号池），不依赖网络
 - E2E 测试按 provider 分为独立脚本（`pnpm test:e2e:*`），**均带闸门且默认跳过**；哪些会消耗模型积分见 `tests/e2e/README.md`
 - 测试文件按约定放在 `tests/unit/` 与 `tests/e2e/` 目录
+
+### ⚠️⚠️ 别在工作区里跑 `pnpm install`：`node_modules` 是 junction 时会**改写主 checkout 的软链**
+
+2026-11-17 实测事故：工作区用
+
+```powershell
+New-Item -ItemType Junction -Path ".agents\worktrees\<x>\node_modules" -Target "<repo>\node_modules"
+```
+
+共享依赖后，在工作区里执行 `pnpm run build:all` / `pnpm install` —— pnpm 的
+「脚本前依赖校验」会把工作区当成 install 根，于是把**主 checkout** 的 8 个顶层
+软链改写成了指向工作区 `.pnpm` 的相对路径：
+
+```
+node_modules\typescript -> ..\.agents\worktrees\codearts-model-desc\node_modules\.pnpm\typescript@5.9.3\node_modules\typescript
+```
+
+从主 checkout 看还能解析（相对路径刚好对得上），从**工作区**看就是死链
+（`Test-Path node_modules\typescript\bin\tsc` = False）。销毁工作区的那一天，
+主 checkout 一起坏。
+
+**正确姿势**
+
+- 工作区要共享依赖，**按顶层条目逐个**建 junction（绝对路径），
+  `.bin` / `.pnpm` / `@scope` 都是目录，直接 junction；顶层那几个 **文件**
+  （`.modules.yaml` / `.package-map.json` / `.pnpm-workspace-state-v1.json`）用
+  **复制**（Windows 无开发者模式时建**文件**符号链会失败：`os error 2`）。
+- 构建**不要**走 `pnpm run`，直接调脚本，绕开 pnpm 的 install 前置：
+  `node node_modules\typescript\bin\tsc -p tsconfig.json && node scripts\copy-assets.mjs
+  && node plugin-src\client\build.mjs && node scripts\sync-bootstrap-lib.mjs`。
+- 已经搞坏了：删掉被改写的那几个顶层软链，再在**主 checkout**里
+  `pnpm install --frozen-lockfile --force --ignore-scripts`（不带 `--force` 会报
+  `Already up to date` 而**什么都不修**）。
+- 判据：`Get-ChildItem <repo>\node_modules -Force | Where-Object { $_.Target -like '*worktrees*' }`
+  必须为空。
+
+### ✅ 基线失败已清零（2026-11-21）；判断回归仍要看「干净基线对照」
+
+> **2026-11-21 起，全量 `npx vitest run` 是 0 失败**（14926 passed / 26 skipped）。
+> 此前长期挂着 6~8 条「基线失败」，现已逐条定性并修掉 —— 逐条清单与本轮
+> 修法见下一节。**但这不改变下面这条方法论**：判断「是不是我造的回归」，
+> 永远应该用**干净基线工作树对照**，而不是看总数颜色。
+
+2026-11-17 实测（历史）：纯 `origin/master` 工作树跑全量同样是
+`magicrew-local-browser`（本机目录存在性）+ `qoder-web-usage`（数值对拍）等
+**环境相关**用例红；并行满载时还会额外牵连 `qiniu-rpc` / `account-probe*` /
+`balance-cache-wiring` / `minimax-intl` / `models-dev-cache` / `session-title`
+（**单独跑就绿**）。判断是否回归的正确做法：同一批文件在
+**干净基线工作树**上跑一遍对比，而不是看总数的颜色。
+
+#### ⚠️⚠️ 2026-11-21 基线清零：8 条失败 = 5 类根因，**只有 1 类是真 bug**
+
+本轮把「每次都得人工过滤」的 6~8 条基线失败一次性定性。**5 类根因里 4 类是
+测试自身腐坏，1 类是真缺陷** —— 这个比例本身就是教训：**基线红里真 bug 是少数，
+但「少数」不等于「零」**，所以不能靠「基线红就无视」的习惯处理。
+
+| # | 用例 | 定性 | 根因（都可复现，不是猜测） |
+|---|---|---|---|
+| 1 | `qoder-web-usage` ×4 | **测试腐坏**（时钟腐坏） | 夹具日期写死 `NOW = 2026-11-14`，而 `splitAddOnQuota` 的 web 形态 `nowMs` 默认取 `Date.now()` ⇒ **过几天再跑，夹具全成了过去时刻** ⇒ 被「只看未来到期」的 filter 滤空 ⇒ 返回 `undefined` ⇒ 报 `Cannot read properties of undefined`。**修法：夹具显式传 `nowMs: NOW`**（生产语义是对的，不该为它兜底）。 |
+| 2 | `balance-disk-cache` ×2 | **测试腐坏**（观测量选错） | 判据读的是**文件顶层 `at`**，而它是 `flushDisk(now = Date.now())` ⇒ **同一毫秒内两次写盘 `at` 相同**。实测连跑 20 轮有 **15 轮**前后相同 ⇒ 反向守卫随机假红。**修法：`vi.spyOn(Date,'now')` 装受控时钟**，推进后才前进。 |
+| 3 | `model-catalog-parity`（`magicrewintl`） | **测试腐坏**（串了真网络） | 夹具给了 `resolveCredential`（假 jwt）⇒ 适配器走「有凭据就真拉」那条腿 ⇒ **真发 HTTPS**（实测国内站 228ms / 国际站 1s+）⇒ 全量满载时撞 5 秒 `testTimeout`。**修法：注入恒定拒绝的 `OFFLINE_FETCH`**（仍覆盖「远端失败 ⇒ 回退静态表」这条真实生产路径）。 |
+| 4 | `raccoon-authorize`（连接数上限） | **测试腐坏**（夹具根本没造出慢连接） | 用 `http.request` + `req.write()` 造「慢连接」，但 `http.request` 一调就把请求头**发完了** ⇒ 服务端收到的是**完整请求**、立刻回 400 并释放连接 ⇒ 第 9 个连接照样 200。实测服务端日志 8 条全是 `url="/auth/callback"`（完整）。**修法：改用裸 `net.connect` 发半截请求头**（永不结束）。⚠️ 改完后 `maxConnections = 8 → 100` 的变异**有牙**（变红），改之前**无牙**。 |
+| 5 | `autoclawintl-zai-wiring`（失败后重试） | **★ 真 bug** | 回环登录服务跑在**固定端口**（`18432`，随机端口会被 Z.ai 以 `Redirect URI not registered` 拒），且响应用 **keep-alive** ⇒ 第一轮的 socket 留在客户端池里，`close()` 后池子不知道 ⇒ **第二轮取到死 socket** ⇒ `other_end closed`。**修法：`res.setHeader('Connection','close')`**（与 `raccoon-authorize` 同一处方）。 |
+
+**五条可复用的判据（都是本轮实测，不是推理）**：
+
+1. **「过一阵就红」先怀疑夹具的日期，不是被测代码** —— `Date.now()` 与写死的
+   `NOW` 混用是最常见的一种；凡是「算未来/过期」的函数，夹具**必须**把 `nowMs` 钉住。
+2. **观测量不能用粗粒度时钟** —— 墙钟毫秒不能当「写没写盘」的证据（15/20 碰撞）。
+   要么受控时钟，要么换成**语义字段**。
+3. **单测里任何 `resolveCredential` 非 `undefined` 都要问一句「会不会真发请求」** ——
+   「有凭据 ⇒ 真拉」是多数适配器的第 ② 条腿，夹具给假凭据就等于开了一扇网络门。
+4. **造「慢连接」不能用 `http.request`** —— 它的 API 自己把请求发完。要真的半截
+   连接只能用裸 `net`；改完**必须做变异验证**（把 `maxConnections` 改大，看会不会红），
+   否则你无法知道旧夹具测的是不是空气。
+5. **固定端口的回环服务必须 `Connection: close`** —— keep-alive + 固定端口 +
+   重启服务 = 死 socket 复用，这是**确定性**失败，不是偶发。
+
+## ⚠️⚠️ 宿主 `0.2.2-rc.2+` 收窄 `LlmError.code` ⇒ 本仓 132 个 TS2345（issue #211，2026-12-02）
+
+### 事实（报障者实测，两端各编一次）
+
+| 宿主 | `tsc -p tsconfig.json --noEmit` |
+|---|---|
+| `0.2.2-rc.1` | **0 错** |
+| `0.2.2-rc.5` | **132 个 TS2345**（29 文件） |
+
+根因：rc.2 起 `dsh-llm` 把 `LlmError` 的 `code` 从 `string` 收窄成封闭表
+`BuiltinLlmFailureCode = keyof typeof LLM_FAILURE_CODES | \`HTTP_${number}\``。
+本仓用了 `QUOTA_EXCEEDED`(59) / `QUEUE`(13) / `PERMISSION_DENIED`(11) / `BAD_REQUEST`(6) … 等**不在表里**的码。
+
+**⚠️ 这些码不能改成宿主常量**：`QUOTA_EXCEEDED` → `QUOTA` 会让 DSH 客户端
+（`packages/client/ui-chat/src/client/apply.ts` 的 `if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA')`）
+**吞掉带解禁时间的文案**（Gitee IKJVCW 的既有实测结论；rc.5 仍然如此）。
+
+**⚠️ 这是纯类型问题，不是运行时**：rc.5 的 `LlmError` 构造函数只校验 code 是非空字符串、**不查表**；
+`DEFAULT_RETRYABLE_CODES` 与 rc.1 逐字相同 ⇒ 重试行为不变。
+
+### 已做（`961659a2`）
+
+`tsconfig.json` 打开 `"noEmitOnError": true`。**理由不是洁癖**：`tsc` 默认「有类型错误也照常 emit」
+⇒ rc.5 下 `npm run build` **退出码 2 但仍写出 lib/**，且只写能过的文件 ⇒ **产物新旧混装、零提示**
+（报障者实测 `lib/index.js` 照样生成、新代码也在里面）。这是最坏形态。
+
+**副作用是好的**（同一轮实测登记）：`prepare` 是 `tsc && copy-assets && build:client` 串联
+⇒ `tsc` 失败时后两步也不跑 ⇒ **整个 `lib/` 停在上一次成功构建的状态**
+（用户拿到的是一个**自洽的旧版本**，而不是混合体）。
+
+### 待做：132 处的类型适配（取向已定）
+
+**运行时码一字不改，只让类型过。** 关键约束（两条都是实测踩出来的）：
+
+1. **不能硬编码 `BuiltinLlmFailureCode`** —— 该类型名 **rc.1 不存在**，硬编码就等于砍掉 rc.1 支持。
+   可移植写法：`type LlmFailureCode = ConstructorParameters<typeof LlmError>[1]`（**两端都成立**，已实测 rc.1/rc.5 各 EXIT=0）。
+2. **守卫不能 `import { LLM_FAILURE_CODES }`** —— 该导出**也是 rc.2+ 才有**，rc.1 下 `TS2614`。
+   可移植写法：`import * as llm` + `(llm as Record<string, unknown>).LLM_FAILURE_CODES`（rc.1 下为 `undefined`）。
+
+**守卫要有牙，必须做两份**：
+- **A（rc.5 运行时）**：跑单测时断言我们的码**不在**宿主表里 ⇒ 上游哪天把 `QUOTA_EXCEEDED` 收进表就红；
+- **B（版本无关）**：断言**本仓码集常量**与**基线快照**逐字一致 ⇒ 我们哪天误改成 `QUOTA` 就红。
+  （`A` 在 rc.1 下是空转的 —— 宿主没有表，无从判「在不在表里」，所以必须有 `B`。）
+
+**落地形态（建议）**：把断言与 helper **单独成文件**（如 `src/hub-failure-code.ts`），文件头写明
+「这是 rc.2+ 的临时适配点，宿主一旦提供正式失败码出口就整个文件删掉」。
+⚠️ 改面很大（326 处 `new LlmError`、55 个文件 import 自 `dsh-llm`）⇒ **应单独一个 PR**，
+并按「两端都能编译」验收（rc.1 零回归 + rc.5 0 错）。
+
+## ⚠️⚠️ 虚拟适配器重入 `ctx.llm.stream()` 丢身份 ⇒ 与 `llm/stream` 中间件互递归 OOM（GitHub #214，2026-12-03）
+
+### 事实（报障者实测，单请求单进程）
+
+| 选择 | `llm/stream` 监听器进入次数 |
+|---|---|
+| `aggregate/auto` | **1402** |
+| `aggregate/deepseek-v4-1-flash`（也是虚拟模型） | **1402** |
+| `jet-hub-auto/auto` | **1402** |
+| `workbuddy/…` / `codearts/…`（直连） | 2 |
+
+递归到上限即 `RangeError: Maximum call stack size exceeded` + 堆 OOM（exit 134，约 4 GB）。
+
+### 机制
+
+1. 宿主 `ctx.llm.stream()` **总是**跑 `llm/stream` waterfall（`streamWithRegistration`），
+   **适配器内部调用同一入口也会再跑一遍**，没有「已在适配器内就跳过」的豁免；
+2. 本插件两个虚拟适配器用**展开造新对象**后重入：
+   `aggregate-adapter.ts` 的 `{ ...options, provider, model }` 与 `auto-adapter.ts` 的同型写法；
+3. 中间件把重入标记打在**自己造的那个 options 对象**上（`WeakSet`），
+   而展开出来的**是新对象** ⇒ 身份判据失效 ⇒ 中间件再包一层 ⇒ 无限互递归。
+
+### ⚠️ 本插件已有上下文标记，但**没用于阻止重入**
+
+`src/aggregate-dispatch-context.ts` 的 `isInsideAggregateDispatch()` / `bindAggregateDispatch()`
+（`AsyncLocalStorage`）——注释里已写明「聚合经宿主公共入口派发，中间要过 `llm/stream` 中间件」，
+说明这条路径**当时就意识到了**；但使用点只有两处「把上游排队改判成候选失败」：
+`llm-adapter.ts` 与 `qoder-adapter.ts`。
+
+`src/auto-adapter.ts`（`jet-hub-auto/*`）**完全没有用这套标记**（连 ALS 都没引入）。
+
+⇒ 所以「补标记」只是让下游判据对 `jet-hub-auto/*` 也生效（与 `aggregate/*` 对齐），
+**不是**根因修复：真正阻断互递归需要「适配器重入时绕过瀑布」，
+而**宿主当前不提供该 API**（`dsh-llm` 的 `stream()` 必然过瀑布）。
+
+### 三条候选路线（取向未定，先记事实）
+
+| 路线 | 可行性 | 代价 |
+|---|---|---|
+| **A. 给 `auto-adapter` 补 `bindAggregateDispatch`** | 立即可做 | **有行为副作用**：标记的既有语义是「聚合派发中 ⇒ 排队改判成候选失败」，`auto` 挂上后同一条排队路径的处置会变；必须按 `aggregate-adapter` 的「只在还有下一个候选时才挂」口径逐格对齐，否则会把可恢复的排队翻成硬失败 |
+| **B. 专用派发入口（不回到公共入口）** | **需宿主支持** | 最彻底；等 `dsh-llm` 提供 `streamNested()` / 绕过瀑布的入口 |
+| **C. 跨插件约定字段（如 `__jetHubNested`）** | 需生态统一 | 单方面加字段只有自己认，中间件仍会包 |
+
+**注意**：下游 `dsh-model-fallback-queue` 已在 **queue 侧**用 `AsyncLocalStorage` 做了重入守卫
+（临时缓解，登记于 HelloQingTao/dsh-model-fallback-queue#6）——但那是下游打补丁，
+queue 一升级就会被覆盖，**不能当本插件不修的理由**。
+
+### 为什么这条不能靠「让用户别装中间件」绕过
+
+`aggregate/*` 与 `jet-hub-auto/*` 是**界面上的普通模型条目**，用户无法从名字判断
+「哪些是会重入的虚拟模型」；且中间件类插件（fallback / 重试 / 路由）是常见组合。
+⇒ 这是「两个都正常的东西放在一起就崩」的形态，必须在任一侧加结构性防线。
+
+### 后续（2026-12-04）：下游已自行修复，本仓**不改代码**
+
+`dsh-model-fallback-queue` **v0.3.10** 已在 queue 侧加 `AsyncLocalStorage` 重入守卫
+（作者在 issue #214 回评确认，release 链接同日）。实测它把 `llm/stream` 监听器进入次数
+从 **1402 次降到 3 次**，三类虚拟模型（`aggregate/auto`、`aggregate/<具名>`、`jet-hub-auto/auto`）
+都能正常出结果，直连仍是 2 次、无回归。
+
+⇒ **本仓侧结论不变、但不再需要为 OOM 改码**：
+
+| 路线 | 现在的状态 |
+|---|---|
+| A（给 `auto` 补 `bindAggregateDispatch`）| **仍不做** —— 作者核出 `auto-adapter` 全文无「排队」类别，挂标记等于凭空引入新错误类别 |
+| B（宿主提供嵌套派发入口）| **仍需推动** —— 中间件各自写对守卫只能做到「自保」，生态里只要有一个插件用对象身份做判据，同类 OOM 会在别的组合复现 |
+| C（`__dshVirtualDispatch` 约定字段）| 只作**草案**留在本文档；单方面发字段等于让所有中间件（含重试/限流/计量/审计）跳过该派发 |
+
+⚠️ 但 **`finish` 收尾那类缺陷与本修复无关**：queue「拿到 `finish` 就 `return`」的行为
+**没有变**（它的 v0.3.10 修的是重入，不是收尾）⇒ 本仓把 `activeProviderByModel` 的提交
+提前到 `finish` 交出之前（`34540592`）**仍然必要**。任何「提前收工」的中间件都会截断
+下游 `finish` 之后的收尾（账本落盘、统计上报、缓存写入）—— 这条教训与 B 无关，长期有效。
+
+## ModelScope（魔搭）国际版 `modelscope.ai` 与国内版**完全同构**（issue #215，2026-12-04 真机实测）
+
+## ⚠️ 国际版（`modelscope.ai`）与国内版**完全同构**（2026-12-04 真机实测，issue #215）
+
+报障者给的临时 API Key 实测：**三个端点逐字段同构，只有 host 的 TLD 不同**。
+
+| 用途 | 国内版 | 国际版（实测 200） |
+|---|---|---|
+| 推理 / 模型目录 | `https://api-inference.modelscope.cn/v1` | `https://api-inference.modelscope.ai/v1` |
+| 余额（魔粒） | `https://www.modelscope.cn/openapi/v1/magicubes/balance` | `https://www.modelscope.ai/openapi/v1/magicubes/balance` |
+| 流水（签到判定用） | `https://www.modelscope.cn/openapi/v1/magicubes/transactions` | `https://www.modelscope.ai/openapi/v1/magicubes/transactions` |
+
+实测响应（`success:true, data:{total_balance, available_balance, frozen_amount, is_disabled}`）与国内版
+**字段名逐个一致**；模型 id **同样带命名空间**（如 `zai-org/GLM-5.2`、`stepfun-ai/Step-5-Preview`）；
+`POST /v1/chat/completions` 返回标准 OpenAI 响应（含 `reasoning_content`）。
+
+⇒ **接入国际版不需要新协议**：只需
+`ModelscopeProduct` 多一份常量（`baseUrl` / `balanceUrl` / `siteBase` 换 `.ai`）+
+registry 一条 + runtime 注册 + adapter 实例；`credits` / `checkin` 链路可整条复用。
+
+### 待实施清单（本轮未做，`master` 保持在 `34540592`）
+
+1. `src/modelscope-product.ts`：接口加 `siteBase`（现在 `modelscope-checkin.ts` 里硬编码
+   `MODELSCOPE_SITE = 'https://www.modelscope.cn'`）+ 新增 `MODELSCOPE_INTL`；
+2. `src/modelscope-checkin.ts`：`MODELSCOPE_SITE` 改为从 product 取（否则国际版签到打到国内站）；
+3. `src/provider-registry.ts`：新增 `modelscopeintl` 条目（`channel: true`、`credits`、`checkin` 能力位
+   **已实测为真**，不是猜的）；
+4. `src/index.ts` / `provider-runtime.ts`：注册 auth / credits / expiry / adapter 实例
+   （**账本与冷却必须按 id 分开**：`MODELSCOPE` 与 `MODELSCOPE_INTL` 是两家）；
+5. 对拍用例：注册表 ↔ runtime 一致（漏一家点名）、双站隔离（国际版的账本/冷却不污染国内版）。
+
+⚠️ **不要把测试用的临时 Key 写进仓库或用例**；接入验证请用自己的凭据跑一次性探针。

@@ -21,69 +21,120 @@ import { sanitizePreferredRotation } from '../../src/jet-hub-store.js'
 const SRC = join(process.cwd(), 'plugin-src', 'client', 'usage-badge.js')
 const source = readFileSync(SRC, 'utf8')
 
-describe('sanitizePreferredRotation —— 两种格式并存', () => {
-  it('★ 新格式 `{position, at}` ⇒ 原样保留', () => {
-    const out = sanitizePreferredRotation({ p: { s: { position: 2, at: 100 } } })
-    expect(out.p?.s).toEqual({ position: 2, at: 100 })
+describe('sanitizePreferredRotation —— 2026-11-20 起只认一种格式', () => {
+  /**
+   * ★★★ 用户决定「最彻底」：
+   * 「做成最彻底的方法就行，清除已选的起点，回归默认，等用户重新选就可以生效新的」
+   *
+   * ⇒ 只保留 `{ position, at, tierAtSelection }`，其余**一律丢弃**。
+   * 丢弃后回落「默认起点」，用户重选一次即写入完整条目。
+   */
+  it('★★ 新格式（含档位快照）⇒ 原样保留', () => {
+    const out = sanitizePreferredRotation({ p: { s: { position: 2, at: 100, tierAtSelection: 'imminent' } } })
+    expect(out.p?.s).toEqual({ position: 2, at: 100, tierAtSelection: 'imminent' })
   })
 
-  it('★ 旧格式 `{accountId, at}` ⇒ **仍可读**（升级用户不丢设置）', () => {
-    const out = sanitizePreferredRotation({ p: { s: { accountId: 'acc-1', at: 100 } } })
-    expect(out.p?.s).toEqual({ accountId: 'acc-1', at: 100 })
+  it('★★★ 旧格式 {accountId, at} ⇒ 丢弃（无位次、无档位）', () => {
+    expect(sanitizePreferredRotation({ p: { s: { accountId: 'acc-1', at: 100 } } })).toEqual({})
   })
 
-  it('★ 更旧的裸字符串 ⇒ 补 at=0', () => {
-    const out = sanitizePreferredRotation({ p: { s: 'acc-1' } })
-    expect(out.p?.s).toEqual({ accountId: 'acc-1', at: 0 })
+  it('★★★ 更旧的裸字符串 ⇒ 丢弃', () => {
+    expect(sanitizePreferredRotation({ p: { s: 'acc-1' } })).toEqual({})
+  })
+
+  it('★★★ S5 格式 {position, at}（无档位快照）⇒ 丢弃', () => {
+    // ⚠️ 本次改动的核心：无档位的起点无法判断「用户当初想烧哪一档」，
+    //    任何回落都只能是猜测（回落 S5 ⇒ bug 依旧；回落「已降档」⇒ 界面与行为分叉）。
+    expect(sanitizePreferredRotation({ p: { s: { position: 2, at: 100 } } })).toEqual({})
+  })
+
+  it('★★ 非法档位值 ⇒ 丢弃整条（不保留半成品）', () => {
+    for (const bad of ['x', 0, null, {}, []]) {
+      expect(sanitizePreferredRotation({ p: { s: { position: 2, at: 100, tierAtSelection: bad } } }))
+        .toEqual({})
+    }
   })
 
   it('position 非正整数 ⇒ 丢弃（不静默改成 1）', () => {
     for (const bad of [0, -1, 1.5, '2', null]) {
-      expect(sanitizePreferredRotation({ p: { s: { position: bad, at: 100 } } })).toEqual({})
+      expect(sanitizePreferredRotation({ p: { s: { position: bad, at: 100, tierAtSelection: 'imminent' } } }))
+        .toEqual({})
     }
   })
 
-  it('position 合法但 accountId 也在 ⇒ **优先 position**（新格式胜出）', () => {
-    const out = sanitizePreferredRotation({ p: { s: { position: 3, accountId: 'old', at: 100 } } })
-    expect(out.p?.s).toEqual({ position: 3, at: 100 })
+  it('at 非法 ⇒ 丢弃', () => {
+    for (const bad of [-1, NaN, '1', null]) {
+      expect(sanitizePreferredRotation({ p: { s: { position: 2, at: bad, tierAtSelection: 'imminent' } } }))
+        .toEqual({})
+    }
   })
 })
 
-describe('orderCreditRows —— 双模式排序', () => {
-  const rows = [
-    { accountId: 'a', balance: { total: 100 } },
-    { accountId: 'b', balance: { total: 300 } },
-    { accountId: 'c', balance: { total: 200 } },
-  ]
+/**
+ * ★★ **2026-11-18 重写：排序口径从「积分降序」改为「后端选号机制」**。
+ *
+ * 用户要求「模式 A 统一成按积分行号机制排序，模式 B 在 A 基础上更换轮换起点」。
+ *
+ * | 模式 | 顺序 |
+ * |---|---|
+ * | A（无起点）| **档位序**：临期 → 短期 → 永久 → 不可用（同档按位次）|
+ * | B（有起点）| A 的结果再**绕一圈**，起点及其之后提到最前 |
+ *
+ * ⇒ 模式 B 现在是「A + 旋转」，不再是「保持传入顺序 + 旋转」——
+ *    这是本次改动的**核心**：让两种模式共享同一套排序，只有起点不同。
+ */
+describe('orderCreditRows —— 双模式排序（后端口径）', () => {
+  const DAY = 86_400_000
+  const NOW = Date.UTC(2026, 10, 18, 9)
+  /** 造「剩 N 天到期」的行。 */
+  const acc = (id, days) => ({
+    accountId: id,
+    balance: {
+      total: 100,
+      packages: [{
+        name: 'p', unit: 'credits', remaining: 100, total: 100, used: 0, active: true,
+        cycleStartTime: '', cycleEndTime: '', expiredTime: '',
+        ...(days === undefined ? {} : { deductionEndTime: NOW + days * DAY }),
+      }],
+      expiredTotal: 0,
+    },
+  })
+  const base = { limit: 10, windowDays: 15, imminentDays: 5, now: NOW }
+  /** a=永久(30天) b=临期(2天) c=短期(10天) */
+  const rows = [acc('a', 30), acc('b', 2), acc('c', 10)]
 
-  it('★ 默认（无 rotationStartId）⇒ **积分降序**（既有行为不变）', () => {
-    const { shown } = orderCreditRows(rows, { limit: 10 })
-    expect(shown.map((r) => r.accountId)).toEqual(['b', 'c', 'a'])
-    // 变异：改成保持原序 ⇒ 本条红
+  it('★ 默认（无 rotationStartId）⇒ **档位序**：临期 → 短期 → 永久', () => {
+    const { shown } = orderCreditRows(rows, base)
+    expect(shown.map((r) => r.accountId), 'b(临期) → c(短期) → a(永久)').toEqual(['b', 'c', 'a'])
   })
 
-  it('★ 设了起点 ⇒ **起点最前**，其余保持传入顺序（不按余额）', () => {
-    const { shown } = orderCreditRows(rows, { limit: 10, rotationStartId: 'c' })
-    expect(shown.map((r) => r.accountId)).toEqual(['c', 'a', 'b'])
-    // ⚠️ 关键：'a' 在 'b' 前面 —— **没有按余额重排**（b=300 却在后面）
-    // 变异：把 rotateRows 换成「先按余额排再旋转」⇒ 本条红
+  it('★ 设了起点且档位未变 ⇒ **起点绝对第一**（S6 的"还持有原档"分支）', () => {
+    // 档位序 b(临期) → c(短期) → a(永久)；起点 = c（短期档）
+    // ⇒ 传入 tierAtSelection='expiring' 表示「选它时就是短期档，且现在还是」
+    //   ⇒ 起点仍占首位（S5 行为保留）
+    const { shown } = orderCreditRows(rows, {
+      ...base,
+      rotationStartId: 'c',
+      tierAtSelection: 'expiring',
+    })
+    expect(shown.map((r) => r.accountId), 'c 第一，随后 b(临期) → a(永久)').toEqual(['c', 'b', 'a'])
   })
 
-  it('★ 起点在首位 ⇒ 原样（幂等）', () => {
-    const { shown } = orderCreditRows(rows, { limit: 10, rotationStartId: 'a' })
-    expect(shown.map((r) => r.accountId)).toEqual(['a', 'b', 'c'])
+  it('★ 起点在首位 ⇒ 与模式 A 完全相同（幂等）', () => {
+    const noStart = orderCreditRows(rows, base)
+    const startAtFirst = orderCreditRows(rows, { ...base, rotationStartId: 'b' })
+    expect(startAtFirst.shown.map((r) => r.accountId)).toEqual(noStart.shown.map((r) => r.accountId))
   })
 
-  it('起点不在列表（账号刚被删）⇒ **原样按传入顺序**，不回落到余额排序', () => {
-    const { shown } = orderCreditRows(rows, { limit: 10, rotationStartId: 'zzz' })
-    expect(shown.map((r) => r.accountId)).toEqual(['a', 'b', 'c'])
-    // ⚠️ 注意：这里**不是** ['b','c','a']（余额序）——
-    //    因为设了起点就走「保持传入顺序」这条腿，找不到就原样。
+  it('起点不在列表（账号刚被删）⇒ **原样按档位序**，不报错', () => {
+    const { shown } = orderCreditRows(rows, { ...base, rotationStartId: 'zzz' })
+    expect(shown.map((r) => r.accountId), '找不到起点 ⇒ 保持档位序').toEqual(['b', 'c', 'a'])
   })
 
-  it('空 rotationStartId ⇒ 按默认模式（积分降序）', () => {
-    const { shown } = orderCreditRows(rows, { limit: 10, rotationStartId: '' })
-    expect(shown.map((r) => r.accountId)).toEqual(['b', 'c', 'a'])
+  it('空 rotationStartId ⇒ 按默认模式（档位序）', () => {
+    const noStart = orderCreditRows(rows, base)
+    const emptyStart = orderCreditRows(rows, { ...base, rotationStartId: '' })
+    expect(emptyStart.shown.map((r) => r.accountId)).toEqual(noStart.shown.map((r) => r.accountId))
   })
 
   it('折叠逻辑不受排序影响', () => {
@@ -111,9 +162,36 @@ describe('两处 label 共用同一函数（防格式漂移）', () => {
     expect(source).toMatch(/accountOptionLabel\(account, reason\)/)
   })
 
-  it('★ 积分列表调它（通过 accountLabelForCredits）', () => {
-    expect(source).toMatch(/accountLabelForCredits/)
-    expect(source).toContain('accountOptionLabel(meta, reasonOf(meta))')
+  /**
+   * ★ 积分列表与下拉框必须**同源**（防格式漂移）。
+   *
+   * ## ⚠️ 2026-11-18 改：积分列表改成「两列定宽」结构后，不再直接用
+   *    `accountOptionLabel` 拼整串（那样没法给位次和账号名各自定宽）。
+   * 但其**语义必须仍然同源**，这条守卫因此改判据而不是删掉：
+   *
+   * | 函数 | 用途 | 共同点 |
+   * |---|---|---|
+   * | `accountOptionLabel` | 下拉框（单行文本） | 都从 `account.position` /
+   * | `accountRowParts` | 积分列表（拆成两列） | `account.nickname` / `reasonSuffix` 取值 |
+   *
+   * ⇒ 判据变成三条：①两个函数都在、②两处都调 `reasonOf`、③两处都用
+   *    `reasonSuffix` 拼后缀（同一个后缀口径）。
+   */
+  it('★ 积分列表与下拉框同源（两处都从 position/nickname/reasonSuffix 取值）', () => {
+    expect(source, '下拉框函数必须在').toMatch(/accountOptionLabel\(account, reason\)/)
+    expect(source, '积分列表的两段式函数必须在').toMatch(/accountRowParts\(account, reason\)/)
+    // ① 两处都用同一个位次来源
+    expect(source, '两处都必须用 account.position').toContain('${account.position}')
+    // ② 两处都用同一个 nickname
+    expect(source, '两处都必须用 account.nickname').toContain('${account.nickname}')
+    // ③ 两处都用同一个后缀函数（这是最容易漂移的一格）
+    const suffixUses = (source.match(/reasonSuffix\(reason\)/g) || []).length
+    expect(suffixUses, 'reasonSuffix(reason) 应出现两次（下拉框 + 积分列表）').toBeGreaterThanOrEqual(2)
+    // ④ 积分列表的每一行都由 rowMetaOf 查到 meta 后再算（不能跳过 meta 直接拼）
+    expect(source, '账号行必须通过 rowMetaOf 取 meta').toContain('rowMetaOf(row)')
+    // ⚠️ 2026-11-18：reason 先算出来（同一份 reasonOf 结果既判灰化、也拼后缀）
+    expect(source, '拿到 meta 后必须先算 reason').toMatch(/const reason = meta === null \? null : reasonOf\(meta\)/)
+    expect(source, '再用 reason 调 accountRowParts').toMatch(/accountRowParts\(meta, reason\)/)
   })
 
   it('★ 用的是「位次」而不是「账号」', () => {
@@ -124,7 +202,7 @@ describe('两处 label 共用同一函数（防格式漂移）', () => {
 
   it('★ 后缀保留全角括号', () => {
     expect(source).toContain("return '（本模型限流）'")
-    expect(source).toContain("return '（无临时积分）'")
+    expect(source).toContain("return '（无短临积分）'")
   })
 })
 
@@ -144,65 +222,32 @@ describe('位次按「默认顺序」算，不随起点漂移', () => {
     expect(codeLines.some((line) => /shown\.map\(\(row,\s*i\)/.test(line))).toBe(false)
   })
 })
+/**
+ * ⚠️ **2026-11-20：原来那组「裸字符串不得让 in 运算符抛错」的用例已整块删除**。
+ *
+ * 那组守的是 `preferredRotationFor` 里的三支兼容判断（真实缺陷 2026-11-10：
+ * `'accountId' in entry` 对裸字符串抛 TypeError ⇒ 下拉框永远显示默认）。
+ *
+ * 本次改动的目标是**清除旧格式** ⇒ `sanitizePreferredRotation` 丢弃一切
+ * 没有 `position` / `tierAtSelection` 的条目 ⇒ 旧条目**进不了缓存** ⇒
+ * 兼容代码已删 ⇒ 该缺陷的成因被**结构性消除**。
+ *
+ * 新的守卫比原来更强（见上面 describe 里的「旧格式 ⇒ 丢弃」两条）：
+ * 旧数据连进入的机会都没有，而不是「进去后被小心处理」。
+ */
+describe('★ 类型收敛：PreferredRotationEntry 只剩一种形态（2026-11-20）', () => {
+  const storeSource = readFileSync(join(process.cwd(), 'src', 'jet-hub-store.ts'), 'utf8')
 
-describe('⚠️ 裸字符串格式不得让 `in` 运算符抛错（真实缺陷，2026-11-10）', () => {
-  /**
-   * ## 缺陷经过
-   *
-   * 用户报障：「下拉框无论选哪项都自动回跳默认，窗口闪一下」。
-   *
-   * 根因链：
-   * 1. `state.json` 里存的是**最老格式**（裸字符串 `"buddy-53b8288f"`）；
-   * 2. `sanitizePreferredRotation` **原样保留**它（不转换）；
-   * 3. `setPreferredRotation` 里写 `'position' in current` ⇒
-   *    **对字符串用 `in` 直接抛 `TypeError`**；
-   * 4. 写入崩溃 ⇒ RPC 返错 ⇒ 前端回跳默认 + 闪一下。
-   *
-   * ⇒ 本组用例锁死：**三种格式都不得抛错**。
-   */
-  it('★ 三种格式的判断都不抛错（用 typeof 收窄）', () => {
-    const cases = [
-      ['buddy-1', 'string'],
-      [{ accountId: 'buddy-1', at: 0 }, 'legacy-object'],
-      [{ position: 2, at: 1 }, 'position-object'],
-      [undefined, 'undefined'],
-      [null, 'null'],
-    ]
-    for (const [entry] of cases) {
-      // 复现 preferredRotationFor 的三支判断 —— 不得抛
-      expect(() => {
-        if (typeof entry === 'string') return entry
-        if (typeof entry === 'object' && entry !== null && 'accountId' in entry) return entry.accountId
-        if (typeof entry === 'object' && entry !== null && 'position' in entry) return entry.position
-        return undefined
-      }).not.toThrow()
-    }
+  it('★★★ 不再有 string 分支（裸字符串格式已彻底移除）', () => {
+    const entryType = /export interface PreferredRotationEntry \{[\s\S]*?\n\}/.exec(storeSource)
+    expect(entryType, '应是 interface 而非含 string 的 union').not.toBeNull()
+    expect(entryType[0]).not.toContain('| string')
   })
 
-  it('★ 源码里不得出现裸 `in` 判断（必须先用 typeof 收窄）', () => {
-    const poolSource = readFileSync(join(process.cwd(), 'src', 'account-pool.ts'), 'utf8')
-    // 匹配 `'xxx' in entry` / `'xxx' in current` 这类，但前面没有 typeof 的
-    /**
-     * ⚠️ **必须排除注释行**（本用例第一版漏了，把注释里那句
-     * 「原写 `'accountId' in entry`」当成真实代码 ⇒ 假红）。
-     */
-    const codeLines = poolSource.split('\n').filter((line) => {
-      const t = line.trim()
-      return t.length > 0 && !t.startsWith('*') && !t.startsWith('//') && !t.startsWith('/*')
-    })
-    const risky = codeLines.filter(
-      (line) => /'[a-zA-Z]+' in (entry|current)/.test(line) && !line.includes('typeof'),
-    )
-    expect(risky).toEqual([])
-  })
-
-  it('★ `PreferredRotationEntry` 类型含 string 分支', () => {
-    const storeSource = readFileSync(join(process.cwd(), 'src', 'jet-hub-store.ts'), 'utf8')
-    expect(storeSource).toMatch(/export type PreferredRotationEntry =[\s\S]*?\| string/)
-  })
-
-  it('★ `atOf` 辅助把裸字符串当 `at = 0`（淘汰时最先丢）', () => {
-    const storeSource = readFileSync(join(process.cwd(), 'src', 'jet-hub-store.ts'), 'utf8')
-    expect(storeSource).toContain("return typeof entry === 'string' ? 0 : entry.at")
+  it('★★★ tierAtSelection 是必填字段（不是可选）', () => {
+    const entryType = /export interface PreferredRotationEntry \{[\s\S]*?\n\}/.exec(storeSource)
+    expect(entryType).not.toBeNull()
+    expect(entryType[0], 'tierAtSelection 必须必填').toMatch(/tierAtSelection: RotationStartTier/)
+    expect(entryType[0], '不得是可选的 ?:').not.toMatch(/tierAtSelection\?:/)
   })
 })

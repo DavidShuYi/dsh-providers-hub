@@ -12,7 +12,8 @@ import type { AttachmentBridge, ImageLimits } from './images.js'
 import { applyGatewayContextWindows, collectGatewayCatalogSnapshot, toGatewayModelIds, toOpenAiModels } from './models.js'
 import { effortResolutions } from './effort-view.js'
 import { CANONICAL_REASONING_EFFORTS } from '../reasoning-ladder.js'
-import { findCaseInsensitiveSuggestion, looksLikeMissingModel } from './model-errors.js'
+import { findCaseInsensitiveSuggestion, looksLikeMissingModel, upstreamStatusOrFallback } from './model-errors.js'
+import { resolveGatewayModelId } from './model-id.js'
 import {
   collectResponsesResult,
   responsesMaxOutputTokens,
@@ -22,6 +23,40 @@ import {
   type OpenAiResponsesRequest,
 } from './responses.js'
 import { collectOpenAiCompletion, failureToOpenAiError, toOpenAiSse } from './stream.js'
+
+// 魔搭的限流、无服务商等错误常发生于首帧前。若已发送 SSE 200，
+// 只解析 choices 的客户端会把错误当成空回答。两个入口共用同一迭代器，
+// 只预读一帧，后续错误仍交给各自的流式协议处理。
+export async function primeModelscopeStream(stream: AsyncIterable<StreamChunk>): Promise<AsyncIterable<StreamChunk>> {
+  const iterator = stream[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  if (first.done) throw new OpenAiGatewayError('modelscope: 上游没有返回数据', 502, 'server_error', 'empty_response')
+  const chunk = first.value
+  if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+    await iterator.return?.()
+    const { message, status, code } = chunk.reason.failure
+    // 上游 status 不能直接当网关 HTTP 状态：200/110 这类非错误码会造出
+    // 「HTTP 200 + error body」，非法值也不该透出。统一走 400–599 归一，
+    // 之外的退 502。401/403 在这里是**魔搭凭据失效**（网关自己的 key 已验过），
+    // 原样返回会被客户端误读成「网关 API Key 无效」、引导用户去改错的配置，
+    // 故归为 502（server_error）—— 与 5xx 一样属可重试的上游失败。
+    const normalized = upstreamStatusOrFallback(status)
+    const httpStatus = normalized === 401 || normalized === 403 ? 502 : normalized
+    throw new OpenAiGatewayError(message, httpStatus, 'server_error', code)
+  }
+  return (async function* () {
+    try {
+      yield chunk
+      for (;;) {
+        const next = await iterator.next()
+        if (next.done) return
+        yield next.value
+      }
+    } finally {
+      await iterator.return?.()
+    }
+  })()
+}
 
 export interface GatewayLogger {
   info(message: string): void
@@ -56,9 +91,28 @@ export interface OpenAiGatewayOptions {
    * 必须有真实 HTTP 往返才立得住。它不是面向用户的配置项，插件调用方不传。
    */
   maxBodyBytes?: number
+  /**
+   * 请求体读取的总时长 deadline（毫秒）；缺省 {@link BODY_READ_DEADLINE_MS}。
+   *
+   * 存在的唯一理由是**可测**（评审 #194 第四版）：默认 30s，「超限但客户端不发完」
+   * 的回归用例不可能真等 30s。它不是面向用户的配置项，插件调用方不传。
+   */
+  bodyReadDeadlineMs?: number
   home?: string
   env?: NodeJS.ProcessEnv
   logger?: GatewayLogger
+  /**
+   * 「目录之外仍应参与大小写归一」的模型 ID，按渠道**惰性**读取。
+   *
+   * 语义见 `resolveGatewayModelId` 的同名参数：用户在设置页关掉的模型仍可被
+   * 显式请求（网关不预检白名单），但它们必须在大小写归一里**算作存在** ——
+   * 否则隐藏 `Foo`、目录里剩 `foo` 时，`demo/Foo` 会被悄悄改写成 `demo/foo`，
+   * 用户拿到一个自己没指定的模型（这是在 PR #261 之前不存在的**行为回退**）。
+   *
+   * 缺省 = 不额外考虑黑名单项（显式请求照常发出）。插件接线的落点是
+   * `src/openai-gateway/index.ts` 的 `createOpenAiGateway({ hiddenModelIds })`。
+   */
+  hiddenModelIds?: (provider: string) => ReadonlySet<string> | undefined
   /**
    * 「允许局域网访问」设置页开关（默认 `false`）。
    *
@@ -127,6 +181,27 @@ export interface OpenAiGateway {
  * —— `tests/unit/openai-gateway-server.spec.ts` 有一条纯算术用例锁住这个关系。
  */
 export const BODY_LIMIT = 300 * 1024 * 1024
+
+/**
+ * 请求体读取的**总时长** deadline（毫秒）。
+ *
+ * ## 为什么需要它（评审 #194 第四版补）
+ *
+ * 413 的写出被延迟到 `request` 的 `end` 之后（避免与对端 FIN 抢跑导致
+ * `ECONNRESET`，见 {@link readJson} 里的说明）。但如果客户端**超限后始终不发完**，
+ * 那就永远等不到 `end` —— 旧实现最长挂到 Node 默认 `requestTimeout`（300s）
+ * 才静默断链；而更早的实现此时是**立刻**回 413。
+ *
+ * ⇒ 这里给「读取请求体」加一个总时长上限：
+ * - **已超限 + deadline 到点** ⇒ reject 413（与读完时同形状，客户端能稳定收到
+ *   `request_too_large`）；
+ * - **未超限 + deadline 到点** ⇒ 什么都不做，交给 Node 自身的 `requestTimeout`
+ *   （不在本函数里重复实现一套空闲/总时长超时）。
+ *
+ * 取 30s：正常本地完整请求体远小于此；超过者要么是极大负载（读 30s 也该够了），
+ * 要么是对端已经卡住。它是兜底而不是性能策略，不阻塞任何正常路径。
+ */
+export const BODY_READ_DEADLINE_MS = 30_000
 
 /**
  * `close()` 等待在途连接自行收尾的宽限窗口。
@@ -226,13 +301,59 @@ function jsonResponse(response: ServerResponse, status: number, value: unknown):
   response.end(body)
 }
 
-function readJson(request: IncomingMessage, signal: AbortSignal, limit: number): Promise<OpenAiChatRequest> {
+function readJson(
+  request: IncomingMessage,
+  signal: AbortSignal,
+  limit: number,
+  deadlineMs: number,
+): Promise<OpenAiChatRequest> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
     let tooLarge = false
-    const abort = () => reject(new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted'))
+    let settled = false
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    function cleanup(): void {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer)
+        deadlineTimer = undefined
+      }
+      signal.removeEventListener('abort', abort)
+    }
+    function fail(error: unknown): void {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    function succeed(value: OpenAiChatRequest): void {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    function abort(): void {
+      fail(new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted'))
+    }
     signal.addEventListener('abort', abort, { once: true })
+
+    // ⚠️ **总时长 deadline**（评审 #194 第四版补）：超限后我们只标记 `tooLarge`、
+    //    等 `end` 才 reject 413（避免中途写响应与对端 FIN 抢跑，见下方）。
+    //    但客户端**超限后始终不发完**时永远等不到 `end` ⇒ 最长挂到 Node 默认
+    //    `requestTimeout`（300s）才静默断链；而旧实现在此时是**立刻** 413。
+    //    ⇒ 到点后：已超限 ⇒ reject 413；未超限 ⇒ 交给 Node 的 requestTimeout。
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined
+      if (tooLarge) {
+        fail(new OpenAiGatewayError(
+          `request body is too large: limit is ${limit} bytes`,
+          413,
+          'invalid_request_error',
+          'request_too_large',
+        ))
+      }
+    }, deadlineMs)
+
     request.on('data', (chunk: Buffer | string) => {
       // ⚠️ 判超限后**排空但不累积，且绝不销毁 socket**（Issue IKKUBJ）。
       //
@@ -249,8 +370,45 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
       const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       size += data.length
       if (size > limit) {
+        // ⚠️⚠️ **只标记，不在这里 reject**（2026-12-12 修，实测 ECONNRESET）。
+        //
+        // ## 现象
+        //
+        // 「超出上限很多倍（跨多个 TCP 分片）」用例**偶发** `ECONNRESET`
+        // （全文件跑 5~8 次红 1 次；单独跑该用例 8/8 绿）。
+        //
+        // ## 根因（隔离实验，40 次/组）
+        //
+        // 触发条件是**客户端带 `Connection: close` + 请求体远大于上限**
+        // （该用例正是如此，测试辅助函数显式发了这个头）。客户端把 512 KiB
+        // 一次性灌完后**立刻关掉自己那一侧**；而服务端此时：
+        //
+        // | 超限后的处理 | 结果 |
+        // |---|---|
+        // | 中途 `res.writeHead(413); res.end()`，然后继续读（**本函数原实现**） | 37 ok / **3 reset** |
+        // | 中途写 413 并 `req.destroy()`（即 IKKUBJ 修复前的写法） | 9 ok / **31 reset** |
+        // | **读到 `end` 之后再写 413**（现在这个） | **40 ok / 0 reset** |
+        //
+        // 机制：服务端在**数据流中途**写响应，会和客户端「写完就关」的 FIN 抢跑；
+        // 一旦响应字节还没落到客户端就撞上对端 FIN/RST，内核会把它报成
+        // `ECONNRESET`——于是**已经判对的 413 送达不了**，和 IKKUBJ 当初的症状同形。
+        // 继续排空（`resume`）**不能**解决它：实验里 A 组排空了照样 3/40 重置。
+        //
+        // ⇒ 正确顺序是「先把这个请求体读完丢弃，再写 413」。代价是要读走整段
+        // 超限负载（本来 flowing 模式下也会被读走），换来的是 413 稳定送达。
+        // ⚠️ 唯一的例外是**读取 deadline 到点**（见 {@link BODY_READ_DEADLINE_MS}）：
+        //    客户端超限后始终不发完时不能无限等 `end`，此时宁可中途写 413
+        //    （否则会挂到 Node 默认 300s 的 `requestTimeout` 后静默断链）。
         tooLarge = true
-        reject(new OpenAiGatewayError(
+        return
+      }
+      chunks.push(data)
+    })
+    request.on('error', (error) => fail(error))
+    request.on('end', () => {
+      // 超限的判定**推迟到这里**才 reject —— 理由见上面 `tooLarge = true` 处。
+      if (tooLarge) {
+        fail(new OpenAiGatewayError(
           `request body is too large: limit is ${limit} bytes`,
           413,
           'invalid_request_error',
@@ -258,17 +416,12 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
         ))
         return
       }
-      chunks.push(data)
-    })
-    request.on('error', reject)
-    request.on('end', () => {
-      signal.removeEventListener('abort', abort)
       try {
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('body must be an object')
-        resolve(value as OpenAiChatRequest)
+        succeed(value as OpenAiChatRequest)
       } catch {
-        reject(new OpenAiGatewayError('request body must be valid JSON'))
+        fail(new OpenAiGatewayError('request body must be valid JSON'))
       }
     })
   })
@@ -291,6 +444,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const apiKey = loadOrCreateApiKey(getHome(options), env)
   const key = apiKey.value
   const bodyLimit = options.maxBodyBytes ?? BODY_LIMIT
+  const bodyDeadlineMs = options.bodyReadDeadlineMs ?? BODY_READ_DEADLINE_MS
   const logger = options.logger ?? defaultLogger
   let server: Server | undefined
   /**
@@ -334,6 +488,27 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const active = new Set<AbortController>()
 
   const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+  /**
+   * 目录降级告警的**按渠道去重**集合。
+   *
+   * ⚠️ 去重是必需的，不是优化：目录读超时/读失败是**上游状态**，而客户端每一轮
+   * 请求都会再撞一次。不去重时一个掉线的渠道会把日志刷成一片，真正要看的信息被
+   * 埋掉（本仓库已有同型教训：思考档位的 `translated` 走 `info` 正是为了不刷屏）。
+   *
+   * 键里带上 `reason`：同一渠道「超时」与「失败」是两件不同的事，混成一个键会
+   * 让后发生的那一种永远看不见。
+   */
+  const degradedReported = new Set<string>()
+  const reportDegrade = (provider: string, reason: 'timeout' | 'error'): void => {
+    const key = `${reason}:${provider}`
+    if (degradedReported.has(key)) return
+    degradedReported.add(key)
+    logger.warn(
+      `[openai-gateway] ${provider} 目录${reason === 'timeout' ? '读取超时（2s）' : '读取失败'}：`
+      + '本次请求按客户端给出的模型名原样路由（未能纠正大小写）',
+    )
+  }
 
   const handleModels = async (response: ServerResponse): Promise<void> => {
     // ⚠️ 走 collectGatewayCatalogSnapshot 而不是裸采集：这条链路上有四个调用点
@@ -395,7 +570,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
           // 可以直接抄进 OpenAI 客户端的规范名；`efforts` 为空时它也为空
           // （该模型不声明档位 → 网关不下发任何档位，按模型默认走）。
           openai_efforts: reasoning?.openai_efforts ?? [],
-          resolutions: effortResolutions(declared),
+          resolutions: effortResolutions(declared, model.provider),
         }
       }),
     })
@@ -426,7 +601,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   /**
    * 失败时给出「你是不是想用 X」的建议。
    *
-   * ⚠️ **目录只在出错时才去查**（正常请求零额外开销），且用的是与
+   * ⚠️ **全量纠错目录只在出错时才去查**，且用的是与
    * `/v1/models` 完全相同的采集器 —— 建议里给出的 ID 必须真能被网关接受，
    * 两处各查一遍必然漂移，而漂移的症状是「按提示改了还是不行」。
    */
@@ -605,10 +780,29 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
     )
   }
 
+  const resolveRoute = async (body: { model?: unknown }, signal: AbortSignal) => {
+    // 两种请求转换器都会再次读取 body.model，必须与元信息、响应和用量使用同一 ID。
+    if (typeof body.model === 'string') {
+      const id = await resolveGatewayModelId(options.llm, body.model, options.hiddenModelIds, reportDegrade)
+      if (signal.aborted) throw new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted')
+      if (id === null) {
+        // ⚠️ 文案是**英文**且带「渠道前缀」：这条 message 会原样展示给终端用户，
+        // 而它是整个网关唯一的中文文案（其余 60+ 条全英文）。歧义可以发生在
+        // 渠道段（`Demo` vs `demo`）也可以发生在模型段，故两个位置都点名。
+        throw new OpenAiGatewayError(
+          'model id (or provider prefix) is ambiguous: several candidates differ only by case; '
+          + 'use the exact spelling from /v1/models',
+          400, 'invalid_request_error', 'ambiguous_model')
+      }
+      body.model = id
+    }
+    return parseModelRoute(body.model)
+  }
+
   const handleChat = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
-      const body = await readJson(request, signal, bodyLimit)
-      const route = parseModelRoute(body.model)
+      const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs)
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         body.reasoning_effort, modelInfo, route.provider, route.model, (notice) => logEffortNotice(route, notice),
@@ -621,9 +815,10 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
         bridge: options.attachments,
         limits: options.imageLimits,
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      let stream = options.llm.stream(markGatewayChannel(generate))
       const fullId = `${route.provider}/${route.model}`
       if (body.stream === true) {
+        if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 同 `handleResponses` 的缺陷（Gitee issue IKQODR 缺陷 1 §4.3）：
         //
@@ -667,8 +862,8 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
    */
   const handleResponses = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
-      const body = await readJson(request, signal, bodyLimit) as OpenAiResponsesRequest
-      const route = parseModelRoute(body.model)
+      const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs) as OpenAiResponsesRequest
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         responsesReasoningEffort(body), modelInfo, route.provider, route.model,
@@ -691,12 +886,13 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
           + ' 无法用 DSH 的 ToolSchema 表达，已从本次请求丢弃',
         )
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      let stream = options.llm.stream(markGatewayChannel(generate))
       const fullId = `${route.provider}/${route.model}`
       // 响应 id 由网关生成：本网关**无状态**，这个 id 只用于客户端关联，
       // 不能拿它回来查（`GET /v1/responses/{id}` 一律 404）。
       const responseId = `resp_${randomUUID().replaceAll('-', '')}`
       if (body.stream === true) {
+        if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 必须区分「循环为什么结束」（Gitee issue IKQODR 缺陷 1，用户报障）：
         //

@@ -1,13 +1,14 @@
 {
   "name": "dsh-providers-hub",
-  "version": "0.2.1-rc.3",
+  "version": "0.3.0-rc.2",
   "description": "DeepSeek Harness plugin: one hub for AI coding providers — account login, multi-account pools, silent credential refresh, credit claiming, and a local OpenAI-compatible gateway",
   "type": "module",
   "main": "lib/index.js",
-  "types": "lib/types/index.d.ts",
+  "types": "lib/index.d.ts",
+  "icon": "./icon.svg",
   "exports": {
     ".": {
-      "types": "./lib/types/index.d.ts",
+      "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
     "./client": "./lib/client/jet-hub.js",
@@ -17,7 +18,10 @@
   "files": [
     "lib",
     "locale/*.json",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "docs/DETAIL.md",
+    "docs/DETAIL.zh.md",
+    "icon.svg"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -28,8 +32,11 @@
     "prepare": "tsc -p tsconfig.json && node scripts/copy-assets.mjs && node plugin-src/client/build.mjs && node scripts/sync-bootstrap-lib.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
+    "check:dsh-versions": "node scripts/check-dsh-versions.mjs",
     "pretest": "npm run typecheck:tests",
     "test": "vitest run",
+    "shot:label": "vitest run --config vitest.shot.config.ts",
+    "shot:label:measure": "node tools/measure-model-label.mjs",
     "test:e2e:login": "cross-env DSH_CODEARTS_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/login.e2e.spec.ts",
     "test:e2e:officeace": "cross-env DSH_OFFICEACE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/officeace-incognito-login.e2e.spec.ts",
     "test:e2e:officeace-abandoned": "cross-env DSH_OFFICEACE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/officeace-abandoned-login.e2e.spec.ts",
@@ -37,6 +44,7 @@
     "test:e2e:officeace-jar": "cross-env DSH_OFFICEACE_JARPROBE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/officeace-jar-isolation.e2e.spec.ts",
     "test:e2e:buddy": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-models.e2e.spec.ts",
     "test:e2e:buddy-cache": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-cache-probe.e2e.spec.ts",
+    "test:e2e:buddy-flash-conversation": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-flash-conversation.e2e.spec.ts",
     "test:e2e:trae-cache": "cross-env DSH_TRAE_E2E=1 DSH_TRAE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/trae-cache-probe.e2e.spec.ts",
     "test:e2e:zcode-identity": "cross-env DSH_ZCODE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/zcode-identity-probe.e2e.spec.ts",
     "test:e2e:zcode-claim": "cross-env DSH_ZCODE_E2E=1 DSH_ZCODE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/zcode-claim-probe.e2e.spec.ts",
@@ -48,6 +56,7 @@
     "test:e2e:codearts": "cross-env DSH_CODEARTS_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/v4-models.e2e.spec.ts tests/e2e/v4-large-write.e2e.spec.ts tests/e2e/codearts-ua-probe.e2e.spec.ts",
     "test:e2e:codearts-credits": "cross-env DSH_CODEARTS_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/codearts-credits-probe.e2e.spec.ts",
     "test:e2e:codearts-claim": "cross-env DSH_CODEARTS_E2E=1 DSH_CODEARTS_CLAIM_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/codearts-claim-probe.e2e.spec.ts",
+    "test:e2e:codearts-model-desc": "cross-env DSH_CODEARTS_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/codearts-model-desc-probe.e2e.spec.ts",
     "test:e2e:workbuddy-claim": "cross-env DSH_WORKBUDDY_CLAIM_E2E=1 DSH_WORKBUDDY_CLAIM_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/workbuddy-claim-probe.e2e.spec.ts",
     "test:e2e:lobsterai": "cross-env DSH_LOBSTERAI_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/lobsterai-probe.e2e.spec.ts",
     "test:e2e:lobsterai-claim": "cross-env DSH_LOBSTERAI_E2E=1 DSH_LOBSTERAI_CLAIM_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/lobsterai-claim-probe.e2e.spec.ts",
@@ -57,6 +66,7 @@
     "test:e2e:qodercn": "cross-env DSH_QODERCN_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/qodercn-probe.e2e.spec.ts",
     "test:e2e:qodercn-credits": "cross-env DSH_QODERCN_E2E=1 DSH_QODERCN_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/qodercn-credits-probe.e2e.spec.ts",
     "test:e2e:qodercn-chat": "cross-env DSH_QODERCN_CHAT_E2E=1 DSH_QODERCN_CHAT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/qodercn-chat-probe.e2e.spec.ts",
+    "test:e2e:qoder-hungerg": "cross-env DSH_QODER_HUNGERG_E2E=1 DSH_QODER_HUNGERG_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/qoder-hungerg.e2e.spec.ts",
     "test:e2e:trae": "cross-env DSH_TRAE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/trae-probe.e2e.spec.ts",
     "test:e2e:trae-claim": "cross-env DSH_TRAE_E2E=1 DSH_TRAE_CLAIM_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/trae-claim-probe.e2e.spec.ts",
     "test:e2e:trae-channels": "cross-env DSH_TRAE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/trae-channels-probe.e2e.spec.ts",
@@ -71,6 +81,7 @@
     "test:e2e:opencode-account-chat": "cross-env DSH_OPENCODE_ACCOUNT_E2E=1 DSH_OPENCODE_ACCOUNT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/opencode-account-probe.e2e.spec.ts",
     "test:e2e:cline-chat": "cross-env DSH_CLINE_CHAT_E2E=1 DSH_CLINE_CHAT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/cline-chat-probe.e2e.spec.ts",
     "test:e2e:raccoon": "cross-env DSH_RACCOON_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/raccoon-probe.e2e.spec.ts",
+    "test:e2e:raccoon-authorize": "cross-env DSH_RACCOON_AUTHORIZE_E2E=1 DSH_RACCOON_AUTHORIZE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/raccoon-authorize-probe.e2e.spec.ts",
     "test:e2e:raccoon-chat": "cross-env DSH_RACCOON_CHAT_E2E=1 DSH_RACCOON_CHAT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/raccoon-chat-probe.e2e.spec.ts",
     "test:e2e:raccoon-tools": "cross-env DSH_RACCOON_TOOLS_E2E=1 DSH_RACCOON_TOOLS_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/raccoon-tools-probe.e2e.spec.ts",
     "test:e2e:minimax": "cross-env DSH_MINIMAX_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/minimax-probe.e2e.spec.ts",
@@ -85,7 +96,11 @@
     "test:e2e:accio-chat": "cross-env DSH_ACCIO_CHAT_E2E=1 DSH_ACCIO_CHAT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-chat-probe.e2e.spec.ts",
     "test:e2e:accio-tools": "cross-env DSH_ACCIO_TOOLS_E2E=1 DSH_ACCIO_TOOLS_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-tools-probe.e2e.spec.ts",
     "test:e2e:accio-refresh": "cross-env DSH_ACCIO_REFRESH_E2E=1 DSH_ACCIO_REFRESH_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-refresh-probe.e2e.spec.ts",
-    "test:e2e:accio-image": "cross-env DSH_ACCIO_IMAGE_E2E=1 DSH_ACCIO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-image-probe.e2e.spec.ts"
+    "test:e2e:accio-image": "cross-env DSH_ACCIO_IMAGE_E2E=1 DSH_ACCIO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-image-probe.e2e.spec.ts",
+    "test:e2e:deveco": "cross-env DSH_DEVECO_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/deveco-chat-probe.e2e.spec.ts",
+    "test:e2e:doubao-image": "cross-env DSH_DOUBAO_IMAGE_E2E=1 DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/doubao-image-probe.e2e.spec.ts",
+    "test:e2e:trae-agent-task": "cross-env DSH_TRAE_E2E=1 DSH_TRAE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/trae-agent-task-probe.e2e.spec.ts",
+    "test:e2e:qwenwork": "cross-env DSH_QWENWORK_E2E=1 DSH_QWENWORK_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/qwenwork.e2e.spec.ts"
   },
   "dsh": {
     "bundle": {
@@ -104,9 +119,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-commands": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-credentials": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-llm": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
+    "@deepseek-ai/dsh-commands": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-credentials": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "dependencies": {
@@ -119,6 +134,7 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
     "@deepseek-ai/dsh-agent": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
+    "@deepseek-ai/dsh-app-boot": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-commands": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1",

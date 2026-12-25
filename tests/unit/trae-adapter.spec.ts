@@ -71,7 +71,13 @@ function makeAdapter(options: {
     multimodal?: boolean
     /** `display_config.tool_response_multimodal` —— 工具结果内嵌图能否回传。 */
     toolResponseMultimodal?: boolean
+    /** 闲时折扣（`activity_discount.data.off_peak` 的已解析形状）。 */
+    offPeakDiscount?: Record<string, unknown>
   }>
+  /** 注入时钟（徽标必须在**装配时刻**吃它）。 */
+  now?: () => number
+  /** 覆盖 `fetchRemoteModels`（默认按 `remoteModels` 数组返回）；可用来制造失败/冷却。 */
+  fetchRemoteModels?: () => Promise<Array<{ id: string; name: string }>>
   /** 桥接图片字节（`readImage`）；省略时适配器收到图片会报「需要附件服务」。 */
   readImage?: (attachment: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   accountPool?: unknown
@@ -89,13 +95,17 @@ function makeAdapter(options: {
   })
   const refresh = vi.fn(async () => {})
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => credential,
     refresh,
     fetchImpl: fetcher as unknown as typeof fetch,
-    ...options.remoteModels === undefined
-      ? {}
-      : { fetchRemoteModels: async () => options.remoteModels! },
+    ...options.fetchRemoteModels !== undefined
+      ? { fetchRemoteModels: options.fetchRemoteModels }
+      : options.remoteModels === undefined
+        ? {}
+        : { fetchRemoteModels: async () => options.remoteModels! },
+    ...options.now === undefined ? {} : { now: options.now },
     ...options.accountPool === undefined ? {} : { accountPool: options.accountPool as never },
     ...options.readImage === undefined ? {} : { readImage: options.readImage },
     product: options.product ?? TRAE,
@@ -129,6 +139,35 @@ describe('TRAE 适配器 · providerInfo', () => {
 })
 
 describe('TRAE 适配器 · listModels', () => {
+  it('手动刷新会立即更新仍在缓存期内的远端目录', async () => {
+    const options = { remoteModels: [{ id: 'remote-1', name: 'Remote One' }] }
+    const { adapter } = makeAdapter(options)
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-1')
+    options.remoteModels = [{ id: 'remote-2', name: 'Remote Two' }]
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-1')
+    await adapter.refreshForPanel()
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-2')
+  })
+
+  it('M13：目录失败后的 30s 冷却期内，refreshForPanel 仍真打上游并恢复完整目录', async () => {
+    let calls = 0
+    const { adapter } = makeAdapter({
+      fetchRemoteModels: async () => {
+        calls++
+        if (calls === 1) throw new Error('upstream down')
+        return [{ id: 'remote-back', name: 'Remote Back' }]
+      },
+    })
+    // 第一次失败：RemoteCatalogGate 进入 30s 冷却，目录退回编译期兜底表。
+    const failed = await adapter.listModels('trae')
+    expect(calls).toBe(1)
+    expect(failed.map(m => m.id), '前置：第一次确实失败并走兜底').not.toContain('remote-back')
+    // 冷却期内（时钟未推进）手动刷新：必须 reset 冷却 → 真发一次上游 → 恢复完整目录。
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(calls, '去掉 catalogGate.reset() 后这里仍是 1').toBe(2)
+    expect((await adapter.listModels('trae')).map(m => m.id)).toContain('remote-back')
+  })
+
   it('远端可用时采信远端目录', async () => {
     const { adapter } = makeAdapter({
       remoteModels: [{ id: 'remote-1', name: 'Remote One' }],
@@ -231,6 +270,7 @@ describe('TRAE 适配器 · listModels', () => {
         throw new Error('本用例不应发起任何请求')
       })
       const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
         credentialRef: 'TRAE_ACCESS_TOKEN' as never,
         resolveCredential: async () => makeCredential(),
         refresh: vi.fn(async () => {}),
@@ -928,9 +968,10 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
       ))],
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
-    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number } } | undefined
+    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; totalTokens?: number; reasoningTokens?: number } } | undefined
     expect(usage?.usage.inputTokens).toBe(21)
     expect(usage?.usage.outputTokens).toBe(142)
+    expect(usage?.usage.totalTokens).toBe(163)
     expect(usage?.usage.reasoningTokens).toBe(135)
   })
 
@@ -955,16 +996,17 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
     const usage = chunks.find((c) => c.type === 'usage') as {
-      usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; reasoningTokens?: number }
+      usage: { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; reasoningTokens?: number }
     } | undefined
     expect(usage?.usage.cacheReadTokens).toBe(5120)
     // 5144 是**含缓存**的总输入，未命中量必须是减完的 24。
     expect(usage?.usage.inputTokens).toBe(24)
     expect(usage?.usage.outputTokens).toBe(32)
+    expect(usage?.usage.totalTokens).toBe(5176)
     expect(usage?.usage.reasoningTokens).toBe(30)
   })
 
-  it('★ 无缓存命中时不发 cacheReadTokens（不伪造 0）', async () => {
+  it('上游明确报 0 时透出 cacheReadTokens', async () => {
     const { adapter } = makeAdapter({
       responses: [sseResponse(soloSse(
         ['output', { response: 'x' }],
@@ -974,8 +1016,41 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
     const usage = chunks.find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
-    expect(usage?.usage).not.toHaveProperty('cacheReadTokens')
+    expect(usage?.usage).toHaveProperty('cacheReadTokens', 0)
     expect(usage?.usage.inputTokens).toBe(4894)
+  })
+
+  it('cache_creation_input_tokens=0 时不输出 cacheWriteTokens；read+write>prompt 时 total 用钳位后 input', async () => {
+    const zeroWrite = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 1000, completion_tokens: 10,
+          cache_read_input_tokens: 200, cache_creation_input_tokens: 0,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const zeroUsage = (await collect(zeroWrite.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(zeroUsage?.usage).not.toHaveProperty('cacheWriteTokens')
+    expect(zeroUsage?.usage.inputTokens).toBe(800)
+    expect(zeroUsage?.usage.totalTokens).toBe(1010)
+
+    const clamped = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 100, completion_tokens: 10,
+          cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const clampedUsage = (await collect(clamped.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(clampedUsage?.usage.inputTokens).toBe(0)
+    expect(clampedUsage?.usage.totalTokens).toBe(140)
   })
 
   it('tool_calls 产出 tool-call-delta 与 block-end(tool-call)', async () => {
@@ -2243,5 +2318,98 @@ describe('TRAE 适配器 · 无本地历史闸门（本地裁剪已删除）', (
 describe('TRAE 适配器 · OpenAI chunk 常量导出', () => {
   it('OPENAI_DONE 用于非流式聚合场景', () => {
     expect(OPENAI_DONE).toBe('data: [DONE]\n\n')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 闲时折扣徽标（issue #101 的 TRAE 腿）
+//
+// 真机 2026-11-17（scripts/probe-trae-promo.mjs）DeepSeek-V4-Flash：
+//   current = { type: 'none', 0.2 → 0.2 }   ← 既有价格腿在这里就短路了
+//   off_peak = { 0.2 → 0.1, discount 50, windows [0–480, 1320–1440] 每天 }
+// ─────────────────────────────────────────────────────────────────────────────
+describe('TRAE 适配器 · 闲时折扣徽标（装配时刻求值）', () => {
+  const OFF_PEAK = {
+    beforeRate: 0.2,
+    rate: 0.1,
+    discountPercent: 50,
+    subKey: 'off_peak_discount',
+    windows: [
+      { weekdays: [1, 2, 3, 4, 5, 6, 7], startMinute: 0, endMinute: 480 },
+      { weekdays: [1, 2, 3, 4, 5, 6, 7], startMinute: 1320, endMinute: 1440 },
+    ],
+  }
+  /** 周二 23:30 Asia/Shanghai —— 落在 22:00–24:00 那段里。 */
+  const INSIDE = Date.parse('2026-11-17T15:30:00Z')
+  /** 周二 10:00 Asia/Shanghai —— 两段都不在。 */
+  const OUTSIDE = Date.parse('2026-11-17T02:00:00Z')
+
+  function withBadge(now: () => number) {
+    return makeAdapter({
+      now,
+      remoteModels: [{ id: 'deepseek-v4-flash', name: 'DeepSeek-V4-Flash', creditsRate: 0.2, offPeakDiscount: OFF_PEAK }],
+    })
+  }
+
+  it('窗口内画一枚；窗口外**整个键缺席**', async () => {
+    const inside = withBadge(() => INSIDE)
+    await inside.adapter.listModels('trae')
+    const shown = (await inside.adapter.listModels('trae'))[0] as Record<string, unknown>
+    expect(shown.badge).toEqual({ text: { en: 'Off-peak 50% off', zh: '闲时 5 折' }, tone: 'neutral' })
+
+    const outside = withBadge(() => OUTSIDE)
+    await outside.adapter.listModels('trae')
+    const hidden = (await outside.adapter.listModels('trae'))[0] as Record<string, unknown>
+    // ⚠️ 宿主 LlmRuntime.listModels 判的是 badge === void 0，写显式 undefined 会
+    // 让「未知」与「明确没有」在 resolveModel 那条更严的白名单里混成同一个键。
+    expect(hidden).not.toHaveProperty('badge')
+  })
+
+  it('★ 同一个实例推进时钟就换答案 ⇒ 结论没有被冻进目录（issue #101 的原始事故形态）', async () => {
+    let clock = OUTSIDE
+    const { adapter } = withBadge(() => clock)
+    const first = await adapter.listModels('trae')
+    expect(first[0]).not.toHaveProperty('badge')
+    clock = INSIDE
+    const second = await adapter.listModels('trae')
+    expect((second[0] as Record<string, unknown>).badge).toBeDefined()
+    // 目录本身没重拉（两次 listModels 都落在 20 分钟新鲜度里）⇒ 变的只有时钟。
+    clock = OUTSIDE
+    const third = await adapter.listModels('trae')
+    expect(third[0]).not.toHaveProperty('badge')
+  })
+
+  it('兜底表路径不写 badge（离线上游没活动可画，如实与「上游没有活动」同形）', async () => {
+    const { adapter } = makeAdapter({ now: () => INSIDE, credential: null, remoteModels: [] })
+    // 无凭据 ⇒ 拿不到远端目录 ⇒ 走编译期兜底表；那些条目根本没有 offPeakDiscount。
+    const models = await adapter.listModels('trae')
+    for (const model of models) expect(model as Record<string, unknown>).not.toHaveProperty('badge')
+  })
+
+  it('nextPromotionEdgeAt 给出下一次边界，且**零网络**', async () => {
+    const { adapter, fetcher } = withBadge(() => INSIDE)
+    await adapter.listModels('trae')
+    const callsBefore = fetcher.mock.calls.length
+    // 23:30 之后最近的边界是当天 24:00 = 2026-11-17T16:00Z（Asia/Shanghai）。
+    expect(adapter.nextPromotionEdgeAt()).toBe(Date.parse('2026-11-17T16:00:00Z'))
+    expect(fetcher.mock.calls.length, '边界求解不许打上游').toBe(callsBefore)
+  })
+
+  it('没有闲时活动时 nextPromotionEdgeAt 返回 undefined（不许退化成轮询）', async () => {
+    const { adapter } = makeAdapter({
+      now: () => INSIDE,
+      remoteModels: [{ id: 'plain', name: 'Plain', creditsRate: 0.2 }],
+    })
+    await adapter.listModels('trae')
+    expect(adapter.nextPromotionEdgeAt()).toBeUndefined()
+  })
+
+  it('⚠️ 上游把 current 判成无活动**不影响**闲时徽标（两条腿读的是同一份文档的不同分支）', async () => {
+    // 反向对照：既有价格腿在这份报文上拿不到 originalCreditsRate（current.type=none
+    // 且 before === rate），而徽标必须照画 —— 否则本功能的入口就被老判据挡死了。
+    const { adapter } = withBadge(() => INSIDE)
+    const models = await adapter.listModels('trae')
+    expect(models[0]!.name).toBe('DeepSeek-V4-Flash · x0.2')
+    expect((models[0] as Record<string, unknown>).badge).toBeDefined()
   })
 })

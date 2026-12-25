@@ -1,6 +1,7 @@
 import { request, createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
-import { BODY_LIMIT, createOpenAiGateway } from '../../src/openai-gateway/server.js'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { BODY_LIMIT, createOpenAiGateway, primeModelscopeStream } from '../../src/openai-gateway/server.js'
 import { DEFAULT_IMAGE_LIMITS } from '../../src/openai-gateway/images.js'
 
 async function freePort(): Promise<number> {
@@ -61,6 +62,213 @@ const llm = {
 }
 
 describe('OpenAI gateway HTTP server', () => {
+  it('魔搭两个流式入口在首帧前返回 HTTP 错误，成功时首帧只转发一次', async () => {
+    const port = await freePort()
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'modelscope' }],
+      listModels: async () => [],
+      resolveModelInfo: async () => ({}),
+      stream: async function* (options) {
+        if (options.model === 'Org/Busy') {
+          yield { type: 'finish' as const, reason: { kind: 'error' as const,
+            failure: { code: 'QUOTA_EXCEEDED', status: 429, message: 'rate limited' } } }
+          return
+        }
+        if (options.model === 'Org/Down') throw Object.assign(new Error('no provider'), { failure: { status: 503 } })
+        yield { type: 'text-delta' as const, index: 0, text: 'first' }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      },
+    } })
+    await gateway.start()
+    try {
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        for (const [name, status] of [['Busy', 429], ['Down', 503], ['OK', 200]] as const) {
+          const result = await call(port, path, { method: 'POST', key: 'test-key', body: {
+            model: 'modelscope/Org/' + name, stream: true,
+            ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+          } })
+          expect(result.status, result.body).toBe(status)
+          if (status !== 200) expect(JSON.parse(result.body).error.message).toBe(name === 'Busy' ? 'rate limited' : 'no provider')
+          else expect(result.body.match(/"delta":(?:"first"|\{"content":"first"\})/g)).toHaveLength(1)
+        }
+      }
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('两个入口的元信息、生成参数与响应使用目录原名，保留模型内的斜杠', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    let reads = 0
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'aggregate' }, { id: 'other' }],
+      listModels: async provider => {
+        reads++
+        return [{ provider, id: 'Org/Qwen4-Max', name: 'test' }]
+      },
+      resolveModelInfo: async (provider, model) => {
+        calls.push(provider + '/' + model)
+        return {}
+      },
+      stream: options => {
+        calls.push(options.provider + '/' + options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        for (const stream of [false, true]) {
+          const result = await call(port, path, { method: 'POST', key: 'test-key', body: {
+            model: 'AGGREGATE/org/qwen4-max', stream,
+            ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+          } })
+          expect(result.status).toBe(200)
+          expect(result.body).toContain('"model":"aggregate/Org/Qwen4-Max"')
+        }
+      }
+      expect(calls).toEqual(Array(8).fill('aggregate/Org/Qwen4-Max'))
+      expect(reads).toBe(1)
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('精确命中优先，大小写歧义返回 400 且不发起生成，前缀和目录外名称保持原样', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      ...llm,
+      listModels: async provider => ['Foo', 'foo', 'Bar-pro'].map(id => ({ provider, id, name: id })),
+      stream: options => {
+        calls.push(options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      const post = (path: string, model: string) => call(port, path, {
+        key: 'test-key', method: 'POST', body: {
+          model: 'qoder/' + model,
+          ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+        },
+      })
+      // ⚠️ 两个入口**都要**钉（共用 `resolveRoute`）：只测 `/v1/responses` 时，
+      // 「`handleChat` 回退到裸 `parseModelRoute`」这种改动不会被发现 —— 而它
+      // 正是歧义守卫最容易被单侧删掉的地方。
+      for (const path of ['/v1/responses', '/v1/chat/completions']) {
+        const ambiguous = await post(path, 'FOO')
+        expect(ambiguous.status).toBe(400)
+        const error = JSON.parse(ambiguous.body).error
+        expect(error.code).toBe('ambiguous_model')
+        // ⚠️ `message` 会原样展示给终端用户，而它是整个网关唯一的中文文案
+        // （其余 60+ 条全英文）⇒ 必须英文，且必须说清「歧义」这件事。
+        expect(error.message).toMatch(/ambiguous/i)
+        expect(error.message).not.toMatch(/[\u4e00-\u9fff]/)
+      }
+      const paths = ['/v1/responses', '/v1/chat/completions']
+      for (const path of paths) {
+        for (const id of ['Foo', 'foo', 'bar', 'Custom']) expect((await post(path, id)).status).toBe(200)
+      }
+      expect(calls).toEqual(['Foo', 'foo', 'bar', 'Custom', 'Foo', 'foo', 'bar', 'Custom'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  /**
+   * ★ 隐藏项的大小写归一：**F1 的唯一闸门**。
+   *
+   * 缺陷形态（实测）：用户用黑名单关掉 `Foo`，目录里只剩可见的 `foo`。
+   * `hidden` 若无接线，`demo/Foo` 会被 `matchId` 归一成 `demo/foo` ⇒ **200 且
+   * 实际路由到用户没指定的模型**；而 PR 之前（大小写严格相等）这是硬失败
+   * （模型不存在 ⇒ 404）。也就是「悄悄换模型」是 PR 引入的行为回退。
+   *
+   * 判据必须是 `stream` 收到的 `options.model`：它才是真正下发到 DSH 的模型名，
+   * 断言响应码或回显都分辨不出 `Foo` 与 `foo`。
+   */
+  it('★ 被黑名单隐藏的精确项不得被改写成同名可见项（hiddenModelIds 接线闸门）', async () => {
+    const port = await freePort()
+    const streamed: string[] = []
+    const resolved: string[] = []
+    const gateway = createOpenAiGateway({
+      env: ENV(port),
+      hiddenModelIds: provider => (provider === 'demo' ? new Set(['Foo']) : undefined),
+      llm: {
+        listProviders: () => [{ id: 'demo' }],
+        // 目录里只有小写的 foo —— `Foo` 被用户关掉了，各适配器的 listModels 已把它过滤。
+        listModels: async provider => [{ provider, id: 'foo', name: 'foo' }],
+        resolveModelInfo: async (provider, model) => {
+          resolved.push(provider + '/' + model)
+          return {}
+        },
+        stream: options => {
+          streamed.push(options.model)
+          return responseStream(options.signal)
+        },
+      },
+    })
+    await gateway.start()
+    try {
+      const post = (model: string) => call(port, '/v1/chat/completions', {
+        method: 'POST', key: 'test-key',
+        body: { model, messages: [{ role: 'user', content: 'hello' }] },
+      })
+      expect((await post('demo/Foo')).status).toBe(200)
+      // 对照一：可见项的精确拼写照旧放行（隐藏项不该把正常路由一起挡掉）。
+      expect((await post('demo/foo')).status).toBe(200)
+      // 对照二：`FOO` 现在同时命中隐藏的 `Foo` 与可见的 `foo` ⇒ 必须判歧义，
+      // 而不是「按目录顺序猜一个」（那正是行为回退的另一种形态）。
+      expect((await post('demo/FOO')).status).toBe(400)
+      expect(streamed).toEqual(['Foo', 'foo'])
+      expect(resolved).toEqual(['demo/Foo', 'demo/foo'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  /**
+   * F2-②：取消落在 `resolveRoute` 的目录读取窗口内 ⇒ 499 `aborted`。
+   *
+   * 判据只能这样拿：`resolveGatewayModelId` 内部对目录有 2s 上限，取消若发生在
+   * 它 await 的那段时间，函数返回后 `signal.aborted` 已为 true ⇒ 必须抛 499
+   * （与既有中止语义同形），**绝不能**继续 `parseModelRoute` 去发起生成。
+   */
+  it('目录读取期间被取消 ⇒ 499 aborted，且不再发起生成', async () => {
+    const port = await freePort()
+    type Row = { provider: string; id: string; name: string }
+    let resolveModels: ((rows: readonly Row[]) => void) | undefined
+    let markEntered: (() => void) | undefined = undefined
+    const entered = new Promise<void>(resolve => { markEntered = resolve })
+    let streamed = 0
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      ...llm,
+      listProviders: () => [{ id: 'demo' }],
+      listModels: () => new Promise<readonly Row[]>((resolve) => {
+        markEntered?.()
+        resolveModels = resolve
+      }),
+      stream: options => {
+        streamed += 1
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    const pending = call(port, '/v1/chat/completions', {
+      method: 'POST', key: 'test-key',
+      body: { model: 'demo/Foo', messages: [{ role: 'user', content: 'hello' }] },
+    })
+    await entered
+    // `close()` 的 abort 是同步生效的（第一个 await 之前就调用了 controller.abort）
+    const closing = gateway.close()
+    resolveModels!([{ provider: 'demo', id: 'Foo', name: 'Foo' }])
+    const result = await pending
+    expect(result.status).toBe(499)
+    expect(JSON.parse(result.body).error.code).toBe('aborted')
+    expect(streamed).toBe(0)
+    await closing
+  })
 
   it('serves models and chat completions with bearer authentication', async () => {
     const port = await freePort()
@@ -520,6 +728,48 @@ describe('Responses API 出口', () => {
  * 对不上，用户照着 DSH 界面上的名字填，得到 400 + 整轮不可用）。
  */
 describe('OpenAI gateway 思考档位（翻译层与对照表）', () => {
+  it('豆包两份目录与 Chat、Responses 实际下发的档位一致', async () => {
+    const port = await freePort()
+    const seen: Array<string | undefined> = []
+    const row = { provider: 'doubao', id: 'person-qwen4-max', name: 'Qwen' }
+    const model = 'doubao/person-qwen4-max'
+    const efforts = ['3', '5', '6'].map(id => ({ id, name: id }))
+    const gateway = createOpenAiGateway({
+      env: ENV(port),
+      llm: {
+        listProviders: () => [{ id: row.provider }],
+        listModels: async () => [row],
+        resolveModelInfo: async () => ({ ...row, reasoning: { efforts } }),
+        stream: options => {
+          seen.push(options.reasoningEffort)
+          return responseStream(options.signal)
+        },
+      },
+    })
+    await gateway.start()
+    try {
+      const auth = { key: 'test-key' }
+      const models = JSON.parse((await call(port, '/v1/models', auth)).body)
+      const table = JSON.parse((await call(port, '/v1/reasoning-efforts', auth)).body)
+      expect(models.data[0].reasoning.openai_efforts).toEqual(['low', 'high', 'xhigh'])
+      expect(table.data[0]).toMatchObject(models.data[0].reasoning)
+      expect(table.data[0].resolutions).toContainEqual({ requested: 'max', outcome: 'mapped', applied: '6' })
+      const chat = await call(port, '/v1/chat/completions', {
+        ...auth, method: 'POST', body: { model, messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high' },
+      })
+      expect(chat.status).toBe(200)
+      for (const effort of ['max', '3']) {
+        const result = await call(port, '/v1/responses', {
+          ...auth, method: 'POST', body: { model, input: 'hi', reasoning: { effort } },
+        })
+        expect(result.status).toBe(200)
+      }
+      expect(seen).toEqual(['5', '6', '3'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
   const TRAE = {
     listProviders: () => [{ id: 'trae' }],
     listModels: async () => [{ provider: 'trae', id: 'deepseek-v4.1-flash', name: 'Flash' }],
@@ -738,6 +988,162 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
     }
   })
 
+
+  /**
+   * ★★ **确定性守卫**：413 必须在 `request` 的 `end` 之后才写出（2026-12-13 评审 #194）。
+   *
+   * ## 为什么必须有这一条
+   *
+   * 上面那条「超出上限很多倍」是**概率性**守卫：把 `readJson` 改回「中途 reject」
+   * 后跑 40 次只红 1 次（实测 39 绿 1 红，失败原文 `read ECONNRESET`）。
+   * 概率 2.5~7.5%/次 ⇒ **它绿着不代表修复在**，CI 上很容易漏。
+   *
+   * ## 判据为什么是「顺序」而不是「结果」
+   *
+   * 竞态的本质是：服务端在**读到 end 之前**写响应，与对端的 FIN 抢跑。
+   * ⇒ 直接断言顺序即可，与内核时序、机器负载无关。
+   *
+   * 这里用 `createOpenAiGateway` 的 `logger` 之外的可观测点：`ServerResponse.writeHead`
+   * 被调用的时刻，与 `IncomingMessage` 的 `end` 事件时刻做比较。两者都在同一进程，
+   * 用序号而非墙钟，避免时钟精度问题。
+   */
+  it('★★ 413 的写出必须晚于服务端 request 的 end 或读取 deadline（确定性，非概率）', async () => {
+    const http = await import('node:http')
+    const order: string[] = []
+    const originalWriteHead = http.ServerResponse.prototype.writeHead
+    const originalServerEmit = http.Server.prototype.emit
+    const originalSetTimeout = globalThis.setTimeout
+    // 本用例请求会很快发完；用一个绝不会在完成前到点的 deadline，
+    // 只为能确定性识别「deadline 路径」（区别于「读完才写」）。
+    const DEADLINE_MS = 20_000
+
+    // ① 只监听**服务端 request 实例**的 end。
+    //    ⚠️ 不能 patch IncomingMessage.prototype.emit（评审 #194）：客户端响应
+    //    也是 IncomingMessage，`indexOf('request:end')` 会把客户端那次也数进去
+    //    （实测出现两个 request:end）。这里从 http.Server 的 'request' 事件里
+    //    拿到服务端 req 引用，只给这一个实例挂 once('end')。
+    http.Server.prototype.emit = function patchedServerEmit (
+      this: import('node:http').Server,
+      event: string | symbol,
+      ...rest: unknown[]
+    ) {
+      if (event === 'request') {
+        const serverRequest = rest[0] as import('node:http').IncomingMessage
+        serverRequest.once('end', () => order.push('server-request:end'))
+      }
+      return (originalServerEmit as (...args: unknown[]) => unknown).apply(this, [event, ...rest])
+    } as typeof originalServerEmit
+
+    // ② 只在状态码是 413 时记录写出时刻；其余 writeHead 不记（避免 200 噪声）。
+    http.ServerResponse.prototype.writeHead = function patchedWriteHead (
+      this: import('node:http').ServerResponse,
+      statusCode: number,
+      ...rest: unknown[]
+    ) {
+      if (statusCode === 413) order.push('writeHead:413')
+      return (originalWriteHead as (...args: unknown[]) => unknown).apply(this, [statusCode, ...rest])
+    } as typeof originalWriteHead
+
+    // ③ readJson 用 setTimeout(…, deadlineMs) 设总时长 deadline；包一层只在延迟
+    //    恰为该常量时记录，从而能判断「writeHead 是否晚于 deadline」。
+    globalThis.setTimeout = function patchedSetTimeout (
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) {
+      if (delay === DEADLINE_MS) {
+        return originalSetTimeout(() => {
+          order.push('deadline:reached')
+          callback(...args)
+        }, delay, ...args)
+      }
+      return originalSetTimeout(callback, delay, ...args)
+    } as typeof setTimeout
+
+    const port = await freePort()
+    const gateway = createOpenAiGateway({
+      llm,
+      env: ENV(port),
+      maxBodyBytes: LIMIT,
+      bodyReadDeadlineMs: DEADLINE_MS,
+    })
+    try {
+      await gateway.start()
+      const response = await postBytes(port, '/v1/chat/completions', paddedBody(LIMIT * 128))
+      expect(response.status).toBe(413)
+      expect(JSON.parse(response.body).error.code).toBe('request_too_large')
+      const endAt = order.indexOf('server-request:end')
+      const deadlineAt = order.indexOf('deadline:reached')
+      const writeAt = order.indexOf('writeHead:413')
+      expect(writeAt, '未观测到 413 的写出').toBeGreaterThanOrEqual(0)
+      // 两条合法路径：正常发完 ⇒ 写完晚于 end；客户端不发完 ⇒ 晚于 deadline。
+      // ⚠️ 仍然禁止「正常发完时中途写」：把 readJson 改回中途 reject 时两者都不满足。
+      const afterEnd = endAt >= 0 && writeAt > endAt
+      const afterDeadline = deadlineAt >= 0 && writeAt > deadlineAt
+      expect(
+        afterEnd || afterDeadline,
+        `413 只能在服务端 request 的 end 之后或读取 deadline 之后写出`
+        + `（实际顺序: ${order.join(' -> ')}）—— `
+        + '中途写出会与对端 FIN 抢跑，客户端收到 ECONNRESET',
+      ).toBe(true)
+    } finally {
+      await gateway.close()
+      http.ServerResponse.prototype.writeHead = originalWriteHead
+      http.Server.prototype.emit = originalServerEmit
+      globalThis.setTimeout = originalSetTimeout
+    }
+  })
+
+  /**
+   * ★★ **超限 + 客户端不发完**：读取 deadline 到点仍要回 413（评审 #194 第四版）。
+   *
+   * 旧行为：`tooLarge` 只等 `request` 的 `end` 才 reject ⇒ 客户端始终不发完时
+   * 永远等不到，最长挂到 Node 默认 `requestTimeout`（300s）后静默断链；
+   * 而更早的实现此时是**立刻** 413。
+   */
+  it('★★ 超限但客户端不发完：读取 deadline 到点仍回 413', async () => {
+    const http = await import('node:http')
+    const DEADLINE_MS = 200
+    const port = await freePort()
+    const gateway = createOpenAiGateway({
+      llm,
+      env: ENV(port),
+      maxBodyBytes: LIMIT,
+      bodyReadDeadlineMs: DEADLINE_MS,
+    })
+    await gateway.start()
+    let req: import('node:http').ClientRequest | undefined
+    try {
+      const payload = paddedBody(LIMIT * 2)
+      const response = await new Promise<{ status: number, body: string }>((resolve, reject) => {
+        req = request({
+          host: '127.0.0.1',
+          port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test-key',
+            'content-type': 'application/json',
+            // 声明远超上限的长度，但只写一部分且**绝不调用 end()** ⇒ 服务端永远等不到 end。
+            'content-length': String(LIMIT * 64),
+            connection: 'close',
+          },
+        }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', reject)
+        req.write(payload)
+      })
+      expect(response.status).toBe(413)
+      expect(JSON.parse(response.body).error.code).toBe('request_too_large')
+    } finally {
+      req?.destroy()
+      await gateway.close()
+    }
+  })
+
   it('恰好等于上限时放行（判据是 > 而不是 >=）', async () => {
     const port = await freePort()
     const gateway = createOpenAiGateway({ llm, env: ENV(port), maxBodyBytes: LIMIT })
@@ -794,5 +1200,182 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
     expect(BODY_LIMIT).toBeGreaterThanOrEqual(base64Bytes(DEFAULT_IMAGE_LIMITS.maxMessageImageBytes))
     // 单张声明也必须在门内：图片从来不独占请求体，还要与文本、tools 共处。
     expect(BODY_LIMIT).toBeGreaterThan(base64Bytes(DEFAULT_IMAGE_LIMITS.maxImageBytes))
+  })
+})
+
+
+function msStream(chunks: readonly StreamChunk[], onClose?: () => void): AsyncIterable<StreamChunk> {
+  return (async function* () {
+    try {
+      for (const chunk of chunks) yield chunk
+    } finally {
+      onClose?.()
+    }
+  })()
+}
+
+const msText = (text: string): StreamChunk => ({ type: 'text-delta', index: 0, text })
+const msFinishError = (failure: Record<string, unknown>): StreamChunk => ({
+  type: 'finish',
+  reason: { kind: 'error', failure } as never,
+})
+
+describe('魔搭流式预读 primeModelscopeStream（首帧守卫）', () => {
+  it('空流：502 empty_response，type=server_error', async () => {
+    await expect(primeModelscopeStream(msStream([]))).rejects.toMatchObject({
+      status: 502, type: 'server_error', code: 'empty_response',
+    })
+  })
+
+  it('首帧 finish(error) 透传 message/code，type 恒为 server_error，并收尾底层迭代器', async () => {
+    let closed = 0
+    const stream = msStream([msFinishError({ message: 'rate limited', code: 'QUOTA_EXCEEDED', status: 429 })], () => { closed++ })
+    await expect(primeModelscopeStream(stream)).rejects.toMatchObject({
+      message: 'rate limited', code: 'QUOTA_EXCEEDED', status: 429, type: 'server_error',
+    })
+    expect(closed).toBe(1)
+  })
+
+  it('首帧 finish(error) 的上游 status 统一归一：非法/非 4xx-5xx → 502，401/403 → 502', async () => {
+    const cases: readonly (readonly [unknown, number])[] = [
+      [undefined, 502], [200, 502], [110, 502], [401, 502], [403, 502], [99, 502], [600, 502],
+      [400, 400], [422, 422], [429, 429], [500, 500], [503, 503], [599, 599],
+    ]
+    for (const [upstream, expected] of cases) {
+      const failure = { message: 'm', code: 'upstream_custom', ...upstream === undefined ? {} : { status: upstream } }
+      await expect(primeModelscopeStream(msStream([msFinishError(failure)]))).rejects.toMatchObject({
+        message: 'm', code: 'upstream_custom', status: expected, type: 'server_error',
+      })
+    }
+  })
+
+  it('首帧 finish(aborted) 同样在发 SSE 头之前抛错，并收尾底层迭代器', async () => {
+    let closed = 0
+    const aborted = { type: 'finish', reason: { kind: 'aborted', failure: { message: 'stopped', code: 'ABORTED' } } } as StreamChunk
+    await expect(primeModelscopeStream(msStream([aborted], () => { closed++ }))).rejects.toMatchObject({
+      message: 'stopped', code: 'ABORTED', status: 502, type: 'server_error',
+    })
+    expect(closed).toBe(1)
+  })
+
+  it('多帧按原顺序逐帧只产出一次，读完收尾一次', async () => {
+    let closed = 0
+    const chunks: StreamChunk[] = [msText('first'), msText('second'), msText('third'), { type: 'finish', reason: { kind: 'stop' } }]
+    const out: StreamChunk[] = []
+    for await (const chunk of await primeModelscopeStream(msStream(chunks, () => { closed++ }))) out.push(chunk)
+    expect(out).toHaveLength(chunks.length)
+    out.forEach((chunk, i) => expect(chunk).toBe(chunks[i]))
+    expect(closed).toBe(1)
+  })
+
+  it('消费方提前 break 会回到底层 iterator.return', async () => {
+    let closed = 0
+    const primed = await primeModelscopeStream(msStream([msText('a'), msText('b'), msText('c')], () => { closed++ }))
+    const seen: StreamChunk[] = []
+    for await (const chunk of primed) {
+      seen.push(chunk)
+      if (seen.length === 2) break
+    }
+    expect(seen).toHaveLength(2)
+    expect(closed).toBe(1)
+  })
+
+  it('首帧之后的错误帧原样交给下游 SSE（预读只拦首帧前/首帧即终态的失败）', async () => {
+    const chunks: StreamChunk[] = [msText('first'), msFinishError({ message: 'late failure', code: 'QUOTA_EXCEEDED', status: 429 })]
+    const out: StreamChunk[] = []
+    for await (const chunk of await primeModelscopeStream(msStream(chunks))) out.push(chunk)
+    expect(out).toHaveLength(2)
+    out.forEach((chunk, i) => expect(chunk).toBe(chunks[i]))
+  })
+})
+
+describe('魔搭流式入口的预读守卫（HTTP 行为）', () => {
+  async function withModelscopeGateway(
+    stream: (options: { model: string }) => AsyncIterable<StreamChunk>,
+    run: (port: number) => Promise<void>,
+  ): Promise<void> {
+    const port = await freePort()
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'modelscope' }],
+      listModels: async () => [],
+      resolveModelInfo: async () => ({}),
+      stream: options => stream(options),
+    } })
+    await gateway.start()
+    try { await run(port) } finally { await gateway.close() }
+  }
+  const paths = ['/v1/chat/completions', '/v1/responses'] as const
+  const bodyFor = (path: string, model: string) => ({
+    model: 'modelscope/' + model, stream: true,
+    ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+  })
+  const post = (port: number, path: string, model: string) => call(port, path, {
+    method: 'POST', key: 'test-key', body: bodyFor(path, model),
+  })
+
+  it('空流在 chat 与 responses 两个入口都返回 502 empty_response', async () => {
+    await withModelscopeGateway(async function* () { /* 空流 */ }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Empty')
+        expect(result.status, result.body).toBe(502)
+        expect(JSON.parse(result.body).error).toMatchObject({ code: 'empty_response', type: 'server_error' })
+      }
+    })
+  })
+
+  it('首帧即错误：缺 status → 502、status 200 → 502、401/403 → 502，code 与 type 正确', async () => {
+    const failureOf = (model: string): Record<string, unknown> => {
+      if (model === 'Org/NoStatus') return { message: 'no status', code: 'CUSTOM_CODE' }
+      if (model === 'Org/Status200') return { message: 'weird 200', code: 'CUSTOM_CODE', status: 200 }
+      if (model === 'Org/Status401') return { message: 'bad key', code: 'AUTH', status: 401 }
+      return { message: 'bad key', code: 'AUTH', status: 403 }
+    }
+    await withModelscopeGateway(async function* (options) {
+      yield msFinishError(failureOf(options.model))
+    }, async (port) => {
+      for (const path of paths) {
+        for (const model of ['Org/NoStatus', 'Org/Status200', 'Org/Status401', 'Org/Status403']) {
+          const result = await post(port, path, model)
+          expect(result.status, result.body).toBe(502)
+          const error = JSON.parse(result.body).error
+          expect(error.type).toBe('server_error')
+          expect(error.code).toBe(model === 'Org/NoStatus' || model === 'Org/Status200' ? 'CUSTOM_CODE' : 'AUTH')
+        }
+      }
+    })
+  })
+
+  it('正常多帧：两个入口每个 delta 恰好出现一次（不丢不重）', async () => {
+    await withModelscopeGateway(async function* () {
+      yield msText('first')
+      yield msText('second')
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Multi')
+        expect(result.status, result.body).toBe(200)
+        // 只数真正的文本增量帧：responses 的 done/completed 事件会带回全文（正常协议行为）。
+        const delta = (text: string) => path === '/v1/responses' ? `"delta":"${text}"` : `"content":"${text}"`
+        expect(result.body.split(delta('first')).length - 1, result.body).toBe(1)
+        expect(result.body.split(delta('second')).length - 1, result.body).toBe(1)
+        expect(result.body.indexOf(delta('first'))).toBeLessThan(result.body.indexOf(delta('second')))
+      }
+    })
+  })
+
+  it('首帧已输出后发生错误仍走 SSE（HTTP 200 + 错误事件），不退回 JSON', async () => {
+    await withModelscopeGateway(async function* () {
+      yield msText('first')
+      yield msFinishError({ message: 'late failure', code: 'QUOTA_EXCEEDED', status: 429 })
+    }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Late')
+        expect(result.status, result.body).toBe(200)
+        expect(result.body).toContain('first')
+        expect(result.body).toContain('late failure')
+        if (path === '/v1/responses') expect(result.body).toContain('response.failed')
+        else expect(result.body).toContain('data: [DONE]')
+      }
+    })
   })
 })

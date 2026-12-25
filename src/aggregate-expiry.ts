@@ -59,6 +59,13 @@ import { MODELSCOPE } from './modelscope-product.js'
 import type { ModelscopeCredential } from './modelscope.js'
 // 腾讯 Marvis（2026-11-09）：钱包只有「剩余 / 总量」，没有任何到期时间。
 import { fetchMarvisBalanceDetailed } from './marvis-credits.js'
+// ⚠️ AgnesCode（2026-11-19）：订阅积分池（两个标量桶、无逐笔日期）。
+import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
+import { AGNESCODE, type AgnescodeProduct } from './agnescode-product.js'
+import type { AgnescodeCredential } from './agnescode.js'
+import { fetchTodayBalanceDetailed } from './today-credits.js'
+import type { TodayProduct } from './today-product.js'
+import type { TodayCredential } from './today.js'
 import { MARVIS } from './marvis-product.js'
 import type { MarvisCredential } from './marvis.js'
 // ⚠️ AutoClaw（智谱）：钱包余额折算（2026-10-17 审计 P0 修复新增）。
@@ -78,6 +85,9 @@ import type { BaizhiCredential } from './baizhi.js'
 // ⚠️ AStudio（讯飞 AstronStudio）：三池各带 `*NextExpireTime` ⇒ 可精确折算
 //    （2026-10-20 新增）。判据链与 autoclaw 同形，只是时间字段确实存在。
 import { fetchAstudioBalanceDetailed } from './astudio-credits.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
+import type { QwenworkCredential } from './qwenwork.js'
 import { ASTUDIO } from './astudio-product.js'
 import type { AstudioCredential } from './astudio.js'
 import type { OfficeAceCredential } from './officeace-auth.js'
@@ -96,6 +106,16 @@ import type { QoderCredential } from './qoder.js'
 import { fetchMinimaxCreditBalanceDetailed } from './minimax-credits.js'
 import type { MinimaxProduct } from './minimax-product.js'
 import type { MinimaxCredential } from './minimax.js'
+import { fetchDoubaoBalanceDetailed } from './doubao-credits.js'
+import type { DoubaoCredential } from './doubao.js'
+// ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19）：两家均无逐包到期时间，折算走
+//    「有余额即 NEVER」口径（与 modelscope / marvis 同格）。
+import { fetchRaccoonCreditBalance } from './raccoon-credits.js'
+import { RACCOON } from './raccoon-product.js'
+import type { RaccoonCredential } from './raccoon.js'
+import { fetchDevecoCreditBalance } from './deveco-credits.js'
+import { DEVECO } from './deveco-product.js'
+import type { DevecoCredential } from './deveco.js'
 import { runtimeOf, type ProviderExpiryContext } from './provider-runtime.js'
 
 /**
@@ -109,7 +129,11 @@ import { runtimeOf, type ProviderExpiryContext } from './provider-runtime.js'
  * | loomy | `daily > 0` → 当日 24:00；否则 `permanent > 0 ? NEVER : UNUSABLE` | 命名池，无时间戳 |
  * | codearts | **`NEVER`（长期）** | ⚠️ **报文无任何时间字段**（实测三字段全空）⇒ 不臆造 |
  * | zcode | 各桶 `expiresAt`（秒）最小值；**有余额但无到期时间 → 当日**；余额为 0 → `UNUSABLE`；**企业版（`enterprise`）→ `NEVER`** | `zcode-upstream.ts` |
- * | 其余（qoder / qodercn / cline / raccoon / minimax / gemini / opencode） | **本插件未接入** → `UNUSABLE` | 见设计文档 §9.1 |
+ * | qoder / qodercn | 顶层 `expiresAt` 是 `9999-12-31` 永久哨兵（**不是**到期时刻）、`addOnQuota` 只有聚合标量 ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `qoder-credits.ts` |
+ * | minimax / minimaxintl | `details[].expire_at_ms` 的**最早**到期时刻；无有效包 ⇒ `UNUSABLE` | `minimax-credits.ts` |
+ * | raccoon | 钱包四个标量池（奖励 / 每日 / 会员 / 充值）**没有任何时间字段** ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `raccoon-credits.ts` |
+ * | deveco | 积分端点只有三个聚合标量；配额回退只有**窗口级** `nextResetTime`（映射到 `cycleEndTime`，**不是**逐包 `deductionEndTime`）⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `deveco-credits.ts` |
+ * | 其余（cline / codely / gemini / opencode / qiniu / qurwork） | **本插件未接入** → `UNUSABLE` | 见设计文档 §9.1 |
  *
  * ## ⚠️ 未接入的渠道必须返回 `UNUSABLE`，**不能**返回 `NEVER`
  *
@@ -269,6 +293,27 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    ⚠️⚠️ **决定候选表可见性的是本表、不是 `AGGREGATE_CHANNELS`** ——
   //    只加后者 ⇒ 归一化再对也没用，症状**静默**（该陷阱已复发 7 次）。
   'marvis',
+  // ⚠️ AgnesCode（两站，2026-11-19）：折算原语见 `agnescodeExpiry`，属
+  //    「**有余额但不下发到期时间**」那一类（订阅池只有两个标量桶）
+  //    ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE`。
+  //    ⚠️⚠️ **决定候选表可见性的是本表**（不是 `AGGREGATE_CHANNELS`）——
+  //    只改后者 ⇒ 归一化再对也没用，症状**静默**（该陷阱已复发 7 次）。
+  //    ⚠️ 两站各一：账池不互通、域名不同（`*.agnes-ai.cn` / `*.agnes-ai.com`）。
+  'agnescode',
+  'agnescodeintl',
+  // ⚠️ 商汤小浣熊（raccoon）与 DevEco Code（2026-12-19）：这两家**在
+  //    `AGGREGATE_CHANNELS` 里却不在本表**，长期被候选闸门静默剔除（用户报障
+  //    「有额度却进不了候选池」）。二者都**没有逐包到期时间**：raccoon 的
+  //    `makePackage` 三个时间字段全空，deveco 的积分包同理（配额回退只有窗口级
+  //    `cycleEndTime`）⇒ 折算原语走 `sharedPackageExpiry` 的「有余额即 `NEVER`、
+  //    烧光即 `UNUSABLE`」口径（与 modelscope / autoclaw / marvis 同格）。
+  //    已知代价（用户已接受）：烧光时不会被提前剔出轮换，会失败一次再换号。
+  //    ⚠️ 决定候选表可见性的是本表、不是 `AGGREGATE_CHANNELS` —— 该陷阱在本仓已复发
+  //    十余次，这次是 raccoon / deveco 两家的补齐。
+  'raccoon',
+  'deveco',
+  'today',
+  'todayintl',
   // ⚠️ **Qoder**（中国版 / 国际版，2026-10-20，用户要求补齐三档分档 + 永久锁）。
   //    折算原语见 `qoderExpiry`（两站共用，只换 product）。
   //
@@ -331,6 +376,7 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    折算原语：`provider-expiry.ts` 的 `magicrewintl` 条目 → 同一个 `magicrewExpiry`，
   //    但**必须传 `MAGICREW_INTL`**（传国内版会拿国内基址查国际账号余额）。
   'magicrewintl',
+  'doubao', 'qwenwork', 'qwenworkintl',
 ])
 
 /**
@@ -1162,10 +1208,11 @@ export async function buddyExpiry(
    *（静默少一个候选，本仓库复发过三次的形态）。
    */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
-    () => fetchCreditBalance(credential, product),
+    () => fetchCreditBalance(credential, product, fetcher),
   ))
 }
 
@@ -1256,7 +1303,7 @@ async function fetchBalanceWithCache(
  *
  * @param fetchBalance - 取余额的函数；返回 `null` 表示查询失败 ⇒ `UNUSABLE`。
  */
-async function sharedPackageExpiry(
+export async function sharedPackageExpiry(
   fetchBalance: () => Promise<CreditBalance | null>,
 ): Promise<number> {
   let balance
@@ -1382,10 +1429,11 @@ export async function lobsteraiExpiry(
   product: LobsteraiProduct,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
-    () => fetchLobsteraiCreditBalance(credential, product),
+    () => fetchLobsteraiCreditBalance(credential, product, fetcher),
   ))
 }
 
@@ -1491,6 +1539,91 @@ export async function marvisExpiry(
 }
 
 /**
+ * AgnesCode（`agnescode` / `agnescodeintl`，2026-11-19）：**本 fork 独有**。
+ *
+ * ## 判据
+ * 订阅积分池只给两个标量桶（`permanent_balance` / `time_sensitive_balance`），
+ * **没有任何逐笔日期** ⇒ 与 modelscope / marvis **同格**：
+ * · 有 `active && remaining > 0` 的包 ⇒ `NEVER`（可路由）；
+ * · 否则 `UNUSABLE`。
+ *
+ * ⚠️ **不许**用「限时桶大概 30 天后作废」去编一个日期 —— 本仓红线
+ *    （「没有日期」不得被读成「永久」，也**不得**反推一个日期）。
+ *    展示层已经用 `expiryUnknown` 表达「会过期但不知道何时」。
+ *
+ * ⚠️ 已知代价（与 modelscope / autoclaw 同型且**已被用户接受过**）：限时桶烧光时
+ *    不会被提前剔出轮换，会失败一次再换号。
+ */
+export async function agnescodeExpiry(
+  credential: AgnescodeCredential,
+  product: AgnescodeProduct,
+  /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchAgnescodeBalanceDetailed(product, credential, fetcher)
+      // ⚠️ 与 modelscope 同口径：`balance: null`（查不到）⇒ UNUSABLE。
+      return result.balance
+    },
+  ))
+}
+
+/**
+ * 商汤小浣熊（raccoon，2026-12-19）：钱包**四个**池（奖励 / 每日 / 会员 / 充值）都是
+ * 标量余额，`makePackage` 的 `deductionEndTime` / `cycleEndTime` / `expiredTime`
+ * **全空** ⇒ 与 modelscope / marvis **同格**：有 `active && remaining > 0` 的包
+ * ⇒ `NEVER`（可路由）、一个都没有 ⇒ `UNUSABLE`（剔除）。
+ * ⚠️ 不臆造「每日积分次日零点重置」这种上游未下发的时刻（本仓红线）。
+ */
+export async function raccoonExpiry(
+  credential: RaccoonCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    () => fetchRaccoonCreditBalance(RACCOON, credential),
+  ))
+}
+
+/**
+ * DevEco Code（deveco，2026-12-19）：积分端点只回三个聚合标量、配额回退只有
+ * 窗口级 `nextResetTime`（映射到 `cycleEndTime`，不是逐包 `deductionEndTime`）
+ * ⇒ 与 raccoon / autoclaw 同格：有余额即 `NEVER`、烧光即 `UNUSABLE`。
+ * ⚠️ 不把窗口级重置时刻当逐包扣费截止（那会把长期积分误判成马上作废）。
+ */
+export async function devecoExpiry(
+  credential: DevecoCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchDevecoCreditBalance(credential, DEVECO)
+      return result.balance
+    },
+  ))
+}
+
+/** Today（`today` / `todayintl`）临期折算：带 `resetAt` 返回重置时刻，缺失有余额返回 `NEVER`，无余额/失效返回 `UNUSABLE`。 */
+export async function todayExpiry(
+  credential: TodayCredential,
+  product: TodayProduct,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchTodayBalanceDetailed(product, credential, fetcher)
+      return result.balance
+    },
+  ))
+}
+
+/**
  * AutoClaw（智谱）：**本 fork 独有**（2026-10-17 审计 P0 修复）。
  *
  * ## 它属哪一类
@@ -1565,6 +1698,7 @@ export async function monkeycodeExpiry(
   product: MonkeycodeProduct = MONKEYCODE,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  accountId?: string,
 ): Promise<number> {
   if (typeof credential.session_cookie !== 'string' || credential.session_cookie.trim() === '') {
     // 没做过浏览器登录 ⇒ 读不到额度，但 `oma_` Key 照常能推理（见上方长注释）。
@@ -1573,7 +1707,11 @@ export async function monkeycodeExpiry(
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchMonkeycodeBalanceDetailed(credential, product)
+      const result = await fetchMonkeycodeBalanceDetailed(
+        credential,
+        product,
+        accountId === undefined ? undefined : { accountId },
+      )
       // ⚠️ `fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
       return result.balance
@@ -1623,6 +1761,21 @@ export async function baizhiExpiry(
     cached,
     async () => {
       const result = await fetchBaizhiBalanceDetailed(credential, product)
+      return result.balance
+    },
+  ))
+}
+
+/** 豆包渠道临期额度折算：使用扣费包唯一到期时间；无扣费包或无法判定时退回永不过期。 */
+export function doubaoExpiry(
+  credential: DoubaoCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchDoubaoBalanceDetailed(credential, { fetchImpl })
       return result.balance
     },
   ))
@@ -1741,6 +1894,26 @@ export async function astudioExpiry(
       const result = await fetchAstudioBalanceDetailed(credential, { product })
       // ⚠️ 同 autoclaw：`fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
+      return result.balance
+    },
+  ))
+}
+
+/**
+ * 千问办公（QwenWork，国内站 / 国际站共用本原语，只换 product）：
+ * 三档积分钱包里的每个钱包带精确 `valid_to` ⇒ `deductionEndTime`，直接复用 `sharedPackageExpiry`（取最早到期）。
+ */
+export async function qwenworkExpiry(
+  credential: QwenworkCredential,
+  product: QwenworkProduct,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
+      // 同 astudio：fetchBalanceDetailed 失败形态是 `balance: null + error`，只取 balance。
       return result.balance
     },
   ))
@@ -2054,16 +2227,73 @@ export async function officeaceExpiry(
  * 真正该守的边界是**探测失败**（`!result.ok` ⇒ `UNUSABLE`，已有用例守住），
  * 而不是「探测成功但余额为 0」。
  */
-export async function codeArtsExpiry(credential: CodeArtsCredential): Promise<number> {
-  let result
-  try {
-    result = await fetchCodeArtsAccountInfoDetailed(credential)
-  } catch {
-    return UNUSABLE
+export async function codeArtsExpiry(
+  credential: CodeArtsCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  /**
+   * ★★★ **到期时刻必须从已解析的 `packages[]` 折算，且优先吃共享读数**（issue #187）。
+   *
+   * ## 修前的两处缺陷（同一个函数，一处管入口一处管出口）
+   *
+   * 1. **入口**：`return NEVER` —— 函数拿完上游响应就走，`result.info.credit.packages[]`
+   *    **从未被读取**。而那个值早在 `codearts-credits.ts` 四处生成好了
+   *    （顶层 `end_date` → `packageEndMs` → 只赋给基础积分包 `deductionEndTime` → 写进包对象）。
+   *    ⇒ 面板显示到期日、轮换**从不消耗它**；两个账号的基础积分包恒 `used = 0`，
+   *    其他渠道的临期积分被优先烧掉，这两份 500 分**闲置过期**。
+   * 2. **出口**：表项只传 `(c)`，`context.cachedBalance` 被丢掉 ⇒ **每轮探测重打华为云**。
+   *    本文件自己的纪律注释（`context.cachedBalance` 原样透给原语）写着
+   *    「各写一遍必然有一家漏掉 ⇒ 静默多发一次上游请求」—— **CodeArts 就是漏掉的那家**。
+   *
+   * ## ⚠️ 三态必须分清（issue 给的修法只区分了两态，这里补第三态）
+   *
+   * | 观测 | 语义 | 处置 |
+   * |---|---|---|
+   * | `undefined` | 「没有积分指标」（Token 计费账户）| **`NEVER`**（可用、只是无到期概念）|
+   * | `null` | 「查询失败」（含**共享读数说失败**这条结论）| **`UNUSABLE`**（剔除）|
+   * | 有值 | 正常 | 交给 `sharedPackageExpiry` 折算 |
+   *
+   * ⚠️ **`cached()` 返回 `null` 时 `fetchBalanceWithCache` 直接返回 `null` 且不调 fallback** ——
+   *    那是「共享读数说查询失败」的**结论**，此时 `failed` 仍为 `false`。
+   *    只看 `failed` 会把它误判成 `NEVER` ⇒ **一个探测失败的渠道反而以「长期」身份留在候选表里**。
+   *    这就是上面 `noMetric` 与「两者皆否」必须分开的原因。
+   */
+  let failed = false
+  let noMetric = false
+  const balance = await fetchBalanceWithCache(cached, async () => {
+    let result
+    try {
+      result = await fetchCodeArtsAccountInfoDetailed(credential)
+    } catch {
+      failed = true
+      // `null` ⇒ 「查询失败」是结论，不再发起第二次请求。
+      return null
+    }
+    if (!result.ok) {
+      failed = true
+      return null
+    }
+    const credit = result.info?.credit
+    if (credit === undefined) {
+      // ⚠️ Token 计费账户**没有积分指标** ⇒ 可用、无到期概念。
+      //    绝不能把这个 `undefined` 直接喂给 `sharedPackageExpiry`（那边读 `.packages` 会抛）。
+      noMetric = true
+      return null
+    }
+    return credit
+  })
+  if (balance === null) {
+    // `noMetric` ⇒ 查到了但该账号没有积分指标 ⇒ 可用 ⇒ NEVER。
+    // 否则是「查询失败」（自有失败或共享读数说失败）⇒ 剔除。
+    return noMetric ? NEVER : UNUSABLE
   }
-  // 查不到 / 结构异常 ⇒ UNUSABLE（剔除），与「查到了但没有到期概念」严格区分。
-  if (!result.ok) return UNUSABLE
-  return NEVER
+  /**
+   * ⚠️ 走到这里说明**查到了真实余额**（`failed`/`noMetric` 必为 false）。
+   * `sharedPackageExpiry` 对「没有 `remaining > 0` 的有效包」也返回 `UNUSABLE`，
+   * 但那个语义是「余额 0」不是「查不到」⇒ 仍是**可用账号**（还能走 `maas_type: benefit`）⇒ `NEVER`。
+   */
+  const expiry = await sharedPackageExpiry(async () => balance)
+  return expiry === UNUSABLE ? NEVER : expiry
 }
 
 /**

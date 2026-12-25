@@ -35,6 +35,8 @@ import {
   fetchBaizhiUsage,
   fetchBaizhiWallet,
   normalizeBaizhiCookie,
+  publicClaimReason,
+  redactBaizhiText,
 } from '../../src/baizhi-credits.js'
 import { BAIZHI } from '../../src/baizhi-product.js'
 
@@ -526,12 +528,12 @@ describe('exchangeBaizhiSessionForKey（网页登录态 ⇒ 自动取回 sk-）'
 describe('fetchBaizhiProfile（登录后取昵称/用户 id）', () => {
   it('200 ⇒ 回 name 与 userId', async () => {
     const { fetchImpl } = makeFetch({
-      body: JSON.stringify({ code: 0, data: { id: 187965886890053, name: 'Spring🐻', status: 'active' } }),
+      body: JSON.stringify({ code: 0, data: { id: 187965886890053, name: 'SpringExample', status: 'active' } }),
     })
     const res = await fetchBaizhiProfile(COOKIE, BAIZHI, { fetchImpl })
     expect(res.ok).toBe(true)
     if (res.ok) {
-      expect(res.name).toBe('Spring🐻')
+      expect(res.name).toBe('SpringExample')
       expect(res.userId).toBe('187965886890053')
     }
   })
@@ -723,5 +725,285 @@ describe('buildBaizhiBalance：授信/每日的边界', () => {
     const daily = balance.packages[0]
     expect(daily).toMatchObject({ name: '每日积分', remaining: 0, total: 100, used: 0, totalKnown: false })
     expect(daily.expiryNote).toContain('领取状态未知')
+  })
+})
+
+/**
+ * ★★★ issue #123 第 3 项：把上游**拒发原因**透出来（脱敏 + 截断）。
+ *
+ * 报障实测：`claimed=0, alreadyClaimed=1, failed=2`，而 `failed` 的文案只有
+ * 「上游未发放」—— 整个响应体被丢掉，于是「服务端具体拒发条件尚未确认」
+ * 成了 issue 里悬着的一条。这两条纯函数就是为它加的。
+ */
+describe('issue #123：拒发原因的公开与脱敏', () => {
+  it('★★★ 从信封里取保守白名单字段', () => {
+    expect(publicClaimReason({
+      code: 0,
+      data: { claimed: false, code: 40012, message: '需要完成人机验证' },
+    })).toBe('code=40012；message=需要完成人机验证')
+  })
+
+  it('★★★ `code: 0` 是成功码，不得当成失败原因', () => {
+    // 本仓的领取响应就是 `{ code: 0, data: { claimed: false } }` ⇒ 取不到原因。
+    expect(publicClaimReason({ code: 0, data: { claimed: false } })).toBeUndefined()
+    expect(publicClaimReason({ code: '0' })).toBeUndefined()
+  })
+
+  it('★★★ 脱敏：回执里的凭据类字段必须打码（本仓红线）', () => {
+    /**
+     * ⚠️ 这里刻意用**硬编码假凭据**（不引用任何真实值/占位符）：
+     * 断言 `not.toContain(同一批字面量)` 才是有效判据 ——
+     * 若断言的是**别的**字符串，这条用例会恒真（假绿）。
+     */
+    const fakeCookie = 'baizhi_session=FAKE_SESSION_abc123'
+    const fakeBearer = 'Bearer FAKE_TOKEN_xyz.789'
+    const redacted = redactBaizhiText(`Cookie: ${fakeCookie}; Authorization: ${fakeBearer} rest`)
+    expect(redacted).not.toContain('FAKE_SESSION_abc123')
+    expect(redacted).not.toContain('FAKE_TOKEN_xyz.789')
+    expect(redacted).toContain('***')
+  })
+
+  it('★★★ JSON 形态的凭据也必须打码（上游错误体就是 JSON —— 现实可达）', () => {
+    /**
+     * ⚠️ **这是我自测探针抓到的真漏洞**：第一版正则是裸 `key\s*[=:]`，
+     * 而 JSON 里键值两侧都有引号 ⇒ `{"access_token":"FAKE"}` **原样输出**，
+     * 凭据直接漏到用户界面上。上游的**错误体就是 JSON**，所以这不是理论问题。
+     */
+    const cases = [
+      '{"access_token":"FAKE_JSON_1"}',
+      '{ "session_cookie": "FAKE_JSON_2" }',
+      "{'token': 'FAKE_JSON_3'}",
+      '{"code":40012,"message":"需要验证","access_token":"FAKE_JSON_4"}',
+    ]
+    for (const input of cases) {
+      const out = redactBaizhiText(input)
+      expect(out, `JSON 形态漏了：${input}`).not.toMatch(/FAKE_JSON_\d/)
+    }
+  })
+
+  it('★★ 结果不超过 200 字，且跨边界的凭据仍被打码', () => {
+    /**
+     * ⚠️ **更正**（正向审计 P2-3）：我原先在这条用例的注释里断言
+     * 「反序（先截断）会把 token 切成半截漏出去」—— **那个说法不成立**。
+     * 实测：脱敏正则吃整段 `[^"',}\s]+`，被切半的 `token=SECRET_SE` 仍会被
+     * 整段吃掉 ⇒ 反序**也**不会漏。顺序保留是为了鲁棒性，不是因为反序必漏。
+     * （原注释已更正；变异 M3「换顺序」实测全绿，属**等价变异**。）
+     */
+    const long = 'x'.repeat(190) + ' token=SECRET_SECRET_SECRET ' + 'y'.repeat(50)
+    const reason = publicClaimReason({ message: long })
+    expect(reason).toBeDefined()
+    expect(reason!.length).toBeLessThanOrEqual(200)
+    expect(reason).not.toContain('SECRET_SECRET')
+  })
+
+  it('★★★ `publicClaimReason` **内部**必须脱敏（删掉那个调用仍全绿的假绿）', () => {
+    /**
+     * 正向审计 P2-2：我在别处测了 `redactBaizhiText`，但**没测** `publicClaimReason`
+     * 会不会调用它 ⇒ 删掉内部那行脱敏，**50/50 全绿**。
+     * 这条用例直接喂一个带凭据的报文，钉住「值被取出来之后也要过一遍脱敏」。
+     */
+    const reason = publicClaimReason({ message: 'token=FAKE_INNER_ABC 鉴权失败' })
+    expect(reason).toBeDefined()
+    expect(reason, '内部没调 redactBaizhiText 就会原样带出').not.toContain('FAKE_INNER_ABC')
+    expect(reason).toContain('***')
+  })
+
+  it('★★★ `message: "success"` 不是失败原因（真实信封 {code:0,message:success,data}）', () => {
+    /**
+     * 正向审计 P1-2：真实上游回 `{code:0, message:'success', data:{claimed:false}}`，
+     * 而我第一版会取外层 `message` ⇒ 写出**「上游未发放（message=success）」**。
+     * 我原来的 fixture 恰好省掉了顶层 `message`，所以是假绿。
+     */
+    expect(publicClaimReason({ code: 0, message: 'success', data: { claimed: false } })).toBeUndefined()
+    // 反向对照：信封**本身**是失败时，外层 message 仍然要取（否则真因又丢了）
+    expect(publicClaimReason({ code: 40012, message: '需要完成人机验证', data: { claimed: false } }))
+      .toBe('code=40012；message=需要完成人机验证')
+  })
+
+  it('★★★ 全角分隔符 / 多值 / 裸 sk- / sid / 方案+冒号（对抗审计 8/10 那批）', () => {
+    /**
+     * 对抗审计实测我第一版**漏 8/10**（只 JSON 与无空格 key=value 有牙）：
+     *
+     * | 形态 | 我第一版的错 |
+     * |---|---|
+     * | `token = FAKE` | 被认证方案规则的 `Token` **吃掉**、值残留（**修 A③ 引入的新回归**）|
+     * | `token＝FAKE` / `token：FAKE` | 只认 ASCII 分隔符 |
+     * | `session_id` / `sid` | 词表没有 |
+     * | 裸 `sk-…` | 没有字段名可锚 |
+     * | `Bearer: x` / `Bearer= x` | 方案后只认空白 |
+     * | `token=a,b` | 值规则排除逗号 ⇒ 第二值漏 |
+     */
+    const cases: Array<[string, string]> = [
+      ['token = FAKE（方案撞字段名）', 'token = FAKE_R1'],
+      ['全角等号', 'token＝FAKE_R2'],
+      ['全角冒号', 'token：FAKE_R3'],
+      ['session_id', 'session_id=FAKE_R4'],
+      ['sid', 'sid=FAKE_R5'],
+      ['裸 sk-', 'sk-FAKE_R6abcdefgh'],
+      ['Bearer 冒号', 'Bearer: FAKE_R7'],
+      ['Bearer 等号', 'Bearer=FAKE_R8'],
+      ['多值第二值', 'token=FAKE_R9,FAKE_R0'],
+      ['Basic 冒号', 'Authorization: Basic: FAKE_RX'],
+      ['裸 session', 'session=FAKE_RY'],
+      ['session_key', 'session_key=FAKE_RZ'],
+    ]
+    for (const [label, input] of cases) {
+      // ⚠️ 断言用 `/FAKE_R/`（不限字符）：我原先写 `[0-9X]` 而假值里有 `FAKE_RY`/`FAKE_RZ`
+      // ⇒ 那两条**断言恒真**（对抗审计 E8 实测「缩词表仍全绿」当场抓到的假绿）。
+      expect(redactBaizhiText(input), `漏了（${label}）：${input}`).not.toMatch(/FAKE_R/)
+    }
+  })
+
+  it('★★★ 词表覆盖 `x-api-key` / `secretKey` / `password` / `Basic` 认证', () => {
+    // 正向审计 A③ X1–X9：这些形态原先会漏。
+    const cases = [
+      '{"x-api-key":"FAKE_X1"}',
+      '"api-key": "FAKE_X2"',
+      '{"secretKey":"FAKE_X3"}',
+      'secret_key=FAKE_X4',
+      '{"password":"FAKE_X5"}',
+      'Authorization: Basic FAKE_X6',
+      '{"client_secret":"FAKE_X7"}',
+    ]
+    for (const input of cases) {
+      const out = redactBaizhiText(input)
+      expect(out, `漏了：${input}`).not.toMatch(/FAKE_X\d/)
+    }
+  })
+
+  it('★★ 上游没有任何可公开字段 ⇒ 返回 undefined（调用方写「原因未知」）', () => {
+    expect(publicClaimReason(undefined)).toBeUndefined()
+    expect(publicClaimReason(null)).toBeUndefined()
+    expect(publicClaimReason('plain string')).toBeUndefined()
+    expect(publicClaimReason({ data: { claimed: false } })).toBeUndefined()
+  })
+})
+
+/**
+ * ★★★ issue #123 第 3、5 项的**端到端**表现（报障者明确只要求这两项）。
+ *
+ * 背景：2026-11-18 实测 `claimed=0, alreadyClaimed=1, failed=2`，两个失败账号的
+ * 领取请求返回 `claimed=false`、复查钱包仍未领取；随后在官网完成**图形验证**
+ * 即到账 ⇒ 用户需要的不是「稍后重试」，而是①**真因**②**去哪验证**。
+ *
+ * 明确**不做**（报障者第 2 条评论）：不改钱包复核逻辑、不全局排除 baizhi
+ * 自动签到、不做逐账号补领（另开议题）。
+ */
+describe('issue #123：失败文案要带上游原因与官网入口', () => {
+  it('★★★ claimed=false + 钱包未领取 ⇒ 文案含上游 code/message 与官网入口', async () => {
+    const { fetchImpl } = routeFetch([
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }), once: true },
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }), once: true },
+      { match: BAIZHI.captchaChallengePath, body: JSON.stringify({ code: 0, data: { token: 'abc', challenge: { c: 1, s: 32, d: 3 } } }) },
+      { match: BAIZHI.captchaRedeemPath, body: JSON.stringify({ code: 0, data: { token: 'deadbeef:1234567890abcde', success: true } }) },
+      {
+        match: BAIZHI.dailyTemporaryCreditPath,
+        body: JSON.stringify({ code: 0, data: { claimed: false, code: 40012, message: '需要完成人机验证' } }),
+      },
+    ])
+    const outcome = await claimBaizhiDailyCheckin({ access_token: 'sk', session_cookie: COOKIE }, BAIZHI, { fetchImpl })
+    expect(outcome.kind).toBe('failed')
+    const message = outcome.kind === 'failed' ? outcome.message : ''
+    expect(message, '必须带出上游原因').toContain('40012')
+    expect(message).toContain('需要完成人机验证')
+    expect(message, '必须给出官网入口（issue 第 5 项）').toContain('https://baizhi.cloud/console/')
+    expect(message, '要提示完成验证后刷新').toContain('刷新')
+    expect(message, '仍然保留原语义：不是「已领取」').toContain('未发放')
+  })
+
+  it('★★★ 上游不给任何原因 ⇒ 写「原因未知」，但仍给官网入口', async () => {
+    const { fetchImpl } = routeFetch([
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }), once: true },
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }), once: true },
+      { match: BAIZHI.captchaChallengePath, body: JSON.stringify({ code: 0, data: { token: 'abc', challenge: { c: 1, s: 32, d: 3 } } }) },
+      { match: BAIZHI.captchaRedeemPath, body: JSON.stringify({ code: 0, data: { token: 'deadbeef:1234567890abcde', success: true } }) },
+      { match: BAIZHI.dailyTemporaryCreditPath, body: JSON.stringify({ code: 0, data: { claimed: false } }) },
+    ])
+    const outcome = await claimBaizhiDailyCheckin({ access_token: 'sk', session_cookie: COOKIE }, BAIZHI, { fetchImpl })
+    const message = outcome.kind === 'failed' ? outcome.message : ''
+    expect(message).toContain('原因未知')
+    expect(message).toContain('https://baizhi.cloud/console/')
+  })
+})
+
+/**
+ * ★★★ 正向审计 P1-1：**相邻失败分支**也必须脱敏。
+ *
+ * 我只给 `claimed=false` 那一格接了脱敏，而这三条路径的 body 会原样进
+ * `outcome.message` / `deps.warn`：
+ * ① 取题（challenge）HTTP 400 的 body；② 换券（redeem）400；③ 领取（claim）400。
+ * 审计实测这些路径**凭据形态的值会存活**。修法是在 `describeFailure`（唯一出口）
+ * 里脱敏 ⇒ 一次覆盖三处 + 所有 `warn`。
+ */
+describe('issue #123：HTTP 失败 body 的脱敏（P1-1）', () => {
+  it('★★★ 取题 400 的 body 带凭据形态 ⇒ message 不得原样带出', async () => {
+    const { fetchImpl } = routeFetch([
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }) },
+      {
+        match: BAIZHI.captchaChallengePath,
+        status: 400,
+        // 假凭据（字面量，不引用任何真实值）
+        body: JSON.stringify({ error: 'bad request', token: 'FAKE_LEAK_CHALLENGE' }),
+      },
+    ])
+    const outcome = await claimBaizhiDailyCheckin({ access_token: 'sk', session_cookie: COOKIE }, BAIZHI, { fetchImpl })
+    expect(outcome.kind).toBe('failed')
+    const message = outcome.kind === 'failed' ? outcome.message : ''
+    expect(message, '400 body 里的 token 不得原样进失败文案').not.toContain('FAKE_LEAK_CHALLENGE')
+    expect(message).toContain('HTTP 400')
+  })
+
+  it('★★★ 领取 400 的 body 带凭据形态 ⇒ 同样不得原样带出', async () => {
+    const { fetchImpl } = routeFetch([
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }) },
+      { match: BAIZHI.captchaChallengePath, body: JSON.stringify({ code: 0, data: { token: 'abc', challenge: { c: 1, s: 32, d: 3 } } }) },
+      { match: BAIZHI.captchaRedeemPath, body: JSON.stringify({ code: 0, data: { token: 'deadbeef:1234567890abcde', success: true } }) },
+      {
+        match: BAIZHI.dailyTemporaryCreditPath,
+        status: 400,
+        body: JSON.stringify({ session_cookie: 'FAKE_LEAK_CLAIM', message: 'nope' }),
+      },
+    ])
+    const outcome = await claimBaizhiDailyCheckin({ access_token: 'sk', session_cookie: COOKIE }, BAIZHI, { fetchImpl })
+    const message = outcome.kind === 'failed' ? outcome.message : ''
+    expect(message).not.toContain('FAKE_LEAK_CLAIM')
+  })
+})
+
+/**
+ * ★★★ 对抗审计最后两组「无守卫」（E12 / E6 / E13）。
+ *
+ * - **E12**：`!after.ok`（复核钱包本身失败）那条分支没有任何用例 —— 它是
+ *   「不能断言未发放」的**唯一**出口，文案必须同样脱敏且给官网入口。
+ * - **E6/E13**：白名单若被加进 `data` / `user_id`，没有任何用例会红
+ *   —— 那会把**账号标识**（用户 id）带进界面。
+ */
+describe('issue #123：复核失败分支与白名单边界', () => {
+  it('★★★ 复核钱包失败 ⇒ 「无法确认」文案 + 脱敏 + 官网入口', async () => {
+    const { fetchImpl } = routeFetch([
+      // 预检成功（未领取）
+      { match: BAIZHI.walletBalancePath, body: walletBody({ daily_temporary_credit_claimed: false }), once: true },
+      // 复核失败（500，body 带凭据形态）
+      { match: BAIZHI.walletBalancePath, status: 500, body: '{"token":"FAKE_COUNTERCHECK"}', once: true },
+      { match: BAIZHI.captchaChallengePath, body: JSON.stringify({ code: 0, data: { token: 'abc', challenge: { c: 1, s: 32, d: 3 } } }) },
+      { match: BAIZHI.captchaRedeemPath, body: JSON.stringify({ code: 0, data: { token: 'deadbeef:1234567890abcde', success: true } }) },
+      { match: BAIZHI.dailyTemporaryCreditPath, body: JSON.stringify({ code: 0, data: { claimed: false } }) },
+    ])
+    const outcome = await claimBaizhiDailyCheckin({ access_token: 'sk', session_cookie: COOKIE }, BAIZHI, { fetchImpl })
+    expect(outcome.kind).toBe('failed')
+    const message = outcome.kind === 'failed' ? outcome.message : ''
+    expect(message, '必须说明「无法确认」而不是断言未发放').toContain('无法确认')
+    expect(message, '复核失败的 body 同样要脱敏').not.toContain('FAKE_COUNTERCHECK')
+    expect(message, '同样要给官网入口').toContain('https://baizhi.cloud/console/')
+  })
+
+  it('★★★ 白名单不得取 `data` / `user_id` 这类账号标识', () => {
+    /**
+     * 若有人把 `data` 或 `user_id` 加进 `publicClaimReason` 的白名单，
+     * 账号标识会直接被印到界面/日志上。这条用例是那个边界的守卫。
+     */
+    expect(publicClaimReason({ data: 'FAKE_DATA_BLOB' }), '`data` 不是原因字段').toBeUndefined()
+    expect(publicClaimReason({ user_id: 'FAKE_UID_123' }), '`user_id` 不在白名单').toBeUndefined()
+    expect(publicClaimReason({ data: { user_id: 'FAKE_UID_456' } })).toBeUndefined()
   })
 })

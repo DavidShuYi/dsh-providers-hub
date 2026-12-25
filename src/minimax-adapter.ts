@@ -28,7 +28,8 @@
  * 静默丢弃会让用户以为图片被模型看到了。
  */
 
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -42,6 +43,7 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { createModelCatalog, isCatalogFresh, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import type { MinimaxModelAccess } from './minimax-model-access.js'
 import type { AccountPool } from './account-pool.js'
 import { httpErrorCode, collectImages } from './openai-compat.js'
 import { MINIMAX, MINIMAX_INFER_PATH, type MinimaxProduct } from './minimax-product.js'
@@ -50,11 +52,8 @@ import { planSessionTitleThinking } from './session-title.js'
 import {
   registerAdapterIdempotent,
 } from './llm-register-compat.js'
-import {
-  buildMinimaxMessagesPayload,
-  consumeMinimaxSse,
-  type MinimaxInlineImage,
-} from './minimax-messages.js'
+import { buildMinimaxMessagesPayload, consumeMinimaxSse, type MinimaxInlineImage } from './minimax-messages.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   isMinimaxExpiringWithin,
   minimaxFallbackEntries,
@@ -185,7 +184,7 @@ export interface MinimaxAdapterOptions {
   /** 单凭据回退 ref（无账号池时）。 */
   credentialRef: CredentialRef
   /** 解析当前可用凭据。 */
-  resolveCredential: (modelId?: string, sessionId?: string) => Promise<MinimaxCredential | undefined>
+  resolveCredential: (modelId?: string, sessionId?: string, selection?: { accountId?: string }) => Promise<MinimaxCredential | undefined>
   /** 凭据失效时的处理。 */
   refresh: () => Promise<void>
   /** 拉取远端模型目录；失败时适配器回退兜底表。 */
@@ -199,6 +198,7 @@ export interface MinimaxAdapterOptions {
   now?(): number
   /** 账号池（目录门控与黑名单）。 */
   accountPool?: AccountPool
+  modelAccess?: MinimaxModelAccess
   /**
    * 内联一张图片为**裸 base64**（由调用方桥接 `ctx.attachments.readImage`）。
    *
@@ -536,7 +536,7 @@ export class MinimaxAdapter extends LlmAdapter {
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return fetch
+    return getChannelFetcher(this.product.id, accountId)
   }
 
   /**
@@ -575,6 +575,16 @@ export class MinimaxAdapter extends LlmAdapter {
         // ⚠️ **只在成功时**记时刻：失败不写，否则一次抖动会把上界刷新掉、
         //    下轮还要等满 20 分钟才发现上游没恢复。
         this.catalogAt = this.options.now?.() ?? Date.now()
+        /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-21。
+         *
+         * ⚠️ 本家**只有一个目录来源**（`fetchRemoteModels` 注入）⇒「拿到非空目录」
+         * 即 `complete`（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致）。
+         *
+         * ⚠️ 用 `syncCatalogEntries()` 而不是 `catalogEntries()`：后者是 async
+         * 且内部会 `await ensureRemoteModels()` ⇒ 在此处调用会重入闸门。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
         return true
       })
       if (this.remoteModels !== undefined
@@ -625,12 +635,40 @@ export class MinimaxAdapter extends LlmAdapter {
    *    ⚠️ 与 `options.refresh`（HTTP 401 后的**凭据**重取）**不是同一件事**，
    *    两者同名纯属巧合，**不得合并**。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 冷却只能在**这里**解除：`RemoteCatalogGate.retryAt` 的 30 秒失败冷却
+   * 仍必须保护后台 20 分钟刷新器与普通读取路径，不得把 `reset()` 塞进 `refresh()`。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）。
+   * 失败时渠道可能退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   *
+   * ⚠️ **权限查询的成败不得混进目录可信度**：账号权限只影响过滤与路由判据
+   *    （查询失败按 fail-open 走，见 `MinimaxModelAccess`），而 `refreshForPanel`
+   *    的返回值由 RPC 用来决定 `refreshMode` 与是否 `updateProviderCatalog`。
+   *    混入 ⇒ 任一账号权限查询失败就让一次成功的目录刷新变成 `degraded`、面板
+   *    目录永不更新（对齐 Agnes 的 any-success 与 LobsterAI 不把 access 算进
+   *    `refreshForPanel` 的口径）。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await Promise.all([this.refresh(), this.options.modelAccess?.refresh(true)])
+    return this.catalogAt !== 0
+  }
+
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
   }
 
   listAllModels(): readonly { id: string; name: string }[] {
-    return this.catalog.listAllModels()
+    const models = this.catalog.listAllModels()
+    const access = this.options.modelAccess
+    if (!access) return models
+    return models.map(model => {
+      const accountRestrictions = access.restrictions(model.id)
+      return accountRestrictions.length ? { ...model, accountRestrictions } : model
+    })
   }
 
   private toCatalogEntry(model: MinimaxModelEntry): CatalogEntry {
@@ -665,7 +703,9 @@ export class MinimaxAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog.listModels(_provider)
+    const access = this.options.modelAccess
+    const [models] = await Promise.all([this.catalog.listModels(_provider), access?.refresh()])
+    return access ? models.filter(m => access.permitted(m.id)) : models
   }
 
   async resolveModel(
@@ -706,8 +746,20 @@ export class MinimaxAdapter extends LlmAdapter {
      * 国际站 token 得到的 `401 invalid access token` 与「凭据真失效」**逐字同形**
      * （本机实测），事后无法区分。故判定的时机只能卡在 307 那一跳。
      */
+    const access = this.options.modelAccess
+    if (access) {
+      await access.refresh()
+      if (!access.permitted(options.model)) {
+        // ⚠️ 全停用/全被策略暂停（池里确有账号）不是套餐问题，不能把人引去升级套餐。
+        if (access.hasNoEnabledAccounts()) {
+          throw new LlmError('MiniMax 当前无可用账号（账号均已停用或被策略暂停），请先启用账号', 'PERMISSION')
+        }
+        throw new LlmError('MiniMax 当前没有可使用该模型的账号，请检查套餐权限', 'PERMISSION')
+      }
+    }
+    const selection: { accountId?: string } = {}
     let geoRouted = false
-    let credential = await this.options.resolveCredential(options.model, options.sessionId)
+    let credential = await this.options.resolveCredential(options.model, options.sessionId, selection)
     if (credential === undefined || isMinimaxExpiringWithin(credential, MINIMAX_ONDEMAND_MIN_VALIDITY_MS)) {
       /**
        * ⚠️⚠️ **续期失败不得让请求直接死掉**（2026-10-27 审计修）。
@@ -735,7 +787,7 @@ export class MinimaxAdapter extends LlmAdapter {
        */
       try {
         await this.options.refresh()
-        credential = await this.options.resolveCredential(options.model, options.sessionId)
+        credential = await this.options.resolveCredential(options.model, options.sessionId, selection)
       } catch (error) {
         if (credential === undefined || credential.access_token === '') {
           // 手上根本没有可用凭据 ⇒ 只能报错（与原行为一致）
@@ -752,7 +804,7 @@ export class MinimaxAdapter extends LlmAdapter {
     }
     /**
      * 本次请求实际使用的账号 id（请求级轮换的记账键 **且是取出口的键**）。
-     * 语义与 loomy / raccoon 同款：按 access_token 反查池内条目；单凭据回退时
+     * 优先使用本次解析返回的账号，兼容旧解析器时按 access_token 反查；单凭据回退时
      * 保持空串（无池即无「下一个号」，轮换自然失效，不误标）。
      *
      * ⚠️ 反查的第二参是**凭据内容**而不是 ref 名（传 ref 名会恒匹配失败且**静默**）。
@@ -760,7 +812,7 @@ export class MinimaxAdapter extends LlmAdapter {
      * ⚠️ `accountIdOverride` **优先于**反查：探测路径拿不到池，只能靠调用方
      * 显式说明「我代表这个账号」（见该字段的注释）。
      */
-    let activeAccountId = this.options.accountIdOverride ?? ''
+    let activeAccountId = this.options.accountIdOverride ?? selection.accountId ?? ''
     if (activeAccountId === '' && this.options.accountPool) {
       try {
         activeAccountId = await this.options.accountPool.findAccountIdByCredential(
@@ -890,6 +942,9 @@ export class MinimaxAdapter extends LlmAdapter {
     const send = async (): Promise<Response> => {
       // ⚠️ 每次现读闭包变量：`credential` 是 `let`（换号会替换它），TS 不会把
       // 上面的 `undefined` 判据窄化进闭包，故这里自己兜一次（正常路径不可达）。
+      if (access && !access.canSend(activeAccountId, options.model)) {
+        throw new LlmError('MiniMax 当前账号无该模型权限', 'PERMISSION')
+      }
       const current = credential
       if (current === undefined) {
         throw new LlmError('minimax: no usable credential; log in first', 'MISSING_CREDENTIAL')
@@ -1056,7 +1111,7 @@ export class MinimaxAdapter extends LlmAdapter {
         )
       }
       const refreshed = refreshError === undefined
-        ? await this.options.resolveCredential(options.model, options.sessionId)
+        ? await this.options.resolveCredential(options.model, options.sessionId, selection)
         : undefined
       if (refreshed === undefined || refreshed.access_token.length === 0) {
         /**
@@ -1083,7 +1138,10 @@ export class MinimaxAdapter extends LlmAdapter {
        * `activeAccountId` 还停在旧号上，冷却标记会**记到无辜账号头上**
        *（没耗尽的被封、真该封的下次仍被选中）。
        */
-      if (this.options.accountPool) {
+      if (selection.accountId) {
+        activeAccountId = selection.accountId
+      } else if (this.options.accountPool) {
+        activeAccountId = ''
         try {
           activeAccountId = await this.options.accountPool.findAccountIdByCredential(
             this.product.id, refreshed.access_token,
@@ -1122,6 +1180,7 @@ export class MinimaxAdapter extends LlmAdapter {
       // ⚠️ auth 类**不写标记**：认证失败是账号态而非模型冷却，写了会把网关侧
       //    授权故障放大成「全池封 24h」（2026-10-06 事故，见文件头的语义表）。
       if (activeAccountId === '' || !recordsMinimaxRateLimit(failureClass)) return
+      if (access?.excluded(options.model).has(activeAccountId)) return
       await accountPool.updateModelRateLimit(
         activeAccountId,
         options.model,
@@ -1250,12 +1309,15 @@ export class MinimaxAdapter extends LlmAdapter {
        *   不可用」会丢掉服务端真正说的东西（buddy 上的同款教训）。
        * - ⚠️ 换到的号**不经过**任何余额选号器（本家没有），池的手动顺序就是次序。
        */
+      // ⚠️ 受限（会员/目录失败被排除）的账号在每轮候选前重新加入 `tried`（单一入口：
+      //    原先还在初始化处再预置一遍，两份冗余会让删掉任一处都没有可观察差异）。
       const tried = new Set<string>()
       if (activeAccountId !== '') tried.add(activeAccountId)
       await markCurrentAccount()
 
       const maxRotate = MINIMAX_MAX_ROTATE - 1
       for (let round = 0; round < maxRotate; round++) {
+        for (const id of access?.excluded(options.model) ?? []) tried.add(id)
         const next = await accountPool.getAvailableAccount<MinimaxCredential>(
           this.product.id, options.model, tried,
         )

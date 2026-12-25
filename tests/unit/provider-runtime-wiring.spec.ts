@@ -94,6 +94,8 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   //    它必须是**独立实例的服务名** —— 若误写成 `autoclawAuth`，按 id 查表会把
   //    国际账号分派到国内实例（续期打错基址）。
   ['autoclawintl', 'autoclawintlAuth'],
+  ['qwenwork', 'qwenworkAuth'],
+  ['qwenworkintl', 'qwenworkintlAuth'],
   // ⚠️ **本 fork 独有**（modelscope，2026-10-16）。服务名由 `${product.id}Auth`
   //    派生 ⇒ `modelscopeAuth`。同款坑：本表由**真跑 apply() 的探针**验证过，
   //    不凭注释推断。
@@ -122,11 +124,27 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   // 但 `refreshAccountCredential` 要做有效期对账回写池内 `expiresAt`，
   // 所以必须注册 auth 实例（漏注册 = 注册表与 registry 漂移，本用例点名变红）。
   ['baizhi', 'baizhiAuth'],
+  // ⚠️ QuWork（2026-12-08）：服务名由 `${product.id}Auth` 派生 ⇒ `qurworkAuth`。
+  //    它是网页登录型渠道（`llm_token` 无换发端点），但 `refreshAccountCredential`
+  //    仍要做有效期对账回写池内 `expiresAt`，所以必须注册 auth 实例。
+  ['qurwork', 'qurworkAuth'],
+  // ⚠️ DevEco Code（2026-12-12）：服务名由 `${product.id}Auth` 派生 ⇒ `devecoAuth`。
+  //    它有**真实**续期端点（长期 JWT 换 access）⇒ 必须注册 auth 实例（漏注册 =
+  //    启动首轮 + 每 30 分钟的批量续期与 `account.refresh` 全部静默失效）。
+  ['deveco', 'devecoAuth'],
   // ⚠️ 腾讯 Marvis（2026-11-09）：服务名由 `${product.id}Auth` 派生 ⇒
   //    `marvisAuth`。它有**真实** refresh 端点（`POST /marvis_client_login/
   //    marvis_refresh_token`）⇒ 必须注册 auth 实例（漏注册 = 续期链路静默失效，
   //    而 access_token 过期后每次推理都 401）。
   ['marvis', 'marvisAuth'],
+  // ⚠️ AgnesCode（2026-11-19）：服务名由 `${product.id}Auth` 派生 ⇒
+  //    `agnescodeAuth` / `agnescodeintlAuth`。本家**没有** refresh 端点，但
+  //    `refreshAccountCredential` 要做有效期对账（把凭据里的 `expires_at` 回写
+  //    池内 `expiresAt`）⇒ 两站都必须注册 auth 实例（与 monkeycode 同型）。
+  ['agnescode', 'agnescodeAuth'],
+  ['agnescodeintl', 'agnescodeintlAuth'],
+  ['today', 'todayAuth'],
+  ['todayintl', 'todayintlAuth'],
 ]
 
 /**
@@ -307,7 +325,9 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // ⚠️ **刻意不含 `opencode`**：它虽然也在 `probeById` 里且无 runtime，
     //   但那是**存量缺陷**（master 上就如此），修它会牵动另一批守卫，不在本次
     //   范围内 ⇒ 下面仍显式断言它不得有 runtime，把这条缺口**如实留在这里**。
-    const PROBE_ONLY_NO_AUTH = ['codely']
+    // codely 与 doubao 无 auth 服务（authIds 来自本文件顶部的 AUTH_SERVICE_OF，未含两者），
+    // 但均已注册进能力注册表（codely 有 probe/credits，doubao 有 credits/expiry）。
+    const PROBE_ONLY_NO_AUTH = ['codely', 'doubao']
     expect(ids).toEqual([...new Set([...authIds, ...PROBE_ONLY_NO_AUTH])].sort())
     // opencode 凭据是静态 API key，没有续期概念 ⇒ 刻意不注册（见设计文档 §3.3）。
     expect(ids).not.toContain('opencode')
@@ -461,7 +481,10 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // ⚠️ 2026-11-02 加 monkeycodeintl：25 → 26 个 auth 键。
     // 2026-11-02: baizhi 接入后 26 -> 27。
     // 2026-11-09: marvis 接入后 27 -> 28。
-    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(28)
+    // 2026-11-19: agnescode + agnescodeintl 接入后 28 -> 30（两站各一个 id）。
+    // today + todayintl 接入后 30 -> 32（两站各一个 id）。
+    // 2026-12-12: deveco 接入后 33 -> 34（它有真实续期端点，占一个 auth 键）。
+    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(36)
     expect(
       registeredRuntimeIds().sort(),
       'registry 里有账号的 provider 必须都注册进能力注册表（左侧多出 = 清单里多了僵尸项，' +
@@ -472,9 +495,10 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     //   「重测」必报「codely 没有探测适配器」）。⇒ 反向断言同样要把它算进来，
     //   否则「修好了」这件事本身会让本条变红。理由与上面那条用例同源。
     // ⚠️ 2026-10-22（A6）：codely 现已翻 `channel: true` 并接入 auth ⇒ 它**已在**
-    //    `shouldRegister` 里，不得再额外加 `'codely'`（会重复。旧写法是它当时
-    //    无 auth 却有 runtime 的补丁；现在两者同源）。
-    ).toEqual([...shouldRegister].sort())
+    //    `shouldRegister` 里，不得再额外加 `'codely'`（会重复）。
+    // doubao 为浏览器 Cookie 导入型渠道，没有 XxxAuth 服务（不在 shouldRegister 中），
+    // 但已注册 credits + expiry 运行时能力。
+    ).toEqual([...shouldRegister, 'doubao'].sort())
   })
 })
 
@@ -518,10 +542,15 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     //    —— 见 `modelscope-adapter.ts` 的 `modelscopeRetryAfterMs`（429 指数退避 /
     //    额度耗尽对齐 UTC+8 零点），与 registry 里**省略 `rateLimit`（= true）** 自洽。
     ['modelscope-adapter.ts', ['modelscope']],
+    ['qwenwork-adapter.ts', ['qwenwork', 'qwenworkintl']],
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）：它会写 `modelRateLimits`
     //    （`qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
     //    UTC+8 次日零点）⇒ 与 registry 里**省略 `rateLimit`（= true）**自洽。
     ['qiniu-adapter.ts', ['qiniu']],
+    // ⚠️ QuWork（2026-12-08，本 fork 独有）：`qurwork-adapter.ts` **会写**
+    //    `modelRateLimits`（429 指数退避 / 402 额度类对齐 UTC+8 次日零点），
+    //    走注入的 `markLimited` ⇒ 与 registry 里省略 `rateLimit`（= true）自洽。
+    ['qurwork-adapter.ts', ['qurwork']],
     // ⚠️ minimax **曾经**登记为空（不写标记）—— 2026-10-11 的 issue IKJW32 给它
     //    接上请求级换号 + 冷却后，它会写 `modelRateLimits`（额度 24h / 限流 1h）。
     //    下面那条「登记为不写标记的确实没有写点」用例就是靠这个变化**红**出来的。
@@ -583,6 +612,25 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     //    **省略 `rateLimit`（= true）**自洽，且必须同时进
     //    `WRITES_RATE_LIMIT_PROVIDERS` 与 `probeById`（否则标记永远清不掉）。
     ['marvis-adapter.ts', ['marvis']],
+    // ⚠️ AgnesCode（`agnescode` / `agnescodeintl`，2026-11-19）**会写**
+    //    `modelRateLimits`：撞墙（429 / 额度类业务码）时调注入的 `markLimited`
+    //    （接线层把它接到 `pool.updateModelRateLimit`）⇒ 与 registry 里
+    //    **省略 `rateLimit`（= true）**自洽，且必须同时进
+    //    `WRITES_RATE_LIMIT_PROVIDERS` 与 `probeById`（否则标记永远清不掉）。
+    // ⚠️ 两站共用同一份实现 ⇒ 漏登记任一站即红。
+    ['agnescode-adapter.ts', ['agnescode', 'agnescodeintl']],
+    ['today-adapter.ts', ['today', 'todayintl']],
+    // ⚠️ 豆包（doubao，2026-11-22）**不写** `modelRateLimits`：本适配器只做
+    // 目录 / 额度 / 文本流式，尚未接请求级换号与冷却 ⇒ registry 里
+    // `rateLimit: false`，与 officeace / astudio 同形。留空是**被验证的声明**
+    // （下面那条「登记为不写标记的确实没有写点」会真跑源码确认）。
+    ['doubao-adapter.ts', []],
+    // ⚠️ DevEco Code（2026-12-24，GitHub #295）**会写** `modelRateLimits`：
+    //    `QuotaExhausted`（账号 free quota 用尽）写「账号×模型」标记并换号
+    //    ⇒ registry 里 `rateLimit` 省略（= true）、必须同时进 `probeById`
+    //    与 `WRITES_RATE_LIMIT_PROVIDERS`（否则标记写进去却永远清不掉）。
+    //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写标记、不换号。
+    ['deveco-adapter.ts', ['deveco']],
   ]
 
   /**

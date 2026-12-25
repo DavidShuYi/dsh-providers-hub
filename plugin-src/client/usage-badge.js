@@ -31,12 +31,30 @@ import { createPortal } from 'react-dom';
 
 import { supportsCreditBalance, supportsDailyCheckin, checkinProviders } from './credits-capabilities.js';
 import { AGGREGATE_PROVIDER_ID, AUTO_PROVIDER_ID, resolveBadgeProvider } from './badge-model.js';
+/**
+ * ★ 2026-11-27：徽标 / 下拉框的两处档位计算搬到独立纯函数模块。
+ *
+ * ⚠️ 动机**只有一个**：本文件 `import * as React` ⇒ 单测 import 不进来
+ *（react 是 esbuild external，本仓 `node_modules` 没有）
+ * ⇒ 那两处此前只能做**源码正则守卫**（挡不住 `if (false)`）。
+ * 抽成纯函数后能写真值断言。**不改变任何运行时语义。**
+ */
+import { expiringUsableOf, startTierOf } from './credit-floor-pure.js';
 import {
   badgeView,
   creditSectionLabel,
   describeBadgeError,
   formatUpdatedAt,
   orderCreditRows,
+  creditOrderLabel,
+  isEarliestPartial,
+  describeCreditOrder,
+  rotationStartHint,
+  rotationTierShiftHint,
+  creditOrderOptionsOf,
+  sumAvailableCredits,
+  /** ⚠️ 仍需它：`tierAtSelectionOf` 把数值档位映射成 `'imminent' | 'expiring' | …`。 */
+  CREDIT_ORDER_TIER,
   autoBadgeName,
   BADGE_PREFERENCES,
   BADGE_PREFERENCE_LABELS,
@@ -52,8 +70,18 @@ import { formatUnits, formatQuotaLine, formatClaimGains, unitLabel, QUOTA_UNIT }
 import {
   expiryDateHints,
   expirySplitParts,
+  formatAmountShort,
+  formatCompactLeft,
+  formatLeftCn,
+  formatMonthDay,
   formatExpirySplitLine,
   formatPoolSplitLine,
+  /**
+   * ⚠️ **仍需它**：`expirySplitParts`（金额展示）要按到期时间分段。
+   *
+   * ⚠️⚠️ 那里**刻意不用阈值过滤** —— 用户第 6 条定案：「降级只改排队顺序，
+   * 不改烧包顺序」⇒ 剩余积分照样要显示出来。
+   */
   splitCreditsByExpiry,
   exclusivePoolRemainingOf,
   isExclusivePool,
@@ -77,7 +105,32 @@ import { ensureJetHubStyles } from './jet-hub-styles.js';
  */
 const POPOVER_ANCHOR_STYLE = Object.freeze({
   position: 'absolute',
-  right: 0,
+  /**
+   * ★★ **弹窗以胶囊为中心居中**（用户 2026-11-18 要求：
+   *    「弹窗居中于胶囊……我不是要求弹窗跟胶囊一样大，只是显示位置而已」）。
+   *
+   * ## 沿革
+   *
+   * | 时间 | 对齐 | 问题 |
+   * |---|---|---|
+   * | 原状 | `right: 0`（右边缘对齐胶囊右边缘）| 弹窗偏左，压住左侧模型选择器 |
+   * | 中途尝试 | `left: 0`（左边缘对齐胶囊左边缘）| ⚠️ 胶囊在输入区最右，530px 必溢出窗口 |
+   * | **现在** | **居中** | 两侧各溢出一半，视觉最平衡 |
+   *
+   * ## 实现
+   *
+   * `left: 50%` + `translateX(-50%)` —— 相对**定位父元素**（`.dim-jh-badge`，
+   * 它正好包住胶囊）居中。这样弹窗中心 = 胶囊中心。
+   *
+   * ⚠️ 为什么用 `left: 50%` 而不是 `left: 0; margin-left: -265px`：
+   *    弹窗宽度是 `min(530px, 92vw)` **会变**（窄窗口），写死半宽会错位。
+   *    `translateX(-50%)` 按**自身实际宽度**算，永远精确居中。
+   * ⚠️ 居中后必然两侧溢出（胶囊贴右边缘 + 弹窗 530px）⇒
+   *    由 `useLayoutEffect` 做**视口收敛**（见该 effect 的注释）。
+   */
+  left: '50%',
+  right: 'auto',
+  transform: 'translateX(-50%)',
   bottom: 'calc(100% + 8px)',
   maxHeight: '58vh',
   overflowY: 'auto',
@@ -246,15 +299,30 @@ export const CLAIM_NOTICE_MS = 8_000;
 export const CLAIM_NOTICE_WARN_MS = 20_000;
 
 /**
- * 弹窗里积分列表**折叠前**显示的账号数（用户 2026-10-03 要求）。
+ * 弹窗里积分列表**折叠前**显示的账号数。
  *
- * 取 5 而不是 3：普通用户手里多是 2–3 个号，5 行以内不折；而 6 个号原本是
- * **十二行**（每个号两行：数值 + 分桶说明），足够把弹窗撑得比窗口还高。
+ * ## 为什么从 5 改成 15（用户 2026-11-18）
+ *
+ * 账号行从**两行压成一行**（14px/号，原 29px/号），工具行也从两行并成一行
+ * （省 34px）⇒ 同样的 58vh 高度预算里能放的号**翻了一倍多**。
+ * 用户要求「先写 15，之后按效果再调」，故按 15 落地。
+ *
+ * 高度核算（实测）：固定开销 201px + 15 × 14px = **411px**。
+ *
+ * | 窗口高度 | 58vh | 结果 |
+ * |---|---|---|
+ * | 700px  | 406px | 差 5px ⇒ **出现滚动条**（内容不丢，可滚） |
+ * | 800px  | 464px | 不滚 |
+ * | 900px  | 522px | 不滚 |
+ * | 1080px | 626px | 不滚 |
+ *
+ * ⚠️ 700px 小窗口差 5px 是**已知且已接受**的取舍（用户明确「先写 15」）。
+ *    若将来要小窗口也不滚，把它改成 14（397px）即可 —— 只改这一个常量。
  *
  * ⚠️ 折叠**不隐藏任何结论**：合计在节标题、读取失败数在脚注，两者都在折叠之外。
  * 收起来的只是逐账号明细 —— 那份明细本来就是「要核对时才看」的东西。
  */
-export const CREDITS_COLLAPSED_LIMIT = 5;
+export const CREDITS_COLLAPSED_LIMIT = 15;
 
 /**
  * 「轮换起点」下拉框的**支持范围**（用户 2026-11-10 需求）。
@@ -301,12 +369,23 @@ const ROTATION_REASON_TEXT = Object.freeze({
  *
  * ⚠️ 文案里**不出现**「优先账号」—— 那是 v1 的废弃命名。
  */
+/**
+ * 轮换起点的完整说明（挂在标签与 ⓘ 的 `title` 上）。
+ *
+ * ## ★ S6 修订（2026-11-20）
+ *
+ * 起点行为现在是**两段式**的，旧文案「起点优先于积分档位」只描述了前半段，
+ * 会让用户误以为「起点永远第一」—— 那正是本次修的 bug 的旧行为。
+ */
 const ROTATION_TIP_LABEL = '只改「从哪个账号开始轮换」，不改任何选号策略。\n\n'
-  + '例：7 个账号，选「账号 4」⇒ 按 4 → 5 → 6 → 7 → 1 → 2 → 3 轮换；'
-  + '不可用的账号会自动跳过。\n\n'
+  + '【起点这一档还没用完时】先烧它的 —— 例：选「位次 4」，'
+  + '若它有临期积分，就从 4 开始，按档位顺序 4 → 5 → 6 → 7 → 1 → 2 → 3 轮换。\n\n'
+  + '【起点这一档用完之后】自动交回轮换队列，不再是第一位：'
+  + '改为按档位优先（临期 → 短期 → 永久）从起点往后轮流消耗**其他**账号，'
+  + '绕一圈后才再轮到它的低档积分。\n\n'
+  + '也就是说：指定一个「只有永久积分」的账号当起点，会**先消耗永久积分**；'
+  + '永久用完后才轮到别人。\n\n'
   + '「默认」= 按渠道原有策略决定起点：余额分档的渠道会优先用在临期积分更多的账号。\n\n'
-  + '⚠️ 起点优先于积分档位 —— 若指定一个「只有永久积分」的账号，'
-  + '会从它开始，也就会先消耗永久积分。\n\n'
   + '本设置只对当前会话生效，换会话回到「默认」。';
 
 /** `<select>` 上的一句话版（下拉展开时浏览器不显示 `title`，故长文案挂在标签与 ⓘ 上）。 */
@@ -345,6 +424,20 @@ export function UsageBadge(props) {
   // 重试计时器被无限清除、永远解析不出来（比不重试还糟）。
   // 「非 null 就跳过」既省了重复解析，也天然挡住了这个循环。
   const resolvedRef = React.useRef(false);
+  /**
+   * 「当前渠道是否被用户关闭」（Gitee issue IKWS0A，2026-11-21 用户报障）。
+   *
+   * 报障原文：`workbuddy` 供应商关闭后，会话输入区右侧的徽标**仍显示该渠道
+   * 并持续查询额度**；且当同一 id 被另一个插件也占用（`dsh-connect-workbuddy`
+   * 的国内版 vs 本仓库的国际版，**字面同名、上游不同**）时，徽标显示的名称
+   * 与实际消耗额度的渠道**不一致**。
+   *
+   * 根因：徽标这条路径从不读关闭状态（`providerClosed` 在客户端只被模型中心
+   * 面板的分组标题用过）。`resolveBadgeProvider` 只做 aggregate 重定向 ——
+   * 「只要 id 字面相等就按该渠道渲染」。本仓库把「唯一真相源」当红线，
+   * 所以这里**不自己判断**，而是问宿主（`pool.providerClosedFor`，纯内存零 IO）。
+   */
+  const [closed, setClosed] = React.useState(false);
   /** 快照读取异常只记一次（见 safe() 处说明）。 */
   const snapshotErrorRef = React.useRef(false);
 
@@ -453,7 +546,17 @@ export function UsageBadge(props) {
   //    （见下），而下面那两行门控是**既有断言逐字钉住的**，必须继续用 `provider`
   //    这个名字 —— 换名（如 `resolved`）会让 `usage-badge-client.spec.ts` 的正则
   //    `typeof provider !== 'string' || provider.length === 0` 失配而变红（实测撞过）。
-  let provider = state?.current?.provider;
+  /**
+   * 宿主要求渲染的**原始** provider id（重定向**之前**的值）。
+   *
+   * ⚠️ 单独留一份的原因：下面 641 行会把 `aggregate` **就地替换**成真实渠道，
+   *    而「这个供应商是否被用户关闭」必须打在**会话实际选中的那个 id**上。
+   *    本 issue 的场景（Gitee IKWS0A）就是 `workbuddy` —— 非聚合时两者相同；
+   *    聚合时前者是 `aggregate`（永不关闭）⇒ 该判据天然不生效，正是我们要的
+   *    （聚合的真实渠道由宿主路由保证，关掉的渠道不会被选中）。
+   */
+  const rawProvider = state?.current?.provider;
+  let provider = rawProvider;
   /**
    * 当前选中的**模型 id**（聚合时 = 虚拟模型键，如 `glm-5-3`）。
    *
@@ -462,6 +565,8 @@ export function UsageBadge(props) {
    * ⚠️ 其余 15 家的徽标不用它（它们只有一份余额，与模型无关）。
    */
   const modelId = state?.current?.model;
+  /** 当前**会话** id（查「这个会话」上次实际用的渠道；缺省退回按模型键的旧语义）。 */
+  const sessionId = props.sessionId;
   /**
    * 聚合 provider 的**重定向**（P3）：把 `aggregate` 解析成它上次**实际**转发成功的渠道。
    *
@@ -545,10 +650,12 @@ export function UsageBadge(props) {
     let timer = null;
     const refresh = () => {
       Promise.resolve()
-        // ⚠️ 传当前模型的 id：不传就拿不到「这个模型」的渠道（见上面的报障）。
+        // ⚠️ 传当前模型的 id 与会话 id：不传模型 id 就拿不到「这个模型」的渠道
+        //   （2026-10-16 报障）；不传会话 id 就会显示**别的会话**最后走成功的渠道
+        //   （2026-12-18 报障：胶囊显示 Loomy，而当前会话实际用的是别家）。
         //    ⚠️ `model` 缺失时传 `undefined` ⇒ 端点回 `{}` ⇒ 退回旧的全局语义
         //   （客户端降级，不是崩溃）。
-        .then(() => readActiveProvider(modelId))
+        .then(() => readActiveProvider(modelId, sessionId))
         .then((value) => {
           if (!alive) return;
           setActiveProvider(value?.provider ?? null);
@@ -568,7 +675,49 @@ export function UsageBadge(props) {
     // ⚠️ 依赖 `isAggregate`：非聚合时不该发这个请求（其余 15 家的行为逐字不变）。
     // ⚠️ **依赖必须含 `modelId`**：用户切换模型时徽标要立刻按**新模型**重查，
     //    否则它会一直显示旧模型的渠道（与「定时器常驻」那条需求同因）。
-  }, [isAggregate, readActiveProvider, modelId]);
+    // ⚠️ **依赖必须含 `sessionId`**（2026-12-18 复审）：切会话而模型不变时 effect
+    //    不重跑 ⇒ 60s 轮询沿用旧 sessionId ⇒ 仍显示**别的会话**的渠道
+    //   （与 2026-10-16 加 modelId 的成因同类）。
+  }, [isAggregate, readActiveProvider, modelId, sessionId]);
+
+  /**
+   * 轮询「这个渠道被关掉了吗」。
+   *
+   * ## 为什么必须轮询而不是只读一次
+   *
+   * 报障者的场景是「**重新打开会话**」，那种情况读一次就够；但用户也可能
+   * 在会话开着时去设置页关掉供应商 —— 只读一次的话徽标会**一直挂着**，
+   * 直到下次挂载。节奏复用 {@link ACTIVE_PROVIDER_POLL_MS}（与「上次渠道」
+   * 同款：宿主端该端点是**纯内存同步读**，零网络零余额查询）。
+   *
+   * ⚠️ 失败一律当作「未关闭」：这是**止损**用的判据，读不到时宁可多显示一个
+   *    徽标（用户还能看到读数），也不要因为一次 IPC 抖动把徽标整条藏掉
+   *   （那会让用户分不清「关了」与「徽标坏了」—— 2026-10-08 报障的教训）。
+   */
+  React.useEffect(() => {
+    const readProviderClosed = props.readProviderClosed;
+    if (typeof readProviderClosed !== 'function') {
+      setClosed(false);
+      return undefined;
+    }
+    if (typeof rawProvider !== 'string' || rawProvider.length === 0) {
+      setClosed(false);
+      return undefined;
+    }
+    let alive = true;
+    const refresh = () => {
+      Promise.resolve()
+        .then(() => readProviderClosed(rawProvider))
+        .then((value) => { if (alive) setClosed(value === true); })
+        .catch(() => { if (alive) setClosed(false); });
+    };
+    refresh();
+    const timer = setInterval(refresh, ACTIVE_PROVIDER_POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [props.readProviderClosed, rawProvider]);
 
   // ⚠️ 重定向结果可能是 `null`（聚合且无历史）⇒ 下面**既有的**空 provider 门控
   //    天然拦掉它 —— 复用同一形态，不另造判据（规格 §6.6）。
@@ -639,6 +788,18 @@ export function UsageBadge(props) {
   }
   // 不是本插件的渠道 → 不渲染，且**不会**发任何请求。
   if (!supportsCreditBalance(provider)) return null;
+  /**
+   * ★ **供应商已被用户关闭 ⇒ 不渲染徽标，也不再查询额度**（Gitee issue IKWS0A）。
+   *
+   * 放在 `supportsCreditBalance` 门控**之后**是刻意的：那道门控是既有断言钉住的
+   * 形态（`if (!supportsCreditBalance(provider)) return null;` 必须逐字不变），
+   * 而本判据是**新加的一条**，两者不该合并。
+   *
+   * ⚠️ 返回 `null` 不只是隐藏：`UsageBadgeActive` 因此**不挂载**
+   * ⇒ 它内部的 60 秒余额轮询根本不会启动 ⇒ 报障者说的「持续查询额度」一并解决。
+   * 这也符合本插件的定位（徽标是止损工具，关掉的渠道没有额度可止损）。
+   */
+  if (closed) return null;
   return React.createElement(UsageBadgeActive, { ...props, provider });
 }
 
@@ -652,8 +813,10 @@ export function UsageBadge(props) {
  *    —— 实测那是一条**恒真的假用例**（把功能改成永不执行，用例照样全绿）。
  */
 function UsageBadgeActive(props) {
-  const { provider, providerLabel, readBadge, writePreference, setAutoCheckin, dismissAutoCheckin, claimCredits } = props;
+  const { provider, providerLabel, readBadge, writePreference, setAutoCheckin, dismissAutoCheckin, claimCredits, readCheckinTargets } = props;
   const { sessionId, readRotation, writeRotation } = props;
+  /** ★ 读「严格手动顺序」开关（2026-11-18，供弹窗按后端选号机制排序）。未注入时视为关闭。 */
+  const readStrictManualOrder = props.readStrictManualOrder;
   const label = providerLabel(provider);
 
   /** `{ value, at }`：宿主返回的读数 + **到达**本地的时刻（兜底显示用）。 */
@@ -682,6 +845,37 @@ function UsageBadgeActive(props) {
    * `rotationState = { selected, stale, accounts }`；`null` = 还没读到。
    */
   const [rotationState, setRotationState] = React.useState(null);
+  /**
+   * ★★★ **当前会话实际在用的模型 + 思考强度**（2026-11-24 用户需求）。
+   *
+   * ## 为什么由本插件补
+   *
+   * 宿主**只在主对话页**渲染模型选择器（`conversation.input.model.label`）；
+   * 子代理对话页**宿主不渲染** ⇒ 用户看不出子代理在用哪个模型/哪档强度。
+   * 而该页的胶囊正是**本插件**占的槽位 ⇒ 由本插件补上。
+   *
+   * ## 数据来源（无需新 RPC）
+   *
+   * `resolveDirectory().store.getSnapshot().current` 就是
+   * `ModelSelection { provider, model, reasoningEffort? }` ——
+   * 胶囊里**早就**在读它（原先只用来当限流判据的 `currentModel`）。
+   *
+   * ⚠️ 显示的是**实际在用**的值（不是配置里的）⇒ 「跟随主代理」时也说得对。
+   *
+   * `null` = 还没读到（快照未就绪）⇒ **整块不渲染**（不留空尾巴）。
+   */
+  const [modelInfo, setModelInfo] = React.useState(null);
+
+  /**
+   * ★ **「严格手动顺序」是否开启**（2026-11-18 加）。
+   *
+   * 影响弹窗列表排序口径：
+   * - `false`（默认）⇒ 档位序：临期 → 短期 → 永久 → 不可用
+   * - `true`         ⇒ 只按位次（拖拽序），档位仅判可用性
+   *
+   * ⚠️ 初值 false 且读失败不改 ⇒ 读不到时走默认档位序（不报错、不阻渲染）。
+   */
+  const [strictManualOrder, setStrictManualOrder] = React.useState(false);
   const [rotationError, setRotationError] = React.useState('');
   const [rotationBusy, setRotationBusy] = React.useState(false);
   /** 自动签到开关的写入错误（与偏好分开：两者是不同的设置项，别互相顶掉）。 */
@@ -702,9 +896,64 @@ function UsageBadgeActive(props) {
    * 点过「展开」，切到 B 渠道时会直接看到全量列表 —— 用户会以为折叠功能时灵时不灵。
    */
   const [creditsExpanded, setCreditsExpanded] = React.useState(false);
+  /**
+   * ★★ **弹窗当前页签**（用户 2026-11-18 要求把弹窗拆成「积分 / 签到」两页）。
+   *
+   * | 值 | 页面 |
+   * |---|---|
+   * | `credits`（默认）| 订阅 + 积分明细 —— 用户打开弹窗的主要目的是看余额 |
+   * | `claim` | 签到按钮 + 汇总 + 逐渠道结果 |
+   *
+   * ⚠️ **刻意不持久化**（不用 localStorage / 服务端）：每次打开弹窗都回到「积分」。
+   *    若记住上次的「签到」，用户下次想看余额时会以为「余额没了」——
+   *    这类「记住偏好反而制造困惑」的开关，本仓一贯不持久化。
+   * ⚠️ 组件卸载（关掉弹窗）时这个 state 随之销毁 ⇒ 天然满足「每次打开都回到积分」。
+   */
+  const [activeTab, setActiveTab] = React.useState('credits');
   const root = React.useRef(null);
   /** 浮层根节点：只用于「样式表缺失时仍处于绝对定位」这道自检（见下面的 effect）。 */
   const popRef = React.useRef(null);
+  /**
+   * ★★ **积分页的内容高度**（用户 2026-11-18：「切换页签时弹窗高度不要变低，
+   * 让签到日志框自动变高就行」）。
+   *
+   * ## 为什么需要它
+   *
+   * 实测：积分页高 **259px**、签到页只有 **212px** ⇒ 切到签到页时弹窗**矮了 47px**，
+   * 视觉上像「换个页签窗口缩了一下」，很跳。
+   *
+   * ## 做法
+   *
+   * 1. 每次渲染 credits 页时把内容区实测高度存进本 ref（`useLayoutEffect`，
+   *    在浏览器绘制前写，避免闪烁）；
+   * 2. `claim` 页把该值作为**最小高度** ⇒ 高度不足时签到日志框自动撑开
+   *    （签到页的 `.dim-jh-badgeNote` 已放开换行，撑高是自然的）。
+   *
+   * ⚠️ 只记**积分页**的高度：签到页可能因为日志很长而更高，那种情况下
+   *    也不该反过来压缩积分页（用户只说「不要变低」）。
+   * ⚠️ 用 ref 而不是 state：改它不该触发额外渲染（高度是渲染的**结果**，
+   *    写 state 会造成「渲染 → 改 state → 再渲染」的多余循环）。
+   */
+  const creditsPaneHeightRef = React.useRef(0);
+  /** 积分页内容面板的 DOM 引用（测量高度用，见上面的 `creditsPaneHeightRef`）。 */
+  const creditsPanelRef = React.useRef(null);
+  /**
+   * 测量积分页高度（仅当当前在 credits 页签、且弹窗打开时）。
+   *
+   * ⚠️ 用 `useLayoutEffect` 而不是 `useEffect`：前者在浏览器**绘制前**执行，
+   *    这样切到签到页时拿到的是**上一次渲染的真实高度**，不会出现
+   *    「先短暂变矮、下一帧才撑回去」的闪烁。
+   * ⚠️ 依赖里带 `activeTab`：从签到页切回积分页、内容又变了（如展开更多账号）时
+   *    要重新测量，否则 minHeight 会一直是旧值。
+   */
+  React.useLayoutEffect(() => {
+    if (activeTab !== 'credits') return;
+    const node = creditsPanelRef.current;
+    if (node === null) return;
+    // `getBoundingClientRect` 含 padding/border（与弹窗的盒模型一致）
+    const height = Math.round(node.getBoundingClientRect().height);
+    if (height > 0) creditsPaneHeightRef.current = height;
+  });
   /** 供定时器与按钮调用的「读一次」入口（每次渲染替换，避免闭包过期）。 */
   const read = React.useRef(() => {});
   /**
@@ -757,6 +1006,53 @@ function UsageBadgeActive(props) {
       console.warn(`[jet-hub] 浮层定位异常（position=${position}）：会撑高输入区（检查 POPOVER_ANCHOR_STYLE / NARROW_POPOVER_STYLE 是否被改坏）`);
     }
   }, [open]);
+
+  /**
+   * ★★ **居中弹窗的视口收敛**（用户 2026-11-18：弹窗居中于胶囊）。
+   *
+   * ## 要解决的问题
+   *
+   * `POPOVER_ANCHOR_STYLE` 用 `left: 50% + translateX(-50%)` 把弹窗**中心**对齐
+   * 胶囊中心。但胶囊挂在输入区**最右侧**，弹窗宽 530px ⇒ 居中后**右侧必然溢出**
+   * 窗口（实测：距右 60px 时溢出 379px）。
+   *
+   * ## 做法（两步收敛）
+   *
+   * 1. 先按居中算，测右边缘溢出量 → 整体左移；
+   * 2. 左移后若撞到视口左边缘 → 反向夹住（保持完整可见）。
+   *
+   * 收敛后弹窗**贴住视口边缘**，但仍比纯 `right: 0` 更居中：
+   * 「右对齐」在有空间时会用满右侧空间，而居中+收敛只在必要时贴边。
+   *
+   * ⚠️ 为什么用 `useLayoutEffect`：它在浏览器**绘制前**执行 ⇒ 用户看不到
+   *    「先溢出、再被推回来」的闪烁。
+   * ⚠️ 只在宽屏（非 portal）分支生效：窄屏走 `position: fixed; left/right: 8px`
+   *    已经天然贴住视口，不需要也不能再叠加 transform。
+   * ⚠️ 测量前必须**清掉上一次的 transform**：`getBoundingClientRect` 含
+   *    transform，不清会把已修正的位置当基线 ⇒ 多次打开后位移**累积**，
+   *    弹窗越移越偏。
+   * ⚠️ transform 用 `translateX(calc(-50% + Npx))` 形式：因为基础值已经是
+   *    `translateX(-50%)`，追加位移必须**保留那个 -50%**，否则居中被抹掉。
+   */
+  React.useLayoutEffect(() => {
+    if (!open) return;
+    if (isNarrowViewport()) return; // 窄屏走 portal + fixed，已贴视口
+    const element = popRef.current;
+    if (element === null || typeof window === 'undefined') return;
+    // 先恢复基础居中位移再测（否则位移累积，见上面 ⚠️）
+    element.style.transform = 'translateX(-50%)';
+    const rect = element.getBoundingClientRect();
+    const viewportWidth = window.innerWidth;
+    const overflowRight = Math.max(0, Math.round(rect.right - viewportWidth));
+    let shift = 0;
+    if (overflowRight > 0) {
+      // 向左推回；但不能把左边缘推出视口左侧
+      shift = Math.min(overflowRight, Math.max(0, Math.round(rect.left)));
+    }
+    element.style.transform = shift > 0
+      ? `translateX(calc(-50% - ${shift}px))`
+      : 'translateX(-50%)';
+  });
 
   // 换渠道时先清空旧读数：否则会短暂把上一个渠道的余额画到新渠道的名字下。
   React.useEffect(() => {
@@ -929,6 +1225,65 @@ function UsageBadgeActive(props) {
   });
 
   /**
+   * ★★ **胶囊上的「可用积分」**（用户 2026-11-18 要求）。
+   *
+   * ## 口径：可用 = 短期 + 临期
+   *
+   * ⚠️⚠️ **不是「总 − 永久」** —— 那两个式子**不等价**，实测：
+   *
+   * | 场景 | 总 | 短+临 | 总−永久 |
+   * |---|---|---|---|
+   * | 永久+长期+短期+临期 | 8500 | **1900** | 3500（差 1600 = 长期）|
+   * | 只有长期 | 1600 | **0** | 1600 |
+   *
+   * ⇒ 「总 − 永久」会把**长期**算进可用，而锁定模式下长期同样不被消费。
+   *
+   * ## 为什么必须与 reasonOf 同口径
+   *
+   * 选号层的不可用判据是 `imminent + shortTerm === 0`（见 reasonOf / expiringOf）。
+   * 若这里用「总−永久」，会出现「胶囊显示可用 3500，但该账号被标灰不可用」的
+   * 自相矛盾 —— 同一份数据两个说法。用户已确认按 A（短+临）实施。
+   *
+   * ## 只在锁定永久积分时显示
+   *
+   * 未锁定时可用 == 总，显示两组数字是噪音 ⇒ 返回 null，胶囊保持原样。
+   *
+   * ## 单位口径
+   *
+   * ⚠️ 必须与 `view.reading` 同源（同一个 `formatUnits` + 同单位），
+   *    否则混合单位渠道（积分 + token）会出现「可用 1900 / 总 94.54MToken」
+   *    这种无法比较的两个数放在一起。
+   *    ⇒ 只对**与总计同单位**的积分求可用；配额单位直接不适用。
+   */
+  /**
+   * ★★ **胶囊上的「可用积分」**（用户 2026-11-18 要求）。
+   *
+   * ⚠️⚠️ 计算只此一处（模块级 `sumAvailableCredits`）—— 胶囊与弹窗右上角共用，
+   *    避免两处口径漂移（曾各写一份，弹窗那份的配额判断还与这里不同）。
+   *
+   * 口径：可用 = 短期 + 临期（不含长期/永久/已过期），详见该函数注释。
+   * 未锁定永久积分时返回 null ⇒ 胶囊保持原样（只显示 view.reading）。
+   *
+   * 单位：与 view.reading 同源（取第一个非配额组的单位）。
+   */
+  const availableReadingText = (() => {
+    const creditGroup = view.groups.find((group) => group.unit !== QUOTA_UNIT);
+    if (creditGroup === undefined) return null;
+    const total = sumAvailableCredits(value?.accounts, {
+      locked: value?.locked,
+      windowDays: value?.windowDays,
+      imminentDays: value?.imminentDays,
+      /**
+       * ★ **阈值也要传**（2026-11-27 上游审计 D5）。
+       * 不传 ⇒ 「可用积分」把已降档的部分也算进去 ⇒ 徽标数字骗人。
+       */
+      imminentFloor: value?.imminentFloor,
+      expiringFloor: value?.expiringFloor,
+    });
+    return total === null ? null : formatUnits(total, creditGroup.unit);
+  })();
+
+  /**
    * 自动签到状态灯 —— 数据来自读数响应里的 `autoCheckin`（**不进宿主缓存**的
    * 实时字段，所以每轮读都能拿到最新的 `running` / `ranToday`）。
    */
@@ -985,7 +1340,8 @@ function UsageBadgeActive(props) {
       : '设定时刻';
     if (auto === undefined) return `${what}：状态读取中…`;
     if (auto.enabled !== true) {
-      return `${what}（当前：关闭）—— 点击开启后，每天 ${slots} 会自动为全部渠道签到`;
+      const scope = auto?.onlyOpenProviders === true ? '已开启且有启用账号的渠道' : '全部渠道';
+      return `${what}（当前：关闭）—— 点击开启后，每天 ${slots} 会自动为${scope}签到`;
     }
     if (auto.running === true) return `${what}（当前：开启，正在执行）—— 串行遍历有账号的渠道，请稍候`;
     const last = auto.lastResult === '' ? '' : `；上次：${auto.lastResult}`;
@@ -1071,8 +1427,11 @@ function UsageBadgeActive(props) {
    * - **必须串行** `await`，不能 `Promise.all`：这是**真实领积分**的写操作，
    *   跨渠道并发会同时发出多路领取请求，触发风控的代价是用户当天领不到
    *  （单渠道内部本就是「逐账号顺序执行」，见 `src/jet-hub-rpc.ts`）。
-   * - 渠道集合由能力表推导（`checkinProviders()`）：WorkBuddy 国际版 / Cline /
-   *   Raccoon 后端没有签到接口，**绝不能**出现在请求列表里。
+   * - 渠道集合由能力表推导（`checkinProviders()`）：当前只有 **Cline** 后端
+   *   没有签到接口，**绝不能**出现在请求列表里。
+   *   ⚠️ 2026-11-15 两家先后移出：WorkBuddy 国际版（签到端点与国内版逐字同形，
+   *   PR #87）与 Raccoon（办公端 `setting_info` 结算，PR #88）。名单会随实测
+   *   变化，别把历史结论当成契约。
    * - 单渠道失败只计入失败数，**不中断后续渠道**。
    * - 每个**非零**计数都要出现在结果里（否则「暂无活动」的渠道会整条消失，
    *   用户以为它没执行）；一个渠道可能同时有成功与失败，不用 else-if 短路。
@@ -1099,7 +1458,18 @@ function UsageBadgeActive(props) {
      * 不该抛，但本仓库的红线是「不该抛」不等于「不会抛」）。
      */
     try {
-      const providers = checkinProviders();
+      let providers;
+      try {
+        const target = await readCheckinTargets();
+        providers = Array.isArray(target?.providers) ? target.providers : [];
+      } catch (error) {
+        setClaimNotice({ tone: 'warn', text: error?.message || '读取可签到渠道失败', notes: [] });
+        return;
+      }
+      if (providers.length === 0) {
+        setClaimNotice({ tone: 'ok', text: '全部渠道：没有已开启且存在启用账号的可签到渠道', notes: [] });
+        return;
+      }
       setClaiming('all');
       setClaimNotice(null);
       setClaimProgress({ done: 0, total: providers.length });
@@ -1231,7 +1601,43 @@ function UsageBadgeActive(props) {
     // ⚠️ 类名是 Reading 而**不是** Value：.dim-jh-badgeValue 已被弹窗里的读数占用
     //（那条规则带 font-weight:600，且排在样式表更后面 —— 同名会让胶囊里的数字
     // 被静默加粗、并拿到 flex:none 而无法收缩）。
-    React.createElement('span', { key: 'value', className: 'dim-jh-badgeReading' }, view.reading),
+    /**
+     * ★★ **胶囊读数：可用 / 总**（用户 2026-11-18 要求）。
+     *
+     * 形态：`可用 1900积分/总 8500积分`
+     *
+     * ## 只在「锁定永久积分」时显示可用
+     *
+     * 未锁定时可用 == 总，显示「可用 8500/总 8500」纯属噪音
+     * ⇒ 保持原样（只显示 `view.reading`）。
+     *
+     * ## ⚠️ 可用 = 短期 + 临期
+     *
+     * 不是「总 − 永久」（那会把长期也算进去）。详见 availableCreditsTotal 的注释。
+     *
+     * ## tooltip
+     *
+     * 用户要求两处都加说明 ⇒ 悬停给出公式与口径。
+     * ⚠️ 胶囊的 `title` 已经用于「三段拼接」（读数→不完整说明→失败原因），
+     *    故这里**不能覆盖**它 —— 而是把可用说明**插到最前面**再拼原有的。
+     */
+    availableReadingText === null
+      ? React.createElement('span', { key: 'value', className: 'dim-jh-badgeReading' }, view.reading)
+      : React.createElement('span', {
+        key: 'value',
+        className: 'dim-jh-badgeReading',
+        title: [
+          `可用 ${availableReadingText}积分 / 总 ${view.reading}`,
+          '可用 = 短期 + 临期（锁定永久积分模式下只会消耗这两档）',
+          '不含：永久、长期、已过期',
+          '未锁定时可用即等于总计，故不单独显示',
+        ].join('\n'),
+      }, [
+        React.createElement('span', { key: 'av', className: 'dim-jh-badgeAvail' },
+          `可用 ${availableReadingText}积分`),
+        React.createElement('span', { key: 'sl', className: 'dim-jh-badgeReadingSlash' }, '/'),
+        React.createElement('span', { key: 'tot' }, view.reading),
+      ]),
     /**
      * 「这个数字不完整」的标记（用户 2026-10-03 要求）。
      *
@@ -1252,7 +1658,119 @@ function UsageBadgeActive(props) {
         title: view.incompleteNote,
         'aria-hidden': 'true',
       }, '⚠'),
+    /**
+     * ★ **位次**与**账号数**（2026-11-18 用户要求）。
+     *
+     * 形态：`TRAE (字节) • 39575.71积分 默认 · 共 7 帐号`
+     *
+     * - **位次段**：`rotationState.selectedPosition` 为 `null` ⇒ 显示「默认」；
+     *   是数字 ⇒ 显示「位次 N」。
+     * - **账号数段**：`view.accountCount`（= okCount + failedCount）
+     *   ⇒ **读取失败不会让这个数变小**（否则用户会以为账号被删了）。
+     *
+     * ⚠️ 两段都 `flex: none` + 小一号字 + 降透明：它们是**补语**，
+     *    空间不足时**先**牺牲中间的渠道名/读数（既有 flex 权重已经那样设计），
+     *    不能让补语把读数挤掉。
+     * ⚠️ 账号数为 0 时不渲染（「共 0 帐号」是噪音，弹窗里已有更明确的空态文案）。
+     * ⚠️ `aria-hidden`：同样的信息已在 `title` 里，读屏念两遍是噪音。
+     */
+    rotationState === null || rotationState.selectedPosition === null
+      ? React.createElement('span', {
+        key: 'pos',
+        className: 'dim-jh-badgeCount',
+        title: '当前轮换起点：默认（不指定）',
+        'aria-hidden': 'true',
+      }, '默认')
+      : React.createElement('span', {
+        key: 'pos',
+        className: 'dim-jh-badgeCount',
+        /**
+         * ★ **带账号名**（2026-11-24 用户选的「方案 B」）。
+         *
+         * 用户原话：「我想要子代理对话页面，达到跟主代理对话页面一样的效果，
+         * 从页面就能看出这个对话是跟哪个帐号在进行的」
+         *
+         * ⇒ `位次 3 · 陈水广`（有名字时）／`位次 3`（取不到名字时）。
+         *
+         * ⚠️ 名字来自服务端 `selectedAccountName`（那里才跑
+         * `enrichAccountIdentity()` 补全链路），客户端**不自己 find**
+         * —— 本仓红线：同一语义两处实现必然漂移。
+         *
+         * ⚠️ 取不到名字时**只显示位次**（与改动前逐字相同），不显示
+         * 「位次 3 · 未知」之类的噪音。
+         */
+        title: rotationState.selectedAccountName === null || rotationState.selectedAccountName === undefined
+          ? `当前轮换起点：位次 ${rotationState.selectedPosition}`
+          : `当前轮换起点：位次 ${rotationState.selectedPosition} · ${rotationState.selectedAccountName}`,
+        'aria-hidden': 'true',
+      }, rotationState.selectedAccountName === null || rotationState.selectedAccountName === undefined
+        ? `位次 ${rotationState.selectedPosition}`
+        : `位次 ${rotationState.selectedPosition} · ${rotationState.selectedAccountName}`),
+    view.accountCount > 0
+      ? React.createElement('span', {
+        key: 'cnt',
+        className: 'dim-jh-badgeCount',
+        title: `该渠道账号池共 ${view.accountCount} 个账号`,
+        'aria-hidden': 'true',
+      }, `· 共 ${view.accountCount} 帐号`)
+      : null,
   ]);
+
+  /**
+   * ★★★ **模型 + 思考强度 pill**（2026-11-24 用户需求，方案 2）。
+   *
+   * ## 为什么放在胶囊**外侧右边**而不是胶囊内
+   *
+   * 用户 2026-11-24 明确否掉了「塞进胶囊」的四个方案：
+   *
+   * > 「你的方案里面都太乱了，能不能依照主代理页面一样，这样做一个？」
+   *
+   * 主代理页面的布局是：**胶囊在左、模型在右**（宿主自己渲染）。
+   * ⇒ 子代理页面照抄这个相对位置，视觉一致、且胶囊本体**一个字符都不改**。
+   *
+   * ## ⚠️ 视觉必须模仿宿主（用户逐字要求）
+   *
+   * > 「要注意到思考强度字体是比模型名要暗一点的，要模仿到位，然后是没有下拉的」
+   *
+   * | 元素 | 颜色 | 依据 |
+   * |---|---|---|
+   * | 模型名 | `label-primary`（亮）| 宿主主色 |
+   * | 思考强度 | `label-tertiary`（**更暗**）| 用户明确要求 |
+   * | 下拉箭头 | **不画** | 用户明确要求「没有下拉」——它不是可点的 |
+   *
+   * ## ⚠️ 只在**子代理**页面渲染
+   *
+   * 主代理页由宿主渲染模型选择器，本插件再画一个会**重复两个**。
+   * 判据用 `rotationState.selectedAccountName !== null` —— 那个字段
+   * **只在子代理会话下发**（见 `account.getRotation` 的 `isSubagentSessionForBadge`），
+   * 不另写一套判据（本仓红线：同一语义不得两套）。
+   *
+   * ⚠️ `modelInfo === null`（快照未就绪）⇒ 整块不渲染。
+   */
+  const isSubagentBadge = rotationState !== null && rotationState.selectedAccountName !== null
+  const modelPill = isSubagentBadge && modelInfo !== null
+    ? React.createElement('span', {
+      key: 'model',
+      className: 'dim-jh-badgeModelPill',
+      title: modelInfo.effort === null
+        ? `子代理当前模型：${modelInfo.model}`
+        : `子代理当前模型：${modelInfo.model}（思考强度 ${modelInfo.effort}）`,
+      'aria-hidden': 'true',
+    }, [
+      React.createElement(
+        'span',
+        { key: 'm', className: 'dim-jh-badgeModelName' },
+        /**
+         * ⚠️ **优先用服务端下发的 `modelName`**（与档次窗口下拉框同源）；
+         * 取不到才回落 id —— 至少有信息，不空白。
+         */
+        rotationState?.modelName ?? modelInfo.model,
+      ),
+      modelInfo.effort === null
+        ? null
+        : React.createElement('span', { key: 'e', className: 'dim-jh-badgeModelEffort' }, modelInfo.effort),
+    ])
+    : null
 
   return React.createElement('div', { className: 'dim-jh-badge', ref: root }, [
     React.createElement('button', {
@@ -1268,6 +1786,7 @@ function UsageBadgeActive(props) {
       collapsed,
     ]),
     open ? renderPopover() : null,
+    modelPill,
   ]);
 
   /**
@@ -1291,6 +1810,13 @@ function UsageBadgeActive(props) {
       React.createElement('div', { key: 'head', className: 'dim-jh-badgeHead' }, [
         React.createElement('span', { key: 'dot', className: 'dim-jh-badgeDot', 'data-tone': tone }),
         React.createElement('span', { key: 'title', className: 'dim-jh-badgeTitle' }, label),
+        /**
+         * ★ **页签切换器**（用户 2026-11-18 指定的位置：标题右侧、自动按钮左侧）。
+         *
+         * ⚠️ 位置在「标题」与「时间戳」之间：时间戳是**右对齐推送**的（`margin-left: auto`
+         * 由 CSS 的 `.dim-jh-badgeAt` 承担），故页签紧跟标题即可，无需额外定位。
+         */
+        renderTabs(),
         React.createElement('span', { key: 'at', className: 'dim-jh-badgeAt' },
           snapshot === null
             ? '读取中…'
@@ -1323,10 +1849,31 @@ function UsageBadgeActive(props) {
       autoError === ''
         ? null
         : React.createElement('div', { key: 'autoErr', className: 'dim-jh-badgeFail', role: 'alert' }, autoError),
-      renderPreference(),
-      // 「轮换起点」独占下一行 —— 与上面的「显示偏好」语义完全不同
-      //（一个改显示什么数字，一个改从哪个号开始轮换），共用一行会让人以为切了显示就换了号。
-      renderRotation(),
+      /**
+       * ★ **工具行：轮换起点 + 三个显示偏好页签，同一行**（2026-11-18 用户要求）。
+       *
+       * 原形态是两行：页签一行（27px）+ 轮换一行（38px + 7px 边距）= **72px**。
+       * 合并后 **33px**，省 39px —— 这是「默认显示 15 个账号」能落地的另一半前提。
+       *
+       * ⚠️⚠️ **2026-11-18 起本行属于「积分」页，不再是弹窗公共区**（用户明确：
+       *     「这个归于积分页，不是共同页」）。
+       *     「轮换起点」与「显示偏好」都只影响**积分怎么显示/从哪个号开始烧**，
+       *     与签到毫无关系 ⇒ 放在签到页是噪音。
+       *     ⇒ 已移入 {@link renderTabContent} 的 credits 分支。
+       *
+       * ## 布局（原公共区形态，现仅在积分页生效）
+       *
+       * - 轮换的黄框 `flex: 1 1 auto` ⇒ 吃掉中间所有空间，**下拉框跟着变宽**
+       *   （实测约 165px，原 ~88px ⇒ 「位次 23」不再被截断）
+       * - 三个页签 `flex: 0 0 auto` ⇒ **贴最右**
+       * - ⚠️ **样式仍然完全分开**：黄框只包轮换起点，页签是独立的灰框分段控件
+       *   （用户原话：「不要被包进去轮换起点的样式里面，分开」）
+       *
+       * ⚠️ 为什么轮换在左、页签在右：轮换起点是**每次会话都可能改**的选项，
+       *    且带黄色警示条；页签是一次性偏好。更常动的放左侧符合扫视习惯。
+       *
+       * ⚠️ 窄屏（< 720px）由 CSS 的 `flex-wrap: wrap` 回退两行 —— 不隐藏任何功能。
+       */
     ];
 
     // 首屏：读数未到 / 首次就失败 —— 说明白，但**不**渲染会说出
@@ -1344,15 +1891,139 @@ function UsageBadgeActive(props) {
           : `${readError}（可点右上角 ↻ 重试）`)
         : '正在读取用量…（首次要逐账号查询，可能要几秒）'));
       // 签到不依赖本渠道的读数，故首屏也放出来（用户可能就是想先签到）。
-      children.push(renderClaim());
+      children.push(renderTabContent());
       return wrapPopover(children);
     }
 
-    children.push(renderSubscription());
-    children.push(renderCredits());
-    children.push(renderClaim());
-    children.push(renderFoot());
+    /**
+     * ⚠️⚠️ **不要再在这里 push `renderSubscription()`**（真实缺陷，2026-11-18 截图报障）。
+     *
+     * 拆分页签时我在公共区留了一次、又在 `renderTabContent` 的 credits 分支里
+     * 留了一次 ⇒ 订阅区**渲染两遍**（用户截图：红框里一次、下面又一次）。
+     *
+     * 订阅数据与「积分」页是同一份东西（都是本渠道的余额口径），
+     * 故它只应在 credits 分支里渲染一次 —— 见 `renderTabContent`。
+     */
+    children.push(renderTabContent());
     return wrapPopover(children);
+  }
+
+  /**
+   * ★★ **按当前页签渲染内容**（用户 2026-11-18 要求把弹窗拆成两个标签页）。
+   *
+   * | 页签 | 内容 | 说明 |
+   * |---|---|---|
+   * | `credits`（默认）| 订阅 + 积分明细 | 用户打开弹窗的主要目的是看余额 |
+   * | `claim` | 签到按钮 + 汇总 + 逐渠道结果 | 原先堆在积分页底部，读不全 |
+   *
+   * ## ⚠️ 切页签**不得重置**其它状态
+   *
+   * `creditsExpanded`（展开其余 N 个）、`rotationState`、签到进度等都是
+   * 组件级别的 state，切换页签只是换渲染分支 ⇒ 它们自然保留。
+   * 唯一被重置的是「页签本身」，这是刻意的（见 `useState('credits')` 注释）。
+   *
+   * ## ⚠️ 页面为空时的兜底
+   *
+   * 首屏（`snapshot === null`）也走这里：此时积分区只有「正在读取…」占位，
+   * 而签到不依赖读数 ⇒ 上一版刻意在首屏也渲染签到。现在拆了页签，
+   * 首屏若停在「签到」页也必须能签到 ⇒ 两个分支都保留各自内容。
+   */
+  function renderTabContent() {
+    if (activeTab === 'claim') {
+      /**
+       * ⚠️ 签到页：把**积分页实测高度**作为最小高度 ⇒ 切页签时弹窗不变矮。
+       *
+       * `minHeight` 用内联样式而不是样式表：它是**运行期测量值**
+       * （依赖账号数量、展开状态、字体渲染），没法写成静态 CSS。
+       */
+      const minH = creditsPaneHeightRef.current;
+      return React.createElement('div', {
+        key: 'tabClaim',
+        className: 'dim-jh-badgeTabPanel',
+        role: 'tabpanel',
+        ...(minH > 0 ? { style: { minHeight: `${minH}px` } } : {}),
+      }, [renderClaim()]);
+    }
+    return React.createElement('div', {
+      key: 'tabCredits',
+      className: 'dim-jh-badgeTabPanel',
+      role: 'tabpanel',
+      /**
+       * 这个 ref 供 {@link creditsPaneHeightRef} 的测量 effect 读取
+       * （见该 ref 的注释：记录积分页高度，供签到页撑高用）。
+       */
+      ref: creditsPanelRef,
+    }, [
+      /**
+       * ★ **工具行属于「积分」页**（用户 2026-11-18 明确：「这个归于积分页，不是共同页」）。
+       *
+       * 轮换起点 + 显示偏好只影响**积分怎么显示 / 从哪个号开始烧**，与签到无关，
+       * 放在签到页是噪音 ⇒ 仅在 credits 分支渲染。
+       */
+      renderToolbar(),
+      snapshot === null ? null : renderSubscription(),
+      snapshot === null ? null : renderCredits(),
+      renderCreditsFoot(),
+    ].filter(Boolean));
+  }
+
+  /**
+   * ★★ **页签切换器**（用户 2026-11-18：拆成「积分 / 签到」两页）。
+   *
+   * ## 视觉：以「分段式」为主 + 「下划线」标选中
+   *
+   * 用户明确要求「C 为主，加上 B 的下划线」：
+   * - **C 的部分**：外层一个圆角边框包住两个页签，中间一道细分隔线
+   * - **B 的部分**：选中项底部加一条品牌色下划线
+   *
+   * ```
+   * ┌────────┬────────┐
+   * │  积分  │  签到  │
+   * │ ────── │        │   ← 选中项的下划线
+   * └────────┴────────┘
+   * ```
+   *
+   * ## 为什么放头部（红框位置）
+   *
+   * 用户指定的位置：标题右侧、「自动签到」按钮左侧。实测那里有 411px 可用，
+   * 页签只需约 95px ⇒ 不需要挤压任何现有元素。
+   *
+   * ## 可访问性
+   *
+   * `role="tablist"` + 每个按钮 `role="tab"` + `aria-selected`；
+   * 键盘 `←`/`→` 切换（符合 WAI-ARIA Tabs 模式）。
+   * ⚠️ 面板的 `role="tabpanel"` 在 {@link renderTabContent} 里加。
+   */
+  function renderTabs() {
+    const TABS = [
+      ['credits', '积分'],
+      ['claim', '签到'],
+    ];
+    const move = (delta) => {
+      const idx = TABS.findIndex(([key]) => key === activeTab);
+      const next = TABS[(idx + delta + TABS.length) % TABS.length][0];
+      setActiveTab(next);
+    };
+    return React.createElement('div', {
+      key: 'tabs',
+      className: 'dim-jh-badgeTabs',
+      role: 'tablist',
+      'aria-label': '用量弹窗页面',
+      onKeyDown: (event) => {
+        // ⚠️ 只在页签容器内响应左右键，不影响页面其它键盘行为
+        if (event.key === 'ArrowLeft') { event.preventDefault(); move(-1); }
+        if (event.key === 'ArrowRight') { event.preventDefault(); move(1); }
+      },
+    }, TABS.map(([key, label]) => React.createElement('button', {
+      key,
+      type: 'button',
+      className: 'dim-jh-badgeTab',
+      role: 'tab',
+      'aria-selected': activeTab === key,
+      // ⚠️ 不用 tabIndex=-1 的漫游焦点：本控件只有两项，
+      //    保持都可 Tab 到更符合直觉（WAI-ARIA 允许两种实现）。
+      onClick: () => setActiveTab(key),
+    }, label)));
   }
 
   /**
@@ -1429,6 +2100,21 @@ function UsageBadgeActive(props) {
    * 3. **`readRotation` 未注入** —— 宿主跑的是旧代码（客户端新、宿主旧）。
    */
   async function loadRotation() {
+    /**
+     * ★ **先读「严格手动顺序」**（2026-11-18）。
+     *
+     * ⚠️ 必须放在 `supportsRotation` 早退**之前**：该开关只影响**列表排序**，
+     *    而 loomy / zcode / aggregate 这些「无轮换起点概念」的渠道同样要排序
+     *    ⇒ 放在早退之后就会漏掉它们。
+     * ⚠️ 任何异常都吞掉并按 false 处理 —— 次要状态不该阻断弹窗。
+     */
+    if (typeof readStrictManualOrder === 'function') {
+      try {
+        setStrictManualOrder((await readStrictManualOrder(provider)) === true);
+      } catch {
+        setStrictManualOrder(false);
+      }
+    }
     if (!supportsRotation(provider)) return;
     // ⚠️ 三条早退都必须**留下可见原因**（否则用户与我都在猜，见 renderRotation 的注释）。
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
@@ -1450,13 +2136,28 @@ function UsageBadgeActive(props) {
       //     这里在 **effect 内**调用它，失败被本函数自己的 try/catch 兜住，
       //     影响面收敛到「拿不到 modelId」⇒ 只是限流判据不生效。
       let currentModel;
+      /** ★ 同时捕获模型与强度（供胶囊右侧的模型 pill 用）。 */
+      let capturedModelInfo = null;
       try {
         const directory = typeof props.resolveDirectory === 'function' ? props.resolveDirectory() : undefined;
         const current = directory?.store?.getSnapshot?.()?.current;
         currentModel = typeof current?.model === 'string' ? current.model : undefined;
+        /**
+         * ⚠️ `reasoningEffort` **可选**（模型不支持思考时宿主不声明）
+         * ⇒ 用 `null` 表示「没有强度」，渲染时据此隐藏那一段。
+         */
+        if (typeof current?.model === 'string' && current.model.length > 0) {
+          capturedModelInfo = {
+            model: current.model,
+            effort: typeof current?.reasoningEffort === 'string' && current.reasoningEffort.length > 0
+              ? current.reasoningEffort
+              : null,
+          };
+        }
       } catch {
         currentModel = undefined;
       }
+      setModelInfo(capturedModelInfo);
       /**
        * ⚠️ **超时兜底（诊断用，且应长期保留）**：
        *
@@ -1478,8 +2179,45 @@ function UsageBadgeActive(props) {
         selected: typeof value?.selected === 'string' ? value.selected : null,
         // ⚠️ 位次才是下拉框的 value（用户 2026-11-10 要求「跟随位次」）
         selectedPosition: typeof value?.selectedPosition === 'number' ? value.selectedPosition : null,
+        /**
+         * ★ **选中账号的显示名**（2026-11-24 方案 B）。
+         *
+         * 服务端只在「取得到名字」时下发；`null` = 取不到 ⇒ 胶囊只显示位次。
+         * ⚠️ 用 `null` 而不是 `undefined` 作内部表示：`undefined` 会与
+         * 「本次 RPC 还没返回」混淆，而胶囊的渲染判据需要区分这两者
+         *（虽然当前两者渲染相同，但将来加 loading 态时不能混）。
+         */
+        selectedAccountName: typeof value?.selectedAccountName === 'string' && value.selectedAccountName.length > 0
+          ? value.selectedAccountName
+          : null,
+        /**
+         * ★★★ **当前模型的显示名**（2026-11-24 用户要求）。
+         *
+         * ## 用户原话
+         *
+         * > 「模型名字要跟主代理的模型列表一模一样，
+         * >   也就是跟档次窗口模型下拉框的一模一样呀」
+         *
+         * 服务端 `account.getRotation` 用**同一个取数路径**（`ctx.llm.listModels`）
+         * 取到 `m.name`，与档次窗口下拉框**逐字同源**。
+         *
+         * ⚠️ `null` = 服务端没给（目录里没这个模型 / 目录未就绪）
+         *   ⇒ 胶囊**回落显示 id**（至少有信息，不空白）。
+         */
+        modelName: typeof value?.modelName === 'string' && value.modelName.length > 0
+          ? value.modelName
+          : null,
         stale: value?.stale === true,
         locked: value?.locked === true,
+        /**
+         * ★ **起点选定时的档位快照**（S6，2026-11-20）。
+         *
+         * `null` = 没有快照（老数据 / 未设置）⇒ 轮换仍走 S5（起点绝对第一）。
+         * 客户端用它做两件事：
+         * 1. 传给 `badgeView` 的 `tierAtSelection`，让**弹窗顺序**与真实选号同构；
+         * 2. 判断是否要提示「重选一次起点以启用新规则」。
+         */
+        tierAtSelection: typeof value?.tierAtSelection === 'string' ? value.tierAtSelection : null,
         accounts: Array.isArray(value?.accounts) ? value.accounts : [],
       });
       setRotationError('');
@@ -1502,6 +2240,60 @@ function UsageBadgeActive(props) {
    *    用户 2026-11-10 要求「跟随位次」（选「位次 1」后拖拽，回来仍是位次 1）。
    * ⚠️ `''` = 恢复默认 ⇒ 传 `null`。
    */
+  /**
+   * ★ **算出某个账号此刻的积分档位**（S6，2026-11-20）。
+   *
+   * 用户选起点时，把这个快照一起写进去 —— 之后服务端靠它判断
+   * 「起点那一档是否已烧完」。
+   *
+   * ## ⚠️ 为什么在客户端算
+   *
+   * 服务端 `AccountPool` **没有余额读数**（余额是每笔请求现查的、60s 缓存），
+   * 而面板此刻手上正好有 `credits`（`credits.balances` 的结果）。
+   * 让服务端为了一个下拉框选择去打一轮上游不划算（同 `account.getRotation`
+   * 「序号只是展示、不为它触网」的既有取向）。
+   *
+   * ⚠️ 判据必须与后端 `buddyBalanceTier` **同源**：
+   * 用 `splitCreditsByExpiry` + `backendOrderTier(split, true)`（恒解锁口径），
+   * 与 `tierOfGroup` 完全同一条链路 —— 不要自己写「临期>0 就临期」的简化判据
+   *（那会漏掉「expiring 母量」的语义，正是本次 bug 的根源）。
+   *
+   * @returns `'imminent' | 'expiring' | 'permanent' | undefined`
+   *   `undefined` = 读不到余额 ⇒ 不传档位（服务端回落 S5，保守）。
+   */
+  function tierAtSelectionOf(accountId) {
+    /**
+     * ⚠️ **数据源必须是 `value`（`snapshot?.value`），不是 `creditRows`** ——
+     * 后者是 `renderCredits` 的局部变量，本函数（`onPickRotation` 那条腿）
+     * 取不到，写了就是 TS2304 + 运行时 ReferenceError（真实踩过：
+     * `credits-capabilities.spec.ts` 的「未声明变量」静态检查当场红）。
+     *
+     * `value.accounts` 每条是 `{ accountId, balance, ... }`，形状与
+     * `creditRows` 同源（都来自 `usage.badge`），故判据可以完全复用。
+     */
+    const row = (Array.isArray(value?.accounts) ? value.accounts : [])
+      .find((r) => r?.accountId === accountId || r?.id === accountId);
+    const packages = row?.balance?.packages;
+    /**
+     * ★ 2026-11-27：档位计算改走 `credit-floor-pure.js` 的 `startTierOf`。
+     *
+     * ⚠️⚠️ **这里曾是一个真实崩溃点**（我搬走 `backendOrderTier` /
+     * `splitCreditsByExpiry` / `CREDIT_ORDER_TIER` 的 import 时漏改了本函数）：
+     *
+     * `credits-capabilities.spec.ts` 的静态检查当场抓到
+     * `TS2304: Cannot find name 'splitCreditsByExpiry'` ×5 ——
+     * 那些会在**桌面版运行时抛 `ReferenceError` 并崩掉整个设置页**。
+     *
+     * ⇒ 凡「搬走一个 import」都必须全仓搜该符号的**所有**使用点。
+     */
+    const tier = startTierOf(packages, value ?? {}, true, Date.now());
+    if (tier === null) return undefined;
+    if (tier === CREDIT_ORDER_TIER.imminent) return 'imminent';
+    if (tier === CREDIT_ORDER_TIER.expiring) return 'expiring';
+    if (tier === CREDIT_ORDER_TIER.permanent) return 'permanent';
+    return undefined;
+  }
+
   async function onPickRotation(positionText) {
     if (typeof writeRotation !== 'function') return;
     if (typeof sessionId !== 'string' || sessionId.length === 0) return;
@@ -1509,7 +2301,20 @@ function UsageBadgeActive(props) {
     setRotationError('');
     try {
       const position = positionText === '' ? null : Number(positionText);
-      await writeRotation(provider, sessionId, position);
+      /**
+       * ★ **带上"选定那一刻的档位"**（S6）。
+       *
+       * ⚠️ 用**位次**从下拉框的账号列表里查出 accountId，再查余额档位 ——
+       *    不能用 `creditRows` 的下标（那是策略序，与下拉框的池序不同）。
+       * ⚠️ 恢复默认（`position === null`）时不传档位（服务端会删键）。
+       */
+      const pickedAccount = position === null
+        ? undefined
+        : (rotationState?.accounts ?? []).find((a) => a?.position === position);
+      const tierAtSelection = pickedAccount === undefined
+        ? undefined
+        : tierAtSelectionOf(pickedAccount.id);
+      await writeRotation(provider, sessionId, position, tierAtSelection);
       await loadRotation();
     } catch (error) {
       setRotationError(describeBadgeError(error, '轮换起点保存失败'));
@@ -1540,7 +2345,22 @@ function UsageBadgeActive(props) {
     // 返回 `none` 等价（选号层会跳过它，故起点也必须跳过）。
     if (rotationState?.locked === true) {
       const expiring = expiringOf(account.id);
-      // ⚠️ 只有**明确读到** `expiring === 0` 才判 —— 读不到（`undefined`）不倒向不可用。
+      /**
+       * ⚠️ 只有**明确读到** `expiring === 0` 才判 —— 读不到（`undefined`）不倒向不可用。
+       *
+       * 而 `expiring` 是 `imminent + shortTerm` 的**派生和**（credit-expiry.js 里
+       * 两个分支同加同减，守恒式锁死）⇒ 本判据的真实语义是「短临都没有」：
+       *
+       * | 短期 | 临期 | expiring | 判定 |
+       * |---|---|---|---|
+       * | 0 | 0 | 0 | **不可用**（锁定永久积分模式下没得用）|
+       * | >0 | 0 | >0 | 可用 |
+       * | 0 | >0 | >0 | 可用 |
+       * | >0 | >0 | >0 | 可用 |
+       *
+       * ⚠️ 「只有长期」「只有永久」也落第一行 ⇒ 不可用。这是**设计意图**：
+       *    「锁定永久积分」模式下长期/永久积分本来就不参与消费。
+       */
       if (expiring === 0) return 'no-expiring';
     }
     return null;
@@ -1584,10 +2404,14 @@ function UsageBadgeActive(props) {
      * `no-expiring` 判据）⇒ 未锁定时这条路径**根本不执行**，所以前几轮测试没碰到。
      *
      * ⇒ 现在：传对参数 + 带上 `windowDays` + 用 `== null` 兜底。
+     *
+     * ## ★ 2026-11-27：计算搬到 `credit-floor-pure.js`
+     *
+     * 那个文件里的 `expiringUsableOf` 是**纯函数**（可被 vitest 直接测），
+     * 而本文件 `import * as React` ⇒ 之前只能做源码正则守卫
+     *（挡不住 `if (false)`）。**搬运不改变任何语义**，本处只保留「找 row」那一步。
      */
-    const split = splitCreditsByExpiry(packages, value?.windowDays);
-    if (split == null) return undefined;
-    return split.expiring;
+    return expiringUsableOf(packages, value ?? {}, undefined);
   }
 
   /** 不可用原因 → 选项后缀。⚠️ 必须短（下拉框宽度有限）。 */
@@ -1595,7 +2419,19 @@ function UsageBadgeActive(props) {
     switch (reason) {
       case 'policy-blocked': return '（账号受限）';
       case 'rate-limited': return '（本模型限流）';
-      case 'no-expiring': return '（无临时积分）';
+      /**
+       * ⚠️ 2026-11-18 语义澄清：「无临时积分」→ **「无短临积分」**。
+       *
+       * 判据是 `expiring === 0`，而 `expiring` 是 **`imminent + shortTerm` 的派生和**
+       * （已逐场景验证：有短无临 ⇒ expiring>0；有临无短 ⇒ expiring>0）。
+       * ⇒ 该码真正表达的是「**短期和临期都没有**」，旧文案「无临时积分」会让用户
+       *    误以为「只要没有临期就算不可用」—— 而实际上「无短期」或「无临期」
+       *    单独出现时账号完全可用（用户 2026-11-18 亲自指出这一点）。
+       *
+       * ⚠️ 因此**不需要**再拆出「无短期积分」「无临期积分」两个码：
+       *    那两种情况下账号是可用的，不该标灰。
+       */
+      case 'no-expiring': return '（无短临积分）';
       default: return '';
     }
   }
@@ -1621,6 +2457,44 @@ function UsageBadgeActive(props) {
    */
   function accountOptionLabel(account, reason) {
     return `位次 ${account.position} · ${account.nickname}${reason === null ? '' : reasonSuffix(reason)}`;
+  }
+
+  /**
+   * ★ 账号行的**显示名分解**（位次 + 名字，供列表与下拉框共用同一套取值）。
+   *
+   * ⚠️ 2026-11-18 改：位次与账号名**不再各成定宽列**（用户：「按照轮换起点
+   *    下拉框的风格来吧……位次数字直接在位次后面，不需要右对齐，与帐号名之间有
+   *    点号分隔，有空格，不那么紧凑」）。
+   * ⇒ 两者拼成一段连续文本 `位次 N · 名字`，与下拉框逐字一致。
+   *
+   * ⚠️ 但它仍返回**结构化**的 position/name 而不是直接拼好的字符串：
+   *    列表要用 position 做 tooltip、判断是否为空；下拉框用 accountOptionLabel。
+   *    两处都从本函数取值 ⇒ 不会漂移。
+   *
+   * | 段 | 内容 | 列宽 |
+   * |---|---|---|
+   * | 位次 | **纯数字**（如 7 / 19） | 固定 22px，**右对齐** |
+   * | 账号名 | nickname + 可选后缀 | 固定 100px，左对齐 + 超长省略 |
+   *
+   * ## ⚠️ 为什么位次是纯数字、不再带「位次」二字
+   *
+   * 「位次 10」实测 34.7px，而纯数字 10 只要 11.7px —— 省 23px。
+   * 480px 弹窗里这 23px 直接决定分档段会不会被截断。
+   * 「位次」的语义不丢：该列的 title 写明「默认顺序里的第 N 位」。
+   *
+   * ## ⚠️ 为什么账号名里**不含**位次
+   *
+   * 两列要各自左对齐 ⇒ 必须是两个独立的盒（inline-block + 固定宽）。
+   * 拼成一个字符串就没法只给其中一段定宽。
+   *
+   * ⚠️ 与 accountOptionLabel 必须**同源**（同一个 nickname / 后缀口径）：
+   *    下拉框仍用那个函数（它是单行文本，不需要分列）。
+   */
+  function accountRowParts(account, reason) {
+    return {
+      position: String(account.position),
+      name: `${account.nickname}${reason === null ? '' : reasonSuffix(reason)}`,
+    };
   }
 
   /**
@@ -1744,6 +2618,56 @@ function UsageBadgeActive(props) {
       ? accounts[currentPosition - 1]
       : undefined;
     const currentReason = currentAccount === undefined ? null : reasonOf(currentAccount);
+    /**
+     * 算某账号的**档位**（与弹窗列表排序、后端选号**同一套口径**）。
+     *
+     * ⚠️ 必须复用 `splitCreditsByExpiry` + `backendOrderTier`，不能自己写一套：
+     *    「起点提示说的档位」与「列表排序用的档位」若分叉，用户会看到
+     *    「提示说是短期，但列表把它排在永久里」这种无法解释的矛盾。
+     * ⚠️ `windowDays`/`imminentDays` 在**本函数作用域**内不存在（它们在
+     *    `renderCredits` 里）⇒ 这里从 `value` 现取，与那边同源。
+     */
+    const creditRowTierOf = (accountId) => {
+      const row = (Array.isArray(value?.accounts) ? value.accounts : [])
+        .find((r) => r?.accountId === accountId || r?.id === accountId);
+      const packages = row?.balance?.packages;
+      /**
+       * ★ 2026-11-27：档位计算搬到 `credit-floor-pure.js` 的 `startTierOf`（**纯函数**）。
+       *
+       * 那里能写行为级用例；本文件 `import * as React` ⇒ 之前只能做源码正则守卫。
+       * **搬运不改变任何语义**：`splitCreditsByExpiry` + `backendOrderTier` 逐字不变，
+       * 只是入参从闭包捕获的 `value` 改成显式传入。
+       */
+      return startTierOf(packages, value ?? {}, value?.locked !== true, Date.now());
+    };
+    /**
+     * ★★ **起点档位提示**（用户 2026-11-18 要求：「这种选择跟默认的不在同一个
+     * 档次的下拉框时，需要有提示」）。
+     *
+     * S2 语义下起点会被**提升到最前**、先烧它自己那一档。若它不是临期档，
+     * 「临期积分要排在它后面」这个后果必须让用户看见。
+     *
+     * ⚠️ 只在该账号**可用**时算档位：不可用账号已在下拉框禁用，
+     *    此时渲染「起点是永久档」会与「该号不可用」自相矛盾。
+     * ⚠️ 用**当前选中的位次**对应的账号（`currentAccount`），不是下拉框的
+     *    第一个选项 —— 两者在「选了 N 但该号被封禁」时不同。
+     */
+    const startTier = currentAccount === undefined || currentReason !== null
+      ? null
+      : creditRowTierOf(currentAccount.id);
+    const startHint = rotationStartHint(startTier);
+    /**
+     * ★★★ **S6 降档提示**（2026-11-20）。
+     *
+     * 为什么必须有：S6 之后起点是「两段式」的 —— 还持有那一档时排第一，
+     * 那一档烧完就交回队列。用户看到的现象是「我的起点突然不排第一了」，
+     * 若不解释会被当成 bug（本仓有用户把正确行为当缺陷报障的先例）。
+     *
+     * ⚠️ 2026-11-20 起**不再有「老数据」这一支**：用户要求「最彻底」——
+     *    `sanitizePreferredRotation` 会丢弃一切没有档位快照的条目 ⇒
+     *    缓存里只要有起点就必然有档位。故这里只需处理「降档 / 升档」两种。
+     */
+    const tierShiftHint = rotationTierShiftHint(rotationState.tierAtSelection, startTier);
 
     return React.createElement('div', { key: 'rotation', className: 'dim-jh-badgeRotation' }, [
       React.createElement('span', {
@@ -1784,6 +2708,70 @@ function UsageBadgeActive(props) {
         ? null
         : React.createElement('div', { key: 'hint', className: 'dim-jh-badgeNote' },
           `账号当前不可用${reasonSuffix(currentReason)}，已自动从下一个开始`),
+      /**
+       * ★★ **起点档位提示**（S2 语义的配套说明）。
+       *
+       * 只在起点是**非临期档**且该号可用时渲染 —— 临期档不改变任何策略，无需提示。
+       *
+       * ⚠️⚠️ **有 `tierShiftHint` 时必须压制它**（2026-11-21 真实缺陷修复）。
+       *
+       * ## 缺陷（用户截图实测）
+       *
+       * 用户报障：「怎么有两行提示呢？」
+       *
+       * 两条提示**同时渲染**，而且**互相矛盾**：
+       *
+       * | 行 | 文案 | 含义 |
+       * |---|---|---|
+       * | 1 | 「起点是「短期」档：**先烧它的**短期积分」 | 先烧起点自己的 |
+       * | 2 | 「已交回轮换队列：**先按档位轮流消耗其他账号**」 | 先烧别人的 |
+       *
+       * ⇒ 一句让先烧它、另一句让先烧别人，**直接冲突**。
+       *
+       * ## 根因
+       *
+       * 本段注释早就写着「与下面的降档提示**互斥渲染**（同时出现会自相矛盾）」
+       * —— **注释写对了，代码没实现**：两处是**独立的 `=== null` 判断**，
+       * 没有任何交叉条件。
+       *
+       * 触发条件（用户截图）：起点选定时的档位是「临期」，
+       * 现在只剩「短期」⇒ 两个函数都返回非 null。
+       *
+       * ## 修法
+       *
+       * `tierShiftHint !== null` 时**不渲染** `startHint`。
+       * 语义上这也是对的：降档后「起点是什么档」已无意义 ——
+       * 起点已经**不再优先**了，此时唯一该说的是「它为什么不再优先」。
+       *
+       * ⚠️ 依赖 `tierShiftHint` 的声明顺序（它在下方 `=== null` 之前已求值）——
+       *    两者都是**同步纯函数**，顺序无副作用。
+       */
+      startHint === null || tierShiftHint !== null
+        ? null
+        : React.createElement('div', {
+          key: 'tierHint',
+          className: 'dim-jh-badgeRotationTierHint',
+        }, startHint),
+      /**
+       * ★ **S6 降档提示**：起点那一档烧完了 ⇒ 已交回队列。
+       *
+       * ⚠️ 与上面的「起点是 X 档」提示**互斥**（上面的条件已压制它）——
+       * 后者讲选定时的影响，前者讲降档后的事实，同时出现会自相矛盾。
+       *
+       * ⚠️ **只显示一行**（2026-11-21 用户要求「不要两行，太占用空间」）：
+       * 行内只保留三个关键事实（哪档用完 / 现剩哪档 / 已交回队列），
+       * 完整规则移进 `title`（悬停可见）。
+       */
+      tierShiftHint === null
+        ? null
+        : React.createElement('div', {
+          key: 'tierShiftHint',
+          className: 'dim-jh-badgeRotationTierHint',
+          // tooltip 补充完整规则（用户要求「有必要的地方加 tooltip」）
+          title: '轮换起点规则：起点还持有选定那一档积分时，先烧它的；'
+            + '那一档用完后自动交回轮换队列 —— 按档位优先（临期→短期→永久）'
+            + '从起点往后轮流消耗其他账号，绕一圈后才再轮到它。',
+        }, tierShiftHint),
       rotationError === ''
         ? null
         : React.createElement('span', { key: 'err', className: 'dim-jh-badgeFail' }, rotationError),
@@ -1817,6 +2805,36 @@ function UsageBadgeActive(props) {
         onClick: () => { void onPickPreference(item); },
       }, BADGE_PREFERENCE_LABELS[item])),
       prefError === '' ? null : React.createElement('span', { key: 'err', className: 'dim-jh-badgeFail' }, prefError),
+    ]);
+  }
+
+  /**
+   * ★ **合并后的工具行**（2026-11-18 用户要求）：轮换起点 + 三个显示偏好页签，同一行。
+   *
+   * 这不改写两个既有渲染函数的行为 —— 只给它们各包一层 `flex` 盒子，
+   * 让 CSS 决定左右分配（轮换 `flex:1 1 auto` 吃满中间、页签 `flex:0 0 auto` 贴右）。
+   *
+   * ⚠️ **为什么用一个新函数而不是把两个旧函数改掉**：
+   * 两者各有 4~5 条早退分支（`return null` / 错误态 / 不支持态），
+   * 逐条改成 inline 形态要动很多处，且每一处都能漏。包一层是最小改动面。
+   *
+   * ⚠️ **样式必须分开**（用户原话「不要被包进去轮换起点的样式里面，分开」）：
+   * 黄框 `.dim-jh-badgeRotation` 只包轮换那一段；页签 `.dim-jh-badgePref`
+   * 是独立的灰框。合并只发生在**布局层**（同一 flex 行），不共享边框/底色。
+   *
+   * ⚠️ 返回的可能是 `null`（渠道不支持轮换且页签也出错时）—— 调用方用
+   * `filter(Boolean)` 兜住，不能假定非空。
+   */
+  function renderToolbar() {
+    const rotation = renderRotation();
+    const pref = renderPreference();
+    // 两者都缺席 ⇒ 整行不渲染（不留空白）。
+    if (rotation === null && pref === null) return null;
+    return React.createElement('div', { key: 'toolbar', className: 'dim-jh-badgeToolbar' }, [
+      // 轮换：外层这层 span 负责「吃掉中间空间」，内层仍是原来的黄框
+      React.createElement('span', { key: 'rot', className: 'dim-jh-badgeToolbarRot' }, rotation),
+      // 页签：贴最右，不参与 flex 增长
+      React.createElement('span', { key: 'pref', className: 'dim-jh-badgeToolbarPref' }, pref),
     ]);
   }
 
@@ -1917,13 +2935,75 @@ function UsageBadgeActive(props) {
   function renderCredits() {
     const accounts = value?.accounts ?? [];
     const windowDays = value?.windowDays;
+      /** 「临期」子窗口天数 —— 与 `windowDays` 成对（缺席 ⇒ 退化成三段）。 */
+      const imminentDays = value?.imminentDays;
     /**
      * ⚠️ 配额单位（Gemini）**不求和、也不算均值**：窗口是并行的百分比，
      * 累加没有语义（两个账号各 50% 加起来是 100%？），而宿主侧的 `total`
      * 本身已经是两个窗口剩余比例的平均值 —— 上游根本没有那个数。
      * 这类单位改为逐账号列出窗口行（见 {@link balanceLine}）。
      */
+    /**
+     * ★★ **可用积分合计**（用户 2026-11-18 要求）= 短期 + 临期。
+     *
+     * ⚠️⚠️ 实现**只此一处**（模块级 `sumAvailableCredits`）。
+     *    弹窗这里曾复制过一份（配额判断还写成 `return null` 的整条早退，
+     *    与胶囊那份行为不同）⇒ 两处口径必然漂移，已合并。
+     */
+    /**
+     * ★★★ **必须带两个积分阈值**（2026-11-27 对抗审计挖出的真缺陷）。
+     *
+     * ## 症状：弹窗数字骗人
+     *
+     * 这里以前只传 `locked` / `windowDays` / `imminentDays`，**漏了 `imminentFloor` /
+     * `expiringFloor`** ⇒ 阈值对「可用积分合计」**不生效**。
+     *
+     * 审计实测（临期 5 / 永久 800 / 阈值 20）：
+     * - 胶囊（`:1265` 那处，**带了**阈值）⇒ **0**
+     * - 弹窗（本处，**漏了**）⇒ **5** ⇒ 渲染「可用 5 积分」
+     *
+     * ⇒ **同一个账号在两个位置显示不同数字**，而弹窗那个是**骗人**的
+     *   （那 5 点按用户配置的阈值**不该算可用**）。
+     *
+     * ⚠️ 这是「**同一语义两处实现必然漂移**」的又一次现形 —— D5 修好了胶囊、漏了弹窗。
+     */
+    const availableCreditsTotal = sumAvailableCredits(accounts, {
+      locked: value?.locked,
+      windowDays: value?.windowDays,
+      imminentDays: value?.imminentDays,
+      imminentFloor: value?.imminentFloor,
+      expiringFloor: value?.expiringFloor,
+    });
+    /**
+     * ⚠️⚠️ **本声明必须在 `availableText` 之前**（2026-11-18 真机报障）。
+     *
+     * 我曾把 `availableText`（引用了 `quotaGroup`）插在本行**之上**，
+     * 于是 `const` 的 TDZ 生效 ⇒ 一点开弹窗就抛
+     * `Cannot access 'quotaGroup' before initialization`，整个徽标被错误边界拦住
+     * （用户截图里的红框报错）。
+     *
+     * ⇒ 教训：往已有函数体中间插代码时，**必须确认插入点之前没有对后续
+     *    `const`/`let` 的引用**。`const` 不像 `var` 那样被提升到 undefined。
+     */
     const quotaGroup = view.groups.find((group) => group.unit === QUOTA_UNIT);
+    /**
+     * 可用积分的**展示文本**（与总额同单位口径）。
+     *
+     * ⚠️ 必须与 `sum` 用同一个 `formatUnits` 单位，否则混合单位渠道
+     *    （积分 + token）会出现「可用 1900 / 总 94.54MToken」这种无法比较的并列。
+     *
+     * ⚠️⚠️ **单位永远取「非配额组」的单位，不能写成 `quotaGroup === undefined ? A : QUOTA_UNIT`**
+     *    （2026-11-18 修正我自己的错）：那个三元在 `quotaGroup` **存在**时返回
+     *    `QUOTA_UNIT`，而 `availableCreditsTotal` 已经由 `sumAvailableCredits`
+     *    保证**不是配额渠道**（配额时它返回 null）⇒ 该分支恒不成立，
+     *    真正的可用单位应当来自积分组本身。
+     *    正确写法：直接从「第一个非配额组」取单位（与胶囊侧同源）。
+     */
+    const availableGroup = view.groups.find((group) => group.unit !== QUOTA_UNIT);
+    const availableText = availableCreditsTotal === null || availableGroup === undefined
+      ? null
+      : formatUnits(availableCreditsTotal, availableGroup.unit);
+
     const sum = quotaGroup !== undefined
       ? (quotaGroup.quotaLines ?? []).join(' · ')
       : view.groups.map((group) => `${formatUnits(group.total, group.unit) ?? '?'}${group.label}`).join(' · ');
@@ -1940,63 +3020,279 @@ function UsageBadgeActive(props) {
      * `rotationStartId` 从 `rotationState.selected` 取（服务端已把位次翻成 accountId）。
      */
     /**
-     * 积分行的显示名 —— **与下拉框共用 `accountOptionLabel`**（格式必然一致）。
+     * 积分行的**账号元数据**（位次要按它查，显示名也从它取）。
      *
      * ⚠️ `position` 从 `rotationState` 查（**默认顺序**的位次），
      *    不能用 `shown.map((row, i) => i + 1)` —— 那样会随起点漂移。
-     * ⚠️ 查不到（账号刚被删）⇒ 回落 `nickname || accountId`（不带位次）。
+     * ⚠️ 查不到（账号刚被删）⇒ 返回 null，调用方回落 `nickname || accountId`、
+     *    位次显示「—」。
      */
-    const accountLabelForCredits = (row) => {
-      const meta = rotationState?.accounts?.find((a) => a.id === row.accountId)
-      if (meta === undefined) return row.nickname || row.accountId
-      return accountOptionLabel(meta, reasonOf(meta))
-    }
-    const { shown, hidden } = orderCreditRows(accounts, {
+    const rowMetaOf = (row) => rotationState?.accounts?.find((a) => a.id === row.accountId) ?? null
+    /**
+     * ★★ **弹窗顺序 = 后端真实选号顺序**（用户 2026-11-18 要求）。
+     *
+     * ⚠️⚠️ 选项构造整体在 `creditOrderOptionsOf()` 里（`badge-model.js`）：
+     * 本文件依赖宿主注入的 `react`、**无法被单测 import** ⇒ 留在这里的六个
+     * 输入（`strictManualOrder` / `locked` / `windowDays` / `imminentDays` /
+     * `now` / 轮换两项）只能靠源码文本断言看守，而正向审计 2026-11-18 实测：
+     * 逐个删掉/写死它们**六个变异全部全绿**（症状分别是「临期档退化」
+     * 「锁定永久在弹窗失效」「轮换起点消失」「短期/长期边界错位」
+     * 「严格手动顺序失效」——用户全都可见，CI 全看不见）。
+     * ⇒ 抽成纯函数后在行为级钉死（见 `rotation-parity.spec.ts`）。
+     *
+     * ⚠️ `now: Date.now()` 必须**现取**：分档是时间的函数，缓存会让越线的包仍算旧档。
+     */
+    const { shown, hidden } = orderCreditRows(accounts, creditOrderOptionsOf({
       limit: CREDITS_COLLAPSED_LIMIT,
       expanded: creditsExpanded,
-      ...(rotationState?.selected == null ? {} : { rotationStartId: rotationState.selected }),
-    });
+      strictManualOrder,
+      locked: value?.locked === true,
+      windowDays,
+      imminentDays,
+      /**
+       * ★★★ **两个积分阈值必须传**（2026-11-27 上游审计 D5）。
+       *
+       * 不传 ⇒ `orderCreditRows` 的排序 / 分组按 `> 0` 判档 ⇒
+       * 弹窗列表顺序与后端真实选号**分叉**（用户看到第 1 个、请求发给第 3 个）。
+       *
+       * ⚠️ 服务端已在 4 处 usage 载荷回传这两个字段（见 `jet-hub-rpc.ts`），
+       *   故这里 `value?.imminentFloor` 是真的有值 —— 不是死代码。
+       */
+      imminentFloor: value?.imminentFloor,
+      expiringFloor: value?.expiringFloor,
+      now: Date.now(),
+      rotationState,
+    }));
     return React.createElement('div', { key: 'credits', className: 'dim-jh-badgeSection' }, [
       // 合计放进节标题右侧，省掉一整行
       React.createElement('div', { key: 'title', className: 'dim-jh-badgeSectionTitle' }, [
-        // ⚠️ 节标题的单位标签走**纯函数**（`creditSectionLabel`），不在这里写三元：
-        //   原写法是 `quotaGroup === undefined ? '积分' : unitLabel(...)` —— 那个
-        //   兜底分支把 **ZCode 的 token** 冒充成了积分（真实缺陷，2026-10-05 复审
-        //   PR !56 时发现），渲染成「积分 … 94.54MToken」自相矛盾的一屏。
-        //   判据收进 `badge-model.js` 是为了能被单测锁死（组件里没法测 —— 本仓库
-        //   node_modules 没有 react）。
-        React.createElement('span', { key: 'l' }, creditSectionLabel(view.groups)),
+        /**
+         * ★ 左侧改为**账号总数**（用户 2026-11-18 要求）：
+         *   「左侧为：帐号总数：7个，右侧为合计xx积分」
+         *
+         * 原左侧是单位标签（「积分」/「Token」）。现在：
+         * - **有账号** ⇒ 左「帐号总数：7 个」，右「合计 39575.71 积分」
+         * - **无账号** ⇒ 退回单位标签（此时「帐号总数：0 个」是噪音，
+         *   空态文案已经在下一行说清了）
+         *
+         * ⚠️ 计数用 `view.accountCount`（= 读到的 + 读取失败的）：
+         *    某次读取失败**不该**让「帐号总数」变小 —— 否则用户会以为账号被删了。
+         *    失败数由图例/脚注单独说明，两者不混。
+         * ⚠️ 合计仍用 `creditSectionLabel` 判单位（ZCode 是 token，不能冒充积分）：
+         *    原写法 `quotaGroup === undefined ? '积分' : ...` 曾把 token 渲染成
+         *    「积分 … 94.54MToken」自相矛盾的一屏（2026-10-05 真实缺陷）。
+         */
+        accounts.length === 0
+          ? React.createElement('span', { key: 'l' }, creditSectionLabel(view.groups))
+          : React.createElement('span', { key: 'l', className: 'dim-jh-badgeCountLine' }, [
+            React.createElement('span', { key: 'cnt' }, `帐号总数：${view.accountCount} 个`),
+            /**
+             * ★★ **当前排序说明**（用户 2026-11-18 要求：
+             * 「在弹窗中的帐号总数：7个后面加一个当前排序的说明，
+             *  同时使用tooltip展示更加详细的解释」）。
+             *
+             * 三种状态与后端选号机制一一对应：
+             * | 条件 | 标签 | 色调 |
+             * |---|---|---|
+             * | 严格手动顺序 | 手动顺序 | 警示黄（临期优先失效）|
+             * | 设了轮换起点 | 起点优先 | 品牌蓝 |
+             * | 默认 | 临期优先 | 中性灰 |
+             *
+             * ⚠️ 标签必须**如实反映当前口径**：列表顺序现在 = 真实选号顺序，
+             *    用户据此判断「下一发用谁」；标签说谎会让该判断失真。
+             */
+            React.createElement('span', {
+              key: 'order',
+              className: 'dim-jh-badgeSortHint',
+              'data-order': strictManualOrder
+                ? 'manual'
+                : (rotationState?.selected == null ? 'tier' : 'start'),
+              title: describeCreditOrder({
+                strictManualOrder,
+                hasRotationStart: rotationState?.selected != null,
+                locked: value?.locked === true,
+                windowDays,
+                imminentDays,
+                // ⚠️ 配额类渠道（`quotaGroup` 非空）没有积分到期分档 ⇒ 标签与
+                //    tooltip 都不能讲三档（否则是假话，审计 P2-2）。
+                hasTiered: quotaGroup === undefined,
+              }),
+            }, creditOrderLabel({
+              strictManualOrder,
+              hasRotationStart: rotationState?.selected != null,
+              hasTiered: quotaGroup === undefined,
+            })),
+          ]),
         accounts.length === 0 || sum === ''
           ? null
-          : React.createElement('span', { key: 'sum', className: 'dim-jh-badgeSectionSum' },
+          /**
+           * ★★ **右上角：可用 / 总**（用户 2026-11-18 要求）。
+           *
+           * 形态：`可用 1900积分 / 总 8500积分`
+           *
+           * ## 只在「锁定永久积分」时显示可用
+           *
+           * 未锁定时可用 == 总，显示两组数字是噪音 ⇒ 保持原样（只显示合计）。
+           *
+           * ## ⚠️ 可用 = 短期 + 临期（见 availableCreditsTotal 注释）
+           *
+           * **不是**「总 − 永久」—— 那会把长期也算进去，与选号层的
+           * 不可用判据（`imminent + shortTerm === 0`）自相矛盾。
+           *
+           * ## tooltip
+           *
+           * 用户要求「两个修改的地方都加上对应的 tooltip 说明解释」
+           * ⇒ 悬停给出公式与口径，让用户能自己核对这两个数字。
+           */
+          : React.createElement('span', {
+            key: 'sum',
+            className: 'dim-jh-badgeSectionSum',
+            title: availableText === null
+              ? (quotaGroup === undefined ? '本渠道所有账号的可累加余额合计' : sum)
+              : [
+                `可用 ${availableText}积分 / 总 ${sum}`,
+                '可用 = 短期 + 临期（锁定永久积分模式下只会消耗这两档）',
+                '不含：永久、长期、已过期',
+                '未锁定时可用即等于总计，故不单独显示',
+              ].join('\n'),
+          },
+          availableText === null
             // ⚠️ 「合计」二字只对**可累加的余额**成立。配额窗口是并行百分比，
             //   没有「一共」的语义（上游也没给过那个数），故配额下只给逐窗口读数。
             //   token / 积分都是余额口径，加「合计」无误。
-            quotaGroup === undefined ? `合计 ${sum}` : sum),
+            ? (quotaGroup === undefined ? `合计 ${sum}` : sum)
+            : [
+              React.createElement('span', { key: 'av', className: 'dim-jh-badgeSumAvail' },
+                `可用 ${availableText}积分`),
+              React.createElement('span', { key: 'sl', className: 'dim-jh-badgeSumSlash' }, ' / '),
+              React.createElement('span', { key: 'tot' }, `总 ${sum}`),
+            ]),
       ]),
       ...(accounts.length === 0
         ? [React.createElement('div', { key: 'empty', className: 'dim-jh-badgeNote' },
           value?.disabledCount > 0 ? '该渠道的账号全部已停用' : '该渠道还没有账号（可在 Jet Hub 设置页添加）')]
-        : shown.map((row) => React.createElement('div', { key: row.accountId, className: 'dim-jh-badgeRow' }, [
-          React.createElement('div', { key: 'head', className: 'dim-jh-badgeRowHead' }, [
+        : shown.map((row) => {
+          /**
+           * ★ **每个账号只占一行**（2026-11-18 用户要求「两行合并成一行」）。
+           *
+           * 原形态：`RowHead`（名字 + 读数）独占一行 + 分档说明一行 = **29px/号**。
+           * 现在：`RowInline` 一行内 flex 排列 `名字 读数 · 长… · 短… · 临…（…）`
+           * = **14px/号**。30 个号才 420px，是「默认显示 15 个」能落地的前提。
+           *
+           * ⚠️ **顺序不能反**：名字必须在前（用户按名字找号），读数紧随
+           * （一眼看余额），三档说明在后（细节）。窄屏截断时**先牺牲末尾的档位文字**
+           * —— 故档位段都带 `flex: none` + 整行 `nowrap`，由省略号收尾，
+           * 悬停看全文（整行有兜底 title，各档另有自己的）。
+           */
+          const splitNote = row.balance === null
+            ? null
+            : renderSplitNote(splitParts(row.balance, windowDays, provider, imminentDays));
+          /**
+           * ★★ **合并成一列**（用户 2026-11-18：「位次列不需要跟帐号列分成两列，
+           * 做成一列就行」）：
+           *
+           *   位次[ 1]·某某 某（无短临积分）     ← 「位次」+ 定宽数字块 + ·账号名
+           *   位次[10]·账号 C                  ← 数字块右对齐 ⇒ 与上面的 1 同位置
+           *
+           * ## 为什么合并
+           *
+           * 分成两个定宽盒时，盒与盒之间必然有一道空隙（inline-block 无法消除），
+           * 视觉上「位次」与「账号名」像两块不相干的东西。合并成一段连续文本后
+           * 读起来是「第 N 位的某个账号」。
+           *
+           * ## 位次数字为什么要单独包一个定宽块
+           *
+           * 用户要求「位次小于 10 时……看起来几乎对齐就行」。塞空格在比例字体下
+           * **对不齐**（空格宽度随字体变），而定宽块 + text-align:right 由浏览器
+           * 保证 ⇒ 是真对齐（超预期满足）。
+           *
+           * ## ⚠️ 置灰只作用于本列
+           *
+           * 用户 2026-11-18 明确：「不可用帐号只有位次列（含帐号名）置灰，其他不置灰」
+           * ⇒ data-disabled 挂在**本列**上，总积分与分档段保持原色。
+           */
+          const meta = rowMetaOf(row);
+          const reason = meta === null ? null : reasonOf(meta);
+          const rowParts = meta === null ? null : accountRowParts(meta, reason);
+          const disabled = reason !== null;
+          return React.createElement('div', {
+            key: row.accountId,
+            className: 'dim-jh-badgeRow dim-jh-badgeRowInline',
+          }, [
+            // ① 合并列：位次 + 账号名 + 原因后缀（**与下拉框同款格式**）
             React.createElement('span', {
-              key: 'l',
-              className: 'dim-jh-badgeRowName',
-              title: row.accountId,
-            }, accountLabelForCredits(row)),
+              key: 'id',
+              className: 'dim-jh-badgeColId',
+              'data-disabled': disabled ? 'true' : 'false',
+              // 完整信息进 tooltip（名字超长被截断时靠它读全文）
+              title: rowParts === null
+                ? '该账号已不在账号池中'
+                : `位次 ${rowParts.position}：默认顺序里的第 ${rowParts.position} 位 · ${rowParts.name}`,
+            }, rowParts === null
+              ? (row.nickname || row.accountId)
+              // ⚠️ **与下拉框完全同款**（用户 2026-11-18：「按照轮换起点下拉框的风格来」）
+              //    ⇒ 直接复用 accountOptionLabel 的拼法，不再手工拼三段。
+              //    这样两处格式永远一致（本仓反复记录过「同一语义两处实现」的漂移）。
+              : `位次 ${rowParts.position} · ${rowParts.name}`),
+            /**
+             * ⚠️ 名字与读数之间**必须有一个分隔符**（2026-11-18 真机报障）：
+             * 两者都是 `display: inline`，仅靠 CSS 的 `margin-left: 8px` 在
+             * 中文字体下仍会读成「134****59 7464.50」黏成一串。
+             * ⇒ 补一个中点，与三档之间的分隔符同款（视觉一致）。
+             */
+            React.createElement('span', {
+              key: 'l-sep',
+              className: 'dim-jh-badgeNoteSep',
+            }, '·'),
             React.createElement('span', {
               key: 'v',
               className: 'dim-jh-badgeValue',
-              'data-tone': row.balance === null ? 'warn' : 'ok',
-              title: row.error || undefined,
-            }, row.balance === null ? (row.error || '查询失败') : balanceLine(row.balance)),
-          ]),
-          // 分桶/资源包说明：小字**逐段带色**（永久绿 / 长期黄 / 临期红 + 倒计时），
-          // 存在时才占一行。用户 2026-10-12 明确要求三档分色。
-          row.balance === null
-            ? null
-            : renderSplitNote(splitParts(row.balance, windowDays, provider)),
-        ]))),
+              'data-tone': row.balance === null ? (row.extra?.zcodeQuotaNote && !row.error ? 'muted' : 'warn') : 'ok',
+              /**
+               * ★ 总积分的 tooltip（用户 2026-11-18：「总也要加上 tooltip 提示」）。
+               *
+               * 内容与其它段同款（一句话 + 细节），说明「这是该账号的总额」：
+               * - 正常：`总积分 7564.5（含长期/短期/临期，不含已过期）`
+               * - 查询失败：原样给错误原因（不给「总积分」前缀，因为读不到）
+               *
+               * ⚠️ 金额用**同一份 textContent**（totalCreditsText），不要另起一份口径 ——
+               *    两处各算一次必然漂移（本仓反复记录过的缺陷形态）。
+               */
+              title: row.balance === null
+                ? (row.error || row.extra?.zcodeQuotaNote || '查询失败')
+                : (() => {
+                  const total = totalCreditsText(row.balance);
+                  return total === null
+                    ? balanceLine(row.balance)
+                    : `总积分 ${total}（含长期/短期/临期，不含已过期）`;
+                })(),
+              /**
+               * ⚠️ 余额加「总」前缀（用户 2026-11-18）：「把总积分写成总xx，类似长和短的
+               *    表达，统一一点」。⇒ 与后面「长1600 · 短1400 · 临4464.5」同一套表达。
+               * ⚠️ 查询失败时**不加前缀**（`总查询失败` 说不通），原样显示原因。
+               */
+            }, row.balance === null
+              ? (row.error || row.extra?.zcodeQuotaNote || '查询失败')
+              // ⚠️ totalCreditsText 返回 null = 该单位没有「总额」语义（配额窗口）
+              //    ⇒ 退化成 balanceLine（不带「总」前缀，否则读成「总5小时 6%」）
+              : (() => {
+                const total = totalCreditsText(row.balance);
+                return total === null ? balanceLine(row.balance) : `总${total}`;
+              })()),
+            /**
+             * ★ **总与长之间必须有点号**（用户 2026-11-18：「总跟长之间也要加点号分隔」）。
+             *
+             * ⚠️ 这个点号是**条件渲染**的：查不到余额时 splitNote 为 null，
+             *    此时不能留一个孤零零的点和后面空无一物 ⇒ 一起不渲染。
+             */
+            splitNote === null
+              ? null
+              : React.createElement('span', { key: 'v-sep', className: 'dim-jh-badgeNoteSep' }, '·'),
+            splitNote === null
+              ? null
+              : React.createElement('span', { key: 'note-inline', className: 'dim-jh-badgeNoteInlineWrap' }, splitNote),
+          ]);
+        })),
       hidden === 0
         ? null
         : React.createElement('button', {
@@ -2016,42 +3312,205 @@ function UsageBadgeActive(props) {
   }
 
   /**
-   * 一行**逐段带色**的小字（分桶说明）；无内容返回 `null`（不占位）。
+   * **单行**、逐段带色的分档说明；无内容返回 `null`（不占位）。
    *
-   * ⚠️ 颜色语义（用户 2026-10-12 定）：
-   * - `permanent`（**服务端没给到期时间**，真·永久）→ `ok` 绿
-   * - `longTerm`（有到期时间但还早）→ `warn` 黄
-   * - `expiring`（窗口内，再不用就作废）→ `error` 红，且带**倒计时**
+   * ## 2026-11-18 改：两行压成一行（用户明确「不能再让高度增加」）
    *
-   * 段间用 ` · ` 分隔（与全局其它分桶行的分隔符一致）。倒计时放在括号里
-   * （`临期 100（2 天 4 小时）`）—— 用户要的「临期 100（倒计时）」正是这个形状。
+   * 原形态是「名字+读数」一行 + 本函数一行 = **29px/号**；现在整行 14px。
+   * 代价是窄屏会截断 ⇒ 靠 `title` 兜底（本函数返回的整行有全文 tooltip，
+   * 且各段另有自己的 tooltip）。
+   *
+   * ## 颜色语义（用户 2026-10-12 定，2026-11-17 加短期）
+   *
+   * - `permanent`（服务端没给到期时间，真·永久）→ `ok` 深绿
+   * - `longTerm`（≥15 天，还早）→ `okSoft` 浅绿
+   * - `shortTerm`（5~15 天）→ `warn` 黄
+   * - `expiring`（<5 天，再不用就作废）→ `error` 红 + **括号时间**
+   *
+   * ## ⚠️ 临期段与括号是**同一个 tooltip 区域**（用户 2026-11-18 要求）
+   *
+   * 形态：`临4392.73（399 2h16m）`
+   *
+   * - 括号里前面是**最早那批的金额**（399），后面是紧凑时长（2h16m）
+   * - 「临4392.73」与「（399 2h16m）」**共用同一个 title 字符串**
+   *   ⇒ 悬停任一处都得到同一份说明，不会出现「两个说法」
+   *
+   * ⚠️ 共用的是**同一个变量**（`imminentTip`），不是各写一份字面量 ——
+   *    否则以后改文案必然漏一处（本仓头号缺陷形态）。
+   *
+   * ⚠️ 括号只在 `earliestAmount` / `earliestIn` **都有**时渲染：
+   *    「无日期」的批次（CodeArts 赠送包）不产这两个键 ⇒ 不编造时间。
+   */
+  /**
+   * **单行**、逐段带色的分档说明；无内容返回 `null`（不占位）。
+   *
+   * ## 2026-11-18 改：两行压成一行 + 段文字缩写
+   *
+   * 用户要求「积分文字缩短，争取一行显示完」，并给了明确形态：
+   *
+   * ```
+   * 位次 1 · 134****59  7492.73 · 长1600 · 短1500 · 临4392.73（399 2h16m）
+   * ```
+   *
+   * ⇒ 与卡片/其它地方（那里有空间）**刻意分叉**：
+   * | 位置 | 形态 |
+   * |---|---|
+   * | 本弹窗（窄，要单行） | `长1600` / `短1500` / `临4392.73（399 2h16m）` |
+   * | 设置页卡片（宽） | `长期 1600` / `短期 1500` / `临期 4392.73（其中 399 …）` |
+   *
+   * ⚠️ **只有临期段带括号**（用户原话「临500 (时间)，加上个括号」）：
+   *    长期/短期不显示小时级时间 —— 它们的精确日期在各自的 tooltip 里。
+   *    ⚠️ 旧的「长期 1600（最早 12月3日到期）」形态在窄弹窗里**太占宽度**，
+   *    实测一条就吃掉半行，导致后面几段全被省略号截掉（用户报障的截图形态）。
+   *
+   * ## 各段 tooltip（用户 2026-11-18：「对应的积分有不同的 tooltip」）
+   *
+   * | 悬停 | 内容 |
+   * |---|---|
+   * | `长1600` | 长期 1600 积分 / 最早 12月3日 到期（还有 15 天）/ 不着急，最后才用 |
+   * | `短1500` | 短期 1500 积分 / 最早 11月28日 到期（还有 10 天）/ 临期用完后优先消耗 |
+   * | `临4392.73` 与 `（399 2h16m）` | **同一份**（包在同一个 span 里） |
    */
   function renderSplitNote(parts) {
     if (!Array.isArray(parts) || parts.length === 0) return null;
     const children = [];
+    /**
+     * 段前缀缩写表（**只此一处**）。
+     * ⚠️ permanent / expired / unknownExpiry 不在表里：它们本来就短
+     *    （「永久 100」「已过期 7」），缩写反而难懂。
+     */
+    const SHORT_PREFIX = { longTerm: '长', shortTerm: '短', expiring: '临' };
+
     parts.forEach((part, index) => {
-      if (index > 0) children.push(React.createElement('span', { key: `sep-${part.key}`, className: 'dim-jh-badgeNoteSep' }, ' · '));
+      if (index > 0) {
+        children.push(React.createElement('span', {
+          key: `sep-${part.key}`,
+          className: 'dim-jh-badgeNoteSep',
+        }, '·'));
+      }
+
+      const isImminent = part.key === 'expiring';
+      const prefix = SHORT_PREFIX[part.key];
+      /**
+       * ⚠️ 金额格式（用户 2026-11-18 定：**方案 B**）：
+       *    - 整数 **不补** `.00`（1600 就是 1600）
+       *    - 一位小数 **不补** 尾 0（7464.5 就是 7464.5）
+       *    - 最多两位（三位以上截断）
+       *    - 非数字 ⇒ 空串（调用方据此不渲染该段金额）
+       *
+       * ⚠️ 不能用 `part.text`（它已带「长期 1600」的原始金额串，可能是
+       *    7464.4999999 这种浮点尾数）⇒ 一律从**数值**重新格式化。
+       */
+      const amountText = formatAmountShort(part.amount);
+      const text = prefix === undefined || amountText === ''
+        ? part.text
+        : `${prefix}${amountText}`;
+
+      /**
+       * ★★ 三行 tooltip（用户 2026-11-18 明确方案）。
+       *
+       * | 段 | tooltip |
+       * |---|---|
+       * | 长期 | `长期 1600 积分` / `最早 12月3日 到期（还有 15 天）` / `不着急，最后才用` |
+       * | 短期 | `短期 1400 积分` / `最早 11月28日 到期（还有 10 天）` / `临期用完后优先消耗` |
+       * | 临期 | `临期 4464.5 积分` / `其中 3864.5 积分最早 8 小时 10 分钟 后到期` / `最优先消耗，再不用就作废` |
+       *
+       * ⚠️⚠️ 临期第一行必须是**临期总额**（part.amount），不是最早批次；
+       *    第二行才是「其中 <最早批次>」。旧实现第一行误用了最早批次
+       *    （用户报障「tooltip 没按我定的方案」的原因之一）。
+       * ⚠️ 时间在 tooltip 里用**完整中文**（formatLeftCn），正文括号才用紧凑
+       *    写法（formatCompactLeft）—— 用户明确「tooltip 用 8 小时 10 分钟」。
+       */
+      let tip;
+      if (isImminent) {
+        const total = formatAmountShort(part.amount);
+        const earliest = formatAmountShort(part.earliestAmount);
+        const leftCn = formatLeftCn(part.earliestIn);
+        const lines = [`临期 ${total} 积分`];
+        if (earliest !== '' && leftCn !== '') {
+          lines.push(`其中 ${earliest} 积分最早 ${leftCn}后到期`);
+        }
+        lines.push('最优先消耗，再不用就作废');
+        tip = lines.join('\n');
+      } else if (prefix !== undefined) {
+        // 长期 / 短期：三行（含「还有 N 天」与用途说明）
+        const total = formatAmountShort(part.amount);
+        const fullName = part.key === 'longTerm' ? '长期' : '短期';
+        const lines = [`${fullName} ${total} 积分`];
+        // ⚠️ 必须用 formatMonthDay（它自带「日」）—— 手拼 getMonth/getDate 会漏成「12月3」
+        const dateText = part.earliestAt !== undefined ? formatMonthDay(part.earliestAt, Date.now()) : null;
+        const daysLeft = Number.isFinite(part.earliestIn)
+          ? Math.max(1, Math.ceil(part.earliestIn / 86400000))
+          : null;
+        if (dateText !== null && daysLeft !== null) {
+          lines.push(`最早 ${dateText} 到期（还有 ${daysLeft} 天）`);
+        } else if (part.countdown !== undefined) {
+          lines.push(part.countdown);
+        }
+        lines.push(part.key === 'longTerm' ? '不着急，最后才用' : '临期用完后优先消耗');
+        tip = lines.join('\n');
+      }
+
+      /**
+       * 临期段带括号（用户 2026-11-18 明确「不要去掉括号，要保留」）:
+       *   正文形态 `临4464.5（3864.5 8h10m）`
+       *   ⚠️ 括号内金额同样走 formatAmountShort（方案 B），
+       *      时间走 formatCompactLeft（正文用紧凑写法）。
+       *   ⚠️ 临期段与括号**包在同一个 span**：title 天然是一个区域，
+       *      悬停任一处都是同一份提示（用户要求「跟临期一起是一个 tooltip」）。
+       *
+       * ## ★ 2026-11-20 改：只有一笔临期时，括号里**只显示时间**
+       *
+       * 用户要求：「如果临期积分只有一笔，则括号里面只显示时间即可」。
+       *
+       * 原因：只有一笔时 `earliestAmount === amount`，括号里再写金额就是
+       * **把同一个数字印两遍** —— 视觉噪音，且看起来像 bug：
+       *
+       * ```
+       * 只有一笔 ⇒ 临471.27（471.27 52分钟）   ← 旧形态，金额重复
+       * 只有一笔 ⇒ 临471.27（52分钟）          ← 新形态
+       * 有多笔   ⇒ 临471.27（300 52分钟）      ← 保持不变（300 说明「先到期的是这些」）
+       * ```
+       *
+       * ⚠️ 「是否只有一笔」的判据是 `earliestAmount < amount`（差值 > 0.005），
+       *    **不是**用 `===`：
+       *    ① `earliestAmount` 是浮点累加值（多个同刻到期包相加），`===` 会因
+       *       浮点误差误判成「有多笔」；
+       *    ② 显示层都格式到 2 位小数，肉眼相同就该视为相同。
+       * ⚠️ tooltip **不受影响**：它的第一行是总额、第二行才是「其中 X」，
+       *    两层信息本就不重复（`earliestAmount === amount` 时第二行等价于
+       *    「全部最早到期」，读起来仍通顺，故不改）。
+       */
+      const compactLeft = isImminent ? formatCompactLeft(part.earliestIn) : '';
+      const earliestText = isImminent ? formatAmountShort(part.earliestAmount) : '';
+      /**
+       * 最早那批是否**只是临期总额的一部分**（否则括号里的金额是重复信息）。
+       *
+       * ⚠️ 判据抽在 `badge-model.js` 的 `isEarliestPartial`（纯函数）：
+       *    那里的注释解释了为什么用「差值 > 0.005」而不是 `===`。
+       *    **不要在这里内联一份** —— 两处同义判据必然漂移。
+       */
+      const earliestIsPartial = isImminent && isEarliestPartial(part.amount, part.earliestAmount);
+      const hasBracket = isImminent && compactLeft !== ''
+        // 有多笔 ⇒ 金额 + 时间；只有一笔 ⇒ 仅时间（金额已在正文里）
+        && (earliestIsPartial ? earliestText !== '' : true);
+      /** 括号内的文本：部分到期带金额，全部到期只留时间。 */
+      const bracketText = earliestIsPartial ? `${earliestText} ${compactLeft}` : compactLeft;
+
       children.push(React.createElement('span', {
         key: part.key,
         className: 'dim-jh-badgeNotePart',
         'data-tone': part.tone,
-        // ⚠️⚠️ **不得无条件追加「后」**（2026-10-21 合并审计发现，!135 引入的回归）。
-        //
-        // `expirySplitParts` 的 `countdown` 已从「裸时长」改为「**可能是完整短语**」：
-        // 倒计时只覆盖其中一批时它是 `其中 500 于 6 天 0 小时后到期`。旧代码在这里
-        // 无条件拼 `后` ⇒ 实测得到残句：
-        //   `最早作废：其中 500 于 6 天 0 小时后到期后`
-        // （!135 只改了生产者、没同步这个消费者；本处此前**零用例**，变异实测全绿。）
-        //
-        // ⇒ 直接用它，两种形态都自洽：
-        //   `最早作废：6 天 0 小时`                    ← 倒计时覆盖全部临期时
-        //   `最早作废：其中 500 于 6 天 0 小时后到期`  ← 只覆盖其中一批时
-        // ⚠️ **不要**在这里按「短语/时长」分支 —— 那是在消费方复制生产者才知道的
-        //   形态知识，必然再次漂移（本仓头号缺陷形态）。
-        ...(part.countdown === undefined ? {} : { title: `最早作废：${part.countdown}` }),
-      }, part.countdown === undefined ? part.text : `${part.text}（${part.countdown}）`));
+        ...(tip === undefined ? {} : { title: tip }),
+      }, hasBracket ? `${text}（${bracketText}）` : text));
     });
-    return React.createElement('div', { key: 'note', className: 'dim-jh-badgeRowNote' }, children);
+
+    return React.createElement('div', {
+      key: 'note',
+      className: 'dim-jh-badgeRowNote dim-jh-badgeRowNoteInline',
+      // 整行兜底：窄屏截断后仍能悬停读到全文（各段自己的 tooltip 优先）。
+      title: parts.map((p2) => p2.text).join(' · '),
+    }, children);
   }
 
   /**
@@ -2059,7 +3518,7 @@ function UsageBadgeActive(props) {
    *
    * - `签到（仅 <渠道>）`：只在能力表允许的渠道渲染（`supportsDailyCheckin`）；
    * - `全部渠道签到`：与设置页页头同款语义，串行遍历 `checkinProviders()`
-   *   （WorkBuddy 国际版 / Cline / Raccoon 没有签到接口，不在列表里）。
+   *   （Cline 没有签到接口，不在列表里）。
    *   它**不依赖本渠道的读数**，故首屏/失败态也渲染。
    */
   function renderClaim() {
@@ -2094,7 +3553,9 @@ function UsageBadgeActive(props) {
           // —— 硬编码必然腐坏，改成 `checkinProviders().length` 现算（该函数本文件已 import）。
           // 2026-11-01 三审（本分支）：自动签到的语义已从「每天首次启动」改成「每天两个时段」，
           // 文案必须跟着改，否则与面板「下次执行：21:00」自相矛盾。
-          title: `串行签到全部支持签到的渠道（${checkinProviders().length} 个；WorkBuddy 国际版 / Cline / Raccoon 后端没有签到接口）${auto?.enabled === true ? '；自动签到已开启，每天按设定时刻自动执行' : ''}`,
+          title: `${auto?.onlyOpenProviders === true
+            ? '串行签到设置中已开启且存在启用账号的渠道'
+            : `串行签到全部支持签到的渠道（${checkinProviders().length} 个；Cline 后端没有签到接口）`}${auto?.enabled === true ? '；自动签到已开启，每天按设定时刻自动执行' : ''}`,
           onClick: () => { void onClaimAll(); },
         }, allBusy
           ? (claimProgress === null ? '签到中…' : `签到中 ${claimProgress.done}/${claimProgress.total}…`)
@@ -2105,8 +3566,9 @@ function UsageBadgeActive(props) {
        *
        * ⚠️ 用户 2026-10-02 报障：「单渠道签到哪里去了」—— 他在 Cline 上打开弹窗只看到
        * 「全部渠道签到」，以为按钮丢了。真相是能力表里 `dailyCheckin: false`
-       * （WorkBuddy 国际版 / Cline / Raccoon 后端没有签到接口，Raccoon 的每日积分由
-       * 服务端自动发放）。少了这一句，用户只能靠猜。
+       * （Cline 后端没有签到接口）。少了这一句，用户只能靠猜。
+       * ⚠️ WorkBuddy 国际版（PR #87，签到端点与国内版逐字同形）与 Raccoon
+       * （PR #88，办公端 `setting_info` 结算）均已加入可签到名单 —— 别按旧注释去猜。
        */
       canClaimCurrent
         ? null
@@ -2173,7 +3635,14 @@ function UsageBadgeActive(props) {
   }
 
   /** 脚注：停用账号数、失败账号数与「显示的是旧读数」提示。 */
-  function renderFoot() {
+  /**
+   * 积分页的**脚注**（停用账号数 / 读取失败数 / 刷新失败提示）。
+   *
+   * ⚠️ 2026-11-18 从 `renderFoot` 改名：拆分页签后它只属于「积分」页
+   *    （这三件事都是关于**余额读数**的，与签到无关）。
+   *    名字带 `Credits` 是为了让「它该出现在哪个页签」在调用点一眼可见。
+   */
+  function renderCreditsFoot() {
     const parts = [];
     if (value?.disabledCount > 0) parts.push(`另有 ${value.disabledCount} 个账号已停用，未计入`);
     // ⚠️ 优先复用 `incompleteNote` 那句话：同一个事实（有几个账号没读到）在两个
@@ -2187,6 +3656,48 @@ function UsageBadgeActive(props) {
 }
 
 /** 一个账号的余额行（数值 + 单位）。 */
+/**
+ * 账号行**总额**的文本（用户 2026-11-18：「把总积分写成总xx……积分只表达到小数点两位」）。
+ *
+ * ## 与 balanceLine 的分工
+ *
+ * | 函数 | 形态 | 用在哪 |
+ * |---|---|---|
+ * | balanceLine | `39829.81积分`（带单位） | 折叠态胶囊 / 其它出口 |
+ * | totalCreditsText（本函数） | `39829.81`（**不带单位**，调用方加「总」前缀） | 弹窗账号行 |
+ *
+ * ⚠️ 用户明确「不需要带积分单位」⇒ 本函数**只回数字**。
+ *
+ * ## 三档特殊情形
+ *
+ * 1. **配额窗口（Gemini）**：没有「总额」这个概念（是并行百分比）⇒ 原样返回
+ *    formatQuotaLine 的结果，**不加「总」**（调用方用 `总` 前缀会读成
+ *    「总5小时 6%」——那是错的）。故这里返回带标记的对象形态不可行，
+ *    改为**返回 null**，调用方据此不加前缀、直接显示 balanceLine。
+ * 2. **token 单位**：走 formatTokens（94.54M），本身已是短形态 ⇒ 原样用。
+ * 3. **其它（积分）**：走 formatAmountShort（方案 B：不补尾 0）⇒ 正是用户要的。
+ */
+function totalCreditsText(balance) {
+  const packages = balance.packages || [];
+  const unit = packages.find((pkg) => pkg && pkg.unit)?.unit;
+  // 配额窗口：没有「总额」语义 ⇒ 返回 null 让调用方退化成 balanceLine
+  if (unit === QUOTA_UNIT) return null;
+  // token 走既有的紧凑格式（94.54M），积分走方案 B
+  if (unit === 'token') return formatUnits(balance.total, unit) ?? '0';
+  return formatAmountShort(balance.total) === '' ? '0' : formatAmountShort(balance.total);
+}
+
+/**
+ * ⚠️ `sumAvailableCredits` 已搬到 `./badge-model.js`（2026-11-18）。
+ *
+ * 搬走的理由只有一个：**这个文件 import 不了进 vitest** —— 首行的
+ * `import * as React from 'react'` 指向 esbuild external，本仓 `node_modules` 没有
+ * react ⇒ 任何 import 本文件的测试都跑不起来 ⇒ 这里每个纯计算都是「改坏了全绿」。
+ * 对抗审计实测：把 `return seen ? total : null` 改成 `return null`（「可用积分」
+ * 永远不显示）**三个 spec 全绿**。搬过去后可写行为级用例（见
+ * `tests/unit/badge-model.spec.ts` 的 `sumAvailableCredits` 段）。
+ */
+
 function balanceLine(balance) {
   const packages = balance.packages || [];
   const unit = packages.find((pkg) => pkg && pkg.unit)?.unit;
@@ -2217,7 +3728,7 @@ function balanceLine(balance) {
  *   `formatPoolSplitLine` 的单串口径（那两家的池没有到期维度），统一包成
  *   **无色的 `muted` 段**；到期分桶走 `expirySplitParts` 的**三档带色**分段。
  */
-function splitParts(balance, windowDays, provider) {
+function splitParts(balance, windowDays, provider, imminentDays) {
   const packages = balance.packages || [];
   const unit = packages.find((pkg) => pkg && pkg.unit)?.unit;
   /**
@@ -2250,10 +3761,10 @@ function splitParts(balance, windowDays, provider) {
    * 「最早 X月X日到期」、弹窗没有），而两处都是用户能同时看到的。
    */
   const parts = expirySplitParts(
-    splitCreditsByExpiry(packages, windowDays, now),
+    splitCreditsByExpiry(packages, windowDays, now, imminentDays),
     format,
     now,
-    expiryDateHints(packages, windowDays, now),
+    expiryDateHints(packages, windowDays, now, imminentDays),
   );
   /**
    * **独立池**（AStudio 星火积分等）追加一段无色说明。
@@ -2278,8 +3789,8 @@ function splitParts(balance, windowDays, provider) {
  *
  * ⚠️ 与 `splitParts` **同源**：把分段重新拼成一行，避免两处各写一套判据。
  */
-function splitLine(balance, windowDays, provider) {
-  return splitParts(balance, windowDays, provider)
+function splitLine(balance, windowDays, provider, imminentDays) {
+  return splitParts(balance, windowDays, provider, imminentDays)
     .map((part) => (part.countdown === undefined ? part.text : `${part.text}（${part.countdown}）`))
     .join(' · ');
 }
@@ -2327,3 +3838,12 @@ function summarizeClaim(result) {
     notes,
   };
 }
+
+/**
+ * 展开态的完整徽标组件，仅供行为级单测真正渲染（PR #286 双审 F5 / M20·M21）。
+ *
+ * ⚠️ 不是公共 API：客户端 bundle 内部使用，外部不要依赖。导出它是因为
+ * 「`row.balance === null` 时 muted/warn 的 `data-tone` 与文案」只能在真实
+ * 渲染的完整组件里验证 —— 源码文本断言挡不住 `!row.error` 之类的条件被删。
+ */
+export const __usageBadgeActiveForTest = UsageBadgeActive;

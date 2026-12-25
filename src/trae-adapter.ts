@@ -18,8 +18,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
@@ -42,8 +43,24 @@ import {
   type TraeRemoteModel,
 } from './trae.js'
 import { TRAE, type TraeFallbackModel, type TraeProduct } from './trae-product.js'
-import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
+import {
+  nextPromotionEdgeMs,
+  promotionBadgeFor,
+  traePromotionCandidate,
+  type ModelPromotion,
+} from './model-promotions.js'
+
+/**
+ * 上游**不给**时区时的兜底（真机 32 条带 off_peak 的行里 26 条无 `time_zone`）。
+ *
+ * ⚠️ 取 Asia/Shanghai 不是猜的：下发了该字段的 6 条**逐字**就是它
+ * （`off_peak_member_discount_18_9` 那批），且本仓所有墙钟判据（签到日界、
+ * 腾讯/Qoder 的活动窗口）同值。两处不一致会让「价格」与「徽标」差 8 小时说话。
+ */
+const TRAE_PROMOTION_TIME_ZONE = 'Asia/Shanghai'
+import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, isTraeEndpointRejection, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
 import { traeCooldownFor } from './trae-cooldown-table.js'
+import type { TraeModelAccess } from './trae-model-access.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, classifyToolArguments, toolArgsInvalidBlocks, toolArgsInvalidIsSoleOutput, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled, toolArgsInvalidFailure } from './sse.js'
 import {
@@ -51,9 +68,10 @@ import {
 } from './llm-register-compat.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
+import { isTraeAgentTaskChatEnabled, newAgentTaskSessionId, openAgentTaskStreamResponse } from './trae-agent-task.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText } from './openai-compat.js'
+import { carriesOffloadedImage, detailFieldText, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
 
 /** 本适配器注册的 provider 路由名。 */
 export const PROVIDER = 'trae'
@@ -189,6 +207,26 @@ const TRAE_MAX_ROTATE = 3
 const TRAE_ROTATABLE_STREAM_ERROR = 'TRAE_ROTATABLE_STREAM_ERROR'
 
 /**
+ * `create_agent_task` 同一 `session_id` 的无状态轮次上限（GitHub issue #298 真机：3 轮）。
+ *
+ * 上游按 `session_id` 把无状态调用归到同一个 `[+] project` 行下，第 4 轮起返回流内
+ * `event:error {code:4000105, "missing history count exceeded for session <id>"}`。
+ * 请求体自包含（`history_id_list: []`）⇒ 每用完上限就换新一代 `session_id`（见
+ * {@link newAgentTaskSessionId}）；真机实测换新 `session_id` 立刻恢复 200，
+ * 只换 `conversation_id` 则仍然 4000105。
+ */
+const TRAE_AGENT_TASK_SESSION_MAX_USES = 3
+/** 按 DSH 会话跟踪代次的表上限（Map 插入序 FIFO 淘汰 —— 不是 LRU；防止长驻进程无限增长）。 */
+const TRAE_AGENT_TASK_SESSION_TRACK_LIMIT = 256
+
+/**
+ * 流内 `4000105`（同一 `session_id` 第 4 轮起）的**内部哨兵码**：
+ * 外层捕获后**换新一代 session_id 重发一次**（同账号、不写冷却、不换号），
+ * 重发仍报同一错才按终态 `INVALID_REQUEST` 抛出。绝不漏给 DSH。
+ */
+const TRAE_AGENT_TASK_SESSION_EXHAUSTED = 'TRAE_AGENT_TASK_SESSION_EXHAUSTED'
+
+/**
  * 哨兵错误的**结构化随行物**（2026-10-05 加）。
  *
  * 为什么不用 `LlmErrorOptions` 的自由字段：那是 dsh-llm 的**官方校验契约**
@@ -253,7 +291,42 @@ function isStreamPayloadTooLargeError(code: number): boolean {
 function streamErrorCode(code: number): string {
   if (isStreamPayloadTooLargeError(code)) return CONTEXT_WINDOW_EXCEEDED_CODE
   if (code === 1005 || code === 4008) return 'QUOTA_EXCEEDED'
+  /**
+   * ★ `4027` = 工具定义不合规（`tools.N.function.parameters must be a JSON Schema of type object`）
+   * —— **确定性失败**，重试必然同样失败（GitHub #221）。
+   *
+   * 归进 `SERVER` 的代价不是「多等 6 次」：`dsh-peak-gate` 默认对 `SERVER` 重试，
+   * 实测同一个免费号被打了 **7 次一模一样的坏请求**（跨度 384s）——
+   * 本仓多处把「重复/并发请求踩风控 ⇒ 封号」当硬约束，所以这一格缺失
+   * 是把**请求级故障放大成账号级风险**。
+   */
+  if (code === 4027) return 'INVALID_REQUEST'
+  /**
+   * `4000105` = 同一 `session_id` 的无状态轮次耗尽（GitHub #298）—— **确定性失败**，
+   * 重试必然同样失败；正常路径会在外层换新一代 `session_id` 重发（见
+   * {@link TRAE_AGENT_TASK_SESSION_EXHAUSTED}）。已产生产出后才遇到、或换新仍失败时
+   * 走这里：**不得**兜底成 `SERVER`（那会被 DSH 用同一个 session_id 再白重试 5 次）。
+   */
+  if (code === 4000105) return 'INVALID_REQUEST'
   return 'SERVER'
+}
+
+/**
+ * HTTP 错误响应里的结构化 1005（套餐拒绝）。
+ *
+ * ⚠️ 只认 JSON 顶层数值 `code === 1005`，**不碰** `classifyTraeError` 的文案表 ——
+ * 那张表刻意要求「1005 + plan 关键词」（裸文本 1005 可能是正文里偶然出现的数字），
+ * 已有用例锁死。这里的响应体是上游 JSON，`code` 明确是枚举码，与流内
+ * `event:error` 的 `code` 同源，故不受文案表限制。
+ */
+function isTraePlanLimitBody(body: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+    return (parsed as Record<string, unknown>).code === 1005
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -286,6 +359,7 @@ export interface TraeAdapterOptions {
   refresh: () => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<TraeRemoteModel[]>
+  modelAccess?: TraeModelAccess
   fetchImpl?: typeof fetch
   /** 多账号池（用于限流时切换账号）。 */
   accountPool?: AccountPool
@@ -318,6 +392,12 @@ export interface TraeAdapterOptions {
    * 缓存的**兜底表**会永久留在对话框里，远端目录真的落地也不重读。
    */
   onCatalogLoaded?: () => void
+  /**
+   * 对话协议通道：`agent-task`（默认，官方桌面客户端 `create_agent_task`，AES-GCM 加密体）或
+   * `legacy`（旧 `llm_utils_chat` 明文接口，上游自 2026-12 起对该端点返回 403 `access_rejected`）。
+   * 不传时读环境变量 `DSH_TRAE_CHAT_TRANSPORT`（`legacy`/`llm_utils_chat`/`off`/`0` 回退旧通道）。
+   */
+  chatTransport?: 'agent-task' | 'legacy'
 }
 
 /** 安全读取 Error.message。 */
@@ -374,6 +454,14 @@ function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -405,6 +493,11 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -456,7 +549,7 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
  * 空 Map **不能**降级为 undefined —— 那会让「图片存在但字节读取失败」的
  * `[image unavailable]` 占位符也被跳过，图片静默消失。
  */
-function serializeTraeMessages(
+export function serializeTraeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls?: ReadonlyMap<string, string>,
 ): Array<Record<string, unknown>> {
@@ -538,7 +631,13 @@ function serializeTraeMessages(
     const outerContent = content.filter(
       (block) => !(typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool-result'),
     )
-    const parts = imageUrls === undefined ? undefined : userContentParts(outerContent, imageUrls)
+    // ⚠️⚠️ **`carriesOffloadedImage` 这个条件不是等效冗余**（P2-2，独立对抗审计）：
+    // 「全部图都被折叠」时 `collectImages` 收不到任何 ref ⇒ `imageUrls` 是
+    // `undefined` ⇒ 只看前一个条件就会发纯文本，而「折叠图 ⇒ 占位文本」的分支
+    // 永远执行不到 ⇒ 图被**无痕丢弃**。判据见 `openai-compat.ts`。
+    const parts = imageUrls === undefined && !carriesOffloadedImage(outerContent)
+      ? undefined
+      : userContentParts(outerContent, imageUrls ?? new Map())
     // ⚠️⚠️ **带工具结果时这条 user 消息必须延后到 `role:'tool'` 之后**：上游要求
     // tool 消息是「紧跟其 assistant `tool_calls` 的应答」，两者之间插任何消息
     // （哪怕只是本消息的正文或图片）都会被拒。
@@ -562,18 +661,39 @@ function serializeTraeMessages(
     for (const result of toolResults) {
       // 丢弃孤儿工具结果：没有对应 tool_call 同样会被上游拒绝。
       if (!keepResultIds.has(String(result.toolCallId))) continue
-      const innerParts = imageUrls === undefined
+      /**
+       * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+       *
+       * 修前判据只有 `imageUrls === undefined ? undefined : …`，而 `collectImages`
+       * 刻意跳过折叠图 ⇒ 工具结果里的图**全部**折叠时 `imageUrls` 是 `undefined`
+       * ⇒ `innerParts` 恒 `undefined` ⇒ 内层那条「折叠 ⇒ 占位文本」的分支
+       * （`userContentParts` 的递归）永远执行不到 ⇒ 模型收到 `(no output)`。
+       *
+       * ⚠️ trae 的**形态与另三家不同**（这里走 SOLO 转换、图片只取 `image_url`
+       * 进挂起表、文本另由 `contentToText` 取），所以不能照抄「join 所有 text」
+       * —— 那样会把**正常的**内层文本重复一遍。这里只在 `contentToText` 取不到
+       * 文本时，才用内层 parts 里的文本（折叠图的占位文本恰好只存在于内层 parts）。
+       */
+      const innerContent = Array.isArray(result.content) ? result.content : undefined
+      const innerCarriesOffloaded = innerContent !== undefined && carriesOffloadedImage(innerContent)
+      const innerParts = innerContent === undefined || (imageUrls === undefined && !innerCarriesOffloaded)
         ? undefined
-        : (Array.isArray(result.content) ? userContentParts(result.content, imageUrls) : undefined)
+        : userContentParts(innerContent, imageUrls ?? new Map())
       if (innerParts !== undefined) {
         // 工具结果内嵌图片：该消息的 content 只能是字符串，图片挂到后续独立
         // user 消息里（不能就地展开，否则违反 role:'tool' 的协议约束）。
         pendingToolImages.push(...innerParts.filter((part) => part.type === 'image_url'))
       }
+      const innerText = (innerParts ?? [])
+        .filter((part) => part.type === 'text')
+        .map((part) => String(part.text))
+        .join('')
       wire.push({
         role: 'tool',
         tool_call_id: String(result.toolCallId),
-        content: contentToText(result.content) || (innerParts !== undefined ? TOOL_RESULT_IMAGE_TEXT : '(no output)'),
+        content: contentToText(result.content)
+          || innerText
+          || (innerParts !== undefined ? TOOL_RESULT_IMAGE_TEXT : '(no output)'),
       })
     }
     // 延后的正文/图片：排在 `role:'tool'` 之后（成因见上方 `deferred` 的注释）。
@@ -609,17 +729,44 @@ function serializeTraeMessages(
 function errorDetail(body: string): string {
   try {
     const data = JSON.parse(body) as Record<string, unknown>
+    const nestedError = data.error !== null && typeof data.error === 'object' && !Array.isArray(data.error)
+      ? (data.error as Record<string, unknown>).message
+      : undefined
     const parts = [
       typeof data.code === 'number' || typeof data.code === 'string' ? `code=${String(data.code)}` : undefined,
       typeof data.message === 'string' ? data.message : undefined,
       typeof data.msg === 'string' ? data.msg : undefined,
+      // `{"error":{"message":"access_rejected [U002]"}}` 形态：不读嵌套 message 的话
+      // 最终文案只会剩 `code=4011`，用户看不出这是端点拒绝。
+      typeof nestedError === 'string' ? nestedError : undefined,
       // ⚠️ 上游代理的 `{"error":"…","detail":"<真实原因>"}` 形态（IKLBSH A1）。
       // 判据只留一份实现（`openai-compat.ts` 的 `detailFieldText`）；必须是最后一条腿。
       detailFieldText(data),
-    ].filter((value): value is string => value !== undefined)
-    if (parts.length > 0) return parts.join(' ')
+    ].filter((value): value is string => value !== undefined && value.length > 0)
+    if (parts.length > 0) return [...new Set(parts)].join(' ')
   } catch { /* 非 JSON 错误体 */ }
   return body
+}
+
+/**
+ * 端点级拒绝（HTTP 403 JSON `access_rejected`）的统一 `LlmError`。
+ *
+ * 码与状态码的选择约束：
+ * - **不能是 `AUTH`**：宿主 UI 的 `failureMessage` 对 `AUTH` 会把整条 message
+ *   替换成「API 密钥无效 / 请登录」，吞掉唯一有信息量的原因，还诱导用户重登；
+ * - **不能是 `RATE_LIMIT` / `QUOTA_EXCEEDED` / 429**：会触发自动续跑或「限额」徽章，
+ *   把端点拒绝误报成限流；文案也刻意不含频率或额度类关键词（续跑判据是纯正则，
+ *   不认「非限流」里的否定词）；
+ * - `INVALID_REQUEST` 不在宿主默认重试表内、不被 UI 替换文案；`status: 422`
+ *   避免下游把 403 当成 key 失效去重登，也避免网关对 5xx 做可重试处理。
+ */
+function traeAccessRejectedError(model: string, body: string): LlmError {
+  return new LlmError(
+    `trae: 上游拒绝了该端点的对话请求（模型 ${model}，HTTP 403 ${errorDetail(body)}）。`
+      + '这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本。',
+    'INVALID_REQUEST',
+    { status: 422 },
+  )
 }
 
 /** HTTP 状态码映射。 */
@@ -753,6 +900,18 @@ export class TraeAdapter extends LlmAdapter {
   private readonly catalog: ModelCatalog
   /** 远端模型元数据索引。 */
   private remoteMeta: ReadonlyMap<string, TraeRemoteModel> = new Map()
+  /**
+   * 闲时折扣的**未决候选表**（模型 id → 规则），远端目录落地时重建一次。
+   *
+   * ⚠️ 存的是**规则**不是**结论**：「此刻画不画」由 `toCatalogEntry` 用当时的
+   * 时钟现算（issue #101 的核心取舍 1）。这里如果存成 badge，22:59 读到的
+   * 闲时折扣会一路挂到第二天早上 —— 而那正是本 issue 点名的事故。
+   *
+   * ⚠️ 也**不能**在 `toCatalogEntry` 里现解析：解析一次就要 warn 一次「窗口
+   * 读不懂」，而那是一条**文档形状**的事实、与时刻无关 —— 放在渲染路径上
+   * 会变成每次 listModels 刷屏（模块头「判定路径不打日志」那条纪律）。
+   */
+  private promotionIndex: ReadonlyMap<string, ModelPromotion> = new Map()
   /** 产品级兜底模型索引。 */
   private readonly fallbackIndex: ReadonlyMap<string, TraeFallbackModel>
   /**
@@ -760,6 +919,18 @@ export class TraeAdapter extends LlmAdapter {
    * {@link TraeAdapter.machineIdGeneration}）。
    */
   private sendCount = 0
+  /**
+   * `create_agent_task` 的 `session_id` 轮换状态（GitHub issue #298）。
+   *
+   * 上游按 `session_id` 计数：同一个最多 3 次无状态轮次，第 4 次起流内 `4000105`。
+   * 键 = DSH 会话 id（`GenerateOptions.sessionId`）；值 = `{ current, uses }`：
+   * `current` 是本代实际发出的 `session_id`（初始 = DSH 会话 id 原值 ⇒ **前 3 轮逐字节
+   * 同旧行为**），`uses` 是它已发出的请求数；到
+   * {@link TRAE_AGENT_TASK_SESSION_MAX_USES} 就换成 `newAgentTaskSessionId()`（**随机**，
+   * 不靠会话 id 派生 —— 进程重启后计数器清零时随机 id 一定没用过，见该函数注释）。
+   * 无 `sessionId`（DSH 没传）时**不轮换** —— v3Body 本来就给随机 id。
+   */
+  private readonly agentTaskSessions = new Map<string, { current: string, uses: number }>()
 
   constructor(private readonly options: TraeAdapterOptions) {
     super()
@@ -816,6 +987,7 @@ export class TraeAdapter extends LlmAdapter {
     // ⚠️ **不是**照抄 aggregate-adapter.ts 那条 —— 那边另有两处本家没有的前提
     //    （`force` 与 `options.catalogTtlMs` 覆盖的 60s TTL），本家用 20 分钟默认周期。
     if (this.remoteModels !== undefined
+      && !this.options.modelAccess?.needsRefresh()
       && isCatalogFreshFor(this.product.id, this.catalogAt, this.options.now?.() ?? Date.now())) {
       return
     }
@@ -827,6 +999,18 @@ export class TraeAdapter extends LlmAdapter {
       if (models.length === 0) return false
       this.remoteModels = models
       this.remoteMeta = new Map(models.map((model) => [model.id, model]))
+      this.rebuildPromotionIndex(models)
+              /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+         *
+         * ⚠️ 本家**只有一个目录来源** ⇒ 「拿到非空目录」即 `complete`
+         *（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致：`complete = got`）。
+         * 故不需要额外的完整性判据。
+         *
+         * ⚠️ 只写**非空**目录：空目录若覆盖磁盘上更好的旧缓存，下次启动会更差。
+         * 那一层由 `writeCatalogCache` 自己挡（`entries.length === 0` 直接返回 false）。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
       // ⚠️ **只在成功赋值后**记时刻：失败/空结果不写，否则一次抖动会把上界
       //    刷新掉、下轮还要等满 20 分钟才发现上游没恢复。
       this.catalogAt = this.options.now?.() ?? Date.now()
@@ -855,6 +1039,46 @@ export class TraeAdapter extends LlmAdapter {
    */
   private inputModalitiesFor(model: string): readonly ('text' | 'image')[] {
     return this.remoteMeta.get(model)?.multimodal === true ? ['text', 'image'] : ['text']
+  }
+
+  /**
+   * 远端目录落地时重建候选表（**每次读取一遍**，渲染路径零解析、零日志）。
+   *
+   * 兜底表没有 `offPeakDiscount` ⇒ 索引为空 ⇒ 离线路径不画徽标（与「上游没有
+   * 活动」同形，如实；不编）。
+   */
+  private rebuildPromotionIndex(models: readonly TraeRemoteModel[]): void {
+    const next = new Map<string, ModelPromotion>()
+    let warned = false
+    for (const model of models) {
+      if (model.offPeakDiscount === undefined) continue
+      const promotion = traePromotionCandidate(
+        model.offPeakDiscount,
+        model.id,
+        TRAE_PROMOTION_TIME_ZONE,
+        warned ? undefined : (message) => { warned = true; console.warn('[jet-hub] ' + message) },
+      )
+      if (promotion !== undefined) next.set(model.id, promotion)
+    }
+    this.promotionIndex = next
+  }
+
+  /**
+   * 候选表里下一个会改变徽标的时刻（epoch 毫秒），没有则 undefined。
+   *
+   * 供全局活动边界播报器排程（src/index.ts 的 edgeSources）。闲时窗口是**墙钟**
+   * 窗口（真机 V4-Flash：`[1..7] 00:00–08:00` 与 `[1..7] 22:00–24:00` 两段，
+   * 见 docs §18 的留档。「工作日/周末分开下发」在仓内**没有依据**，别照抄），
+   * 而宿主缓存一次目录读取的结果 —— 没有这条，窗口关了徽标最长再挂一个后台
+   * 刷新周期（20 分钟），正是 issue #101 点名的形态。
+   *
+   * ⚠️ 时钟与 `toCatalogEntry` **同源**（同一个 `options.now`）：两处各读一次
+   * 真实时钟，单测里会给出两个「现在」。
+   * ⚠️ **零网络**：只读内存里的候选表。
+   */
+  nextPromotionEdgeAt(nowMs: number = this.options.now?.() ?? Date.now()): number | undefined {
+    if (this.promotionIndex.size === 0) return undefined
+    return nextPromotionEdgeMs([...this.promotionIndex.values()], nowMs)
   }
 
   /**
@@ -1002,6 +1226,21 @@ export class TraeAdapter extends LlmAdapter {
    * `src/model-catalog.ts`，此处只剩委托。
    */
   /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 仅手动刷新时解除目录加载失败的重试等待（`catalogGate` 的 30 秒冷却），
+   * 不动模型限流，也不得把 `reset()` 塞进 `refresh()`（后台刷新器要守冷却）。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）；
+   * 失败时退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    await this.refresh()
+    return this.catalogAt !== 0
+  }
+
+  /**
    * ★ **后台目录刷新器入口**（`src/index.ts` 的 `refreshOf` 调 `adapter.refresh?.()`）。
    *
    * ⚠️⚠️ 必须由适配器**显式转发** `catalog.refresh`：`ModelCatalog`（`model-catalog.ts`）
@@ -1016,8 +1255,12 @@ export class TraeAdapter extends LlmAdapter {
     await this.catalog.refresh?.()
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
-    return this.catalog.listAllModels()
+  listAllModels() {
+    // 账号权限只在内存中合并，不能写入各账号共享的磁盘模型目录。
+    return this.catalog.listAllModels().map(model => {
+      const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
+      return accountRestrictions?.length ? { ...model, accountRestrictions } : model
+    })
   }
 
   /**
@@ -1036,6 +1279,12 @@ export class TraeAdapter extends LlmAdapter {
     const contextWindow = this.contextWindowFor(model.id)
     const maxTokens = this.maxOutputTokensFor(model.id)
     const reasoning = this.reasoningFor(model.id)
+    // ★ 徽标在**装配时刻**求值（issue #101 取舍 1）。⚠️ 时钟只读**一次**存进局部量：
+    // 「有没有」与「是哪一枚」各读一次，跨过窗口边界那一分钟会得到前 undefined、
+    // 后一枚徽标 ⇒ 写进字面量就成了 badge: undefined 键（三态被破坏）。
+    const nowMs = this.options.now?.() ?? Date.now()
+    const promotion = this.promotionIndex.get(model.id)
+    const badge = promotion === undefined ? undefined : promotionBadgeFor([promotion], nowMs)
     return {
       id: model.id,
       name: traeDisplayName(model),
@@ -1048,6 +1297,8 @@ export class TraeAdapter extends LlmAdapter {
       ...contextWindow !== undefined ? { contextWindow } : {},
       ...maxTokens !== undefined ? { maxTokens } : {},
       ...reasoning !== undefined ? { reasoning } : {},
+      // ⚠️ 缺席即**整个键不写**（宿主 listModels 判的是 badge === void 0）。
+      ...badge === undefined ? {} : { badge },
     }
   }
 
@@ -1092,7 +1343,12 @@ export class TraeAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog.listModels(_provider)
+    const listed = await this.catalog.listModels(_provider)
+    const access = this.options.modelAccess
+    // 冷启动 SWR 首帧可能先返回磁盘缓存目录；此时权限快照尚未就绪，会短暂列出
+    // 会员模型。这是已接受的瞬态：stream() 会先 await ensureRemoteModels() 再复查，
+    // 不会真的选到无权限账号。
+    return access ? listed.filter(model => access.permitted(model.id)) : listed
   }
 
   /**
@@ -1159,6 +1415,19 @@ export class TraeAdapter extends LlmAdapter {
     //    这里只作兜底（已加载时是空操作）。
     await this.ensureRemoteModels()
 
+    // 聚合缓存可能仍有旧候选，显式指定模型也必须在真正发请求前复查。
+    const access = this.options.modelAccess
+    if (access && access.excluded(options.model).size && !access.routable(options.model)) {
+      // 按**阻断原因**出文案：池里可能同时有会员受限账号与只是 429 冷却的账号，
+      // 只要有后者，等冷却结束就能用，不能因为存在 membership 就误报会员权限。
+      const hint = access.blockedByRateLimit(options.model)
+        ? '请稍后重试'
+        : access.restrictions(options.model).some(r => r.reason === 'membership')
+          ? '请检查会员权限或换号'
+          : '请检查模型目录或稍后重试'
+      throw new LlmError(`trae: 模型 ${options.model} 当前没有可用账号，${hint}`, 'QUOTA_EXCEEDED')
+    }
+
     // 1. 获取凭据（过期则先静默续期）
     //
     // ⚠️ **必须传 `options.model`**：这是选号主路径，`resolveCredential` 会把
@@ -1177,16 +1446,30 @@ export class TraeAdapter extends LlmAdapter {
 
     // 2. 记录当前账号
     let currentAccountId = ''
-    if (this.options.accountPool) {
+    const identifyAccount = async (current: TraeCredential) => {
+      currentAccountId = ''
+      if (!this.options.accountPool) return
       try {
         currentAccountId = await this.options.accountPool.findAccountIdByCredential(
           this.product.id,
-          credential.access_token,
+          current.access_token,
         )
         // Token 账本（第 2 期）：回报「本笔请求解析出的账号」（空串不回报）。
         if (currentAccountId !== '') reportLedgerAccount(this.product.id, currentAccountId)
       } catch {
         // 账号不匹配不影响请求
+      }
+    }
+
+    await identifyAccount(credential)
+    const markRestriction = async (kind: ReturnType<typeof classifyTraeError> | undefined, cooldown: number) => {
+      if (!currentAccountId) return
+      const until = Date.now() + cooldown
+      if (access && kind === 'hard-plan') {
+        access.reject(currentAccountId, options.model, until)
+        this.options.onCatalogLoaded?.()
+      } else {
+        await this.options.accountPool?.updateModelRateLimit(currentAccountId, options.model, until)
       }
     }
 
@@ -1369,16 +1652,24 @@ export class TraeAdapter extends LlmAdapter {
     // 都在下方 `TRAE 历史闸门（已删除）` 那段注释里；改动前务必先读它。
     // 序列化之后不再对 `openaiBody.messages` 做任何长度相关的删改。
 
-    // 一次性完成 OpenAI → SOLO 转换（含 messages 规范化、tools 序列化、
-    // tool_choice 归一化、config_name 注入），并**按模型路由通道** ——
-    // 同一模型只在列出它的通道里可调用（发错通道会得到流内 4001）。
-    const bodyObj = transformToSOLOBody(openaiBody, undefined, this.channelFor(options.model))
+    // OpenAI 请求体原样交给 send：默认 create_agent_task 通道不需要 SOLO 转换或深拷贝（避免
+    // 长上下文/大工具 schema 的 structuredClone 死开销）；旧 llm_utils_chat 通道在 send 内部
+    // 现场执行 transformToSOLOBody（会对 tools/messages 做浅拷贝以防原地改写共享 schema）。
 
-    const body = JSON.stringify(bodyObj)
-
-    // 4. 发送请求（401/403 时刷新一次凭据后重试）
-    let response = await this.send(credential, body, options)
+    // 4. 发送请求（401/403 时刷新一次凭据后重试；端点级拒绝直接快速失败）
+    let response = await this.send(credential, openaiBody, options)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
+      // ⚠️ 端点级拒绝与凭证无关（issue #292）：若在这里照旧 refresh + 重发，
+      // 每次用户请求都会白刷一次 token（且刷的是池里第一个可用号，未必是刚被拒的号）
+      // 并多打一发必败请求。
+      // 注意：这里不需要重装 `Response`。预读后若未命中端点拒绝，这个响应不会再被
+      // 消费：紧随其后的 `refresh()` + `resolveCredential()` 成功时会用 `send()` 的
+      // 新响应覆盖 `response`，失败时只用原 `response.status` 构造 AUTH 错误
+      //（状态码因此仍保留原始的 401/403）。
+      const preRefreshText = await response.text().catch(() => '')
+      if (isTraeEndpointRejection(response.status, preRefreshText)) {
+        throw traeAccessRejectedError(options.model, preRefreshText)
+      }
       await this.options.refresh()
       // 与主路径一致：按本模型选号（跳过正在限流的账号）。
       const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
@@ -1386,77 +1677,9 @@ export class TraeAdapter extends LlmAdapter {
         throw new LlmError('trae: credential expired and refresh failed', 'AUTH', { status: response.status })
       }
       credential = refreshed
-      response = await this.send(credential, body, options)
+      await identifyAccount(credential)
+      response = await this.send(credential, openaiBody, options)
     }
-    if (!response.ok) {
-      let errorText = await response.text().catch(() => '')
-      let lastStatus = response.status
-      let lastKind = classifyTraeError(response.status, errorText)
-
-      if (this.options.accountPool && shouldRotateTraeAccount(lastKind)) {
-        const tried = new Set<string>()
-        if (currentAccountId) tried.add(currentAccountId)
-        // ⚠️ 必须先取出局部变量：闭包里 TS 不会保留 `this.options.accountPool`
-        // 的非空窄化（`if` 判据只作用于本块），直接用会报 TS2532。
-        const pool = this.options.accountPool
-
-        /**
-         * 给**当前**账号记冷却。认证类不记（见 `recordsTraeRateLimit`）。
-         *
-         * ⚠️ 必须**每次失败后立刻调用**，不能挪到 `for` 循环开头：挪在开头时
-         * 最后一个失败账号等不到下一次迭代就被循环结束跳过，就此漏记 ——
-         * 下次请求又选中它。用户报障形态与 loomy/raccoon 同款（PR !71 审计）。
-         */
-        const markCurrentAccount = async (): Promise<void> => {
-          if (currentAccountId === '' || !recordsTraeRateLimit(lastKind)) return
-          // 冷却时长按**类别**取（2026-09-26 修）：原实现一律用 1 小时兜底 ⇒
-          // quota-exceeded（4008 = ide_credits **月度**耗尽）也只冷却 1 小时，
-          // 1 小时后耗尽的账号被再次选中，又是 4008 —— 用户看到的就是
-          // 「轮换好像不行，每次都我手动切」。月度级耗尽必须长冷却（7 天，
-          // 覆盖到下次配额重置）；上游若给出明确重置时间应以那个为准，
-          // 但 4008 响应里没有可靠的重置字段，故改的是兜底值本身。
-          const cooldownMs = traeCooldownFor(lastKind)
-          await pool.updateModelRateLimit(
-            currentAccountId,
-            options.model,
-            Date.now() + cooldownMs,
-          )
-        }
-        await markCurrentAccount()
-
-        const maxRotate = TRAE_MAX_ROTATE - 1
-        for (let round = 0; round < maxRotate; round++) {
-          const next = await pool.getAvailableAccount<TraeCredential>(
-            this.product.id, options.model, tried,
-          )
-          if (!next || tried.has(next.entry.id)) break
-          tried.add(next.entry.id)
-          credential = next.credential
-          currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
-          if (response.ok) {
-            yield* this.consumeSse(response, options)
-            return
-          }
-          errorText = await response.text().catch(() => '')
-          lastStatus = response.status
-          lastKind = classifyTraeError(response.status, errorText)
-          await markCurrentAccount()
-          if (!shouldRotateTraeAccount(lastKind)) break
-        }
-        throw new LlmError(
-          `trae: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`,
-          lastKind === 'quota-exceeded' ? 'QUOTA_EXCEEDED' : httpErrorCode(lastStatus),
-          { status: lastStatus },
-        )
-      }
-
-      if (lastKind === 'quota-exceeded') {
-        throw new LlmError(`trae: 积分不足（${errorDetail(errorText)}）`, 'QUOTA_EXCEEDED', { status: lastStatus })
-      }
-      throw new LlmError(`trae: ${errorDetail(errorText)}`, httpErrorCode(lastStatus), { status: lastStatus })
-    }
-
     // 5. 消费 SSE 流（SOLO → OpenAI 转换）
     //
     // ## 两条重试路径，共用同一个循环
@@ -1481,15 +1704,73 @@ export class TraeAdapter extends LlmAdapter {
     // **必须都**置真，且只在**真正 yield 之后**（被 suppressor / 死循环守卫 /
     // 空名字拦下的分片一个 chunk 都没发，重发不产生幽灵调用）。
     // 守卫：`tests/unit/trae-adapter.spec.ts` 的两条 `★★★ P0` 用例。
-    const triedStreamAccounts = new Set<string>()
-    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId)
+    // HTTP 和流内错误可能交替出现，必须共享已尝试账号、权限排除集和换号预算。
+    const tried = new Set<string>()
     let rotateBudget = TRAE_MAX_ROTATE - 1
+    const rotate = async (): Promise<boolean> => {
+      const pool = this.options.accountPool
+      if (!pool || rotateBudget <= 0) return false
+      if (currentAccountId) tried.add(currentAccountId)
+      for (const id of access?.excluded(options.model) ?? []) tried.add(id)
+      const next = await pool.getAvailableAccount<TraeCredential>(this.product.id, options.model, tried)
+      if (!next || tried.has(next.entry.id)) return false
+      rotateBudget--
+      credential = next.credential
+      currentAccountId = next.entry.id
+      reportLedgerAccount(this.product.id, currentAccountId)
+      response = await this.send(credential, openaiBody, options)
+      return true
+    }
 
-    for (let attempt = 0; ; attempt++) {
+    // 空 SSE 的「同账号重试一次」必须**按账号**记，不能用循环 attempt 计数：
+    // HTTP 429 换号也会让 attempt 递增，否则换号后的空 SSE 会被直接吃掉。
+    const emptyRetried = new Set<string>()
+    /** GitHub #298：每个 DSH 会话在一次 `stream()` 里最多为「轮次耗尽」重发一次。 */
+    const sessionExhaustedRetried = new Set<string>()
+    for (;;) {
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        const status = response.status
+        let kind = classifyTraeError(status, text)
+        if (isTraePlanLimitBody(text)) kind = 'hard-plan'
+        // 端点级拒绝在「有账号池」与「无账号池」两条路径上行为一致：不写冷却、不换号、如实报错。
+        if (kind === 'access-rejected' || isTraeEndpointRejection(status, text)) {
+          throw traeAccessRejectedError(options.model, text)
+        }
+        if (this.options.accountPool && shouldRotateTraeAccount(kind)) {
+          // 先标记再换号，避免最后一个账号在预算耗尽时漏记。
+          if (recordsTraeRateLimit(kind)) await markRestriction(kind, traeCooldownFor(kind))
+          if (await rotate()) continue
+          throw new LlmError(
+            `trae: 模型 ${options.model} 所有账号均不可用（${errorDetail(text)}）`,
+            kind === 'quota-exceeded' || kind === 'hard-plan' ? 'QUOTA_EXCEEDED' : httpErrorCode(status),
+            { status },
+          )
+        }
+        if (kind === 'quota-exceeded') {
+          throw new LlmError(`trae: 积分不足（${errorDetail(text)}）`, 'QUOTA_EXCEEDED', { status })
+        }
+        throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(status), { status })
+      }
       try {
         yield* this.consumeSse(response, options)
         return
       } catch (error) {
+        // ③ GitHub #298：`4000105` = 同一 session_id 的无状态轮次耗尽 ⇒ 换新一代
+        // session_id **同账号**重发一次（不写冷却、不换号、不 refresh）。只重试一次 ——
+        // 换新仍失败就如实抛 `INVALID_REQUEST`（非可重试码，DSH 不会拿同一个 session_id
+        // 再白重试 5 次）。`options.sessionId` 缺席时不轮换（上游每次用随机 id）。
+        if (error instanceof LlmError && error.code === TRAE_AGENT_TASK_SESSION_EXHAUSTED) {
+          const dshSession = typeof options.sessionId === 'string' && options.sessionId.trim() !== ''
+            ? options.sessionId : undefined
+          if (dshSession !== undefined && !sessionExhaustedRetried.has(dshSession)) {
+            sessionExhaustedRetried.add(dshSession)
+            this.forceNextAgentTaskSession(dshSession)
+            response = await this.send(credential, openaiBody, options)
+            continue
+          }
+          throw new LlmError(error.message, 'INVALID_REQUEST')
+        }
         // ② 流内可换号错误 → 标记当前账号 + 取下一个账号重发。
         if (error instanceof LlmError && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
           // 无账号池 → 无从换号，如实抛出（去掉哨兵码，换真实语义）。
@@ -1534,70 +1815,104 @@ export class TraeAdapter extends LlmAdapter {
               ? classifyTraeStreamCode(streamErr.code)
               : undefined
             const cooldownMs = kind !== undefined ? traeCooldownFor(kind) : TRAE_RATE_LIMIT_FALLBACK_MS
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              options.model,
-              Date.now() + cooldownMs,
-            )
+            await markRestriction(kind, cooldownMs)
           }
-          // ⚠️ **标记之后**才判预算（2026-10-25 审计 P1，见上面那条注释）：
-          // 预算用尽时当前账号已经写好冷却，此处抛出不会漏标。
-          if (rotateBudget <= 0) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
-          }
-          rotateBudget -= 1
-          // 取下一个账号。
-          //
-          // ⚠️ **必须传真实 modelId 且传 `tried`**：
-          // - 传空串会让限流过滤整体短路（`if (modelId.length === 0) return true`），
-          //   刚标记的账号立刻又被选中 —— 换号形同虚设；
-          // - 不传 `tried` 会在 A/B 之间反复空转（Qoder 已踩过，见
-          //   `qoder-adapter.ts` 的 `switchAccountOnQuota` 注释）。
-          const next = await this.options.accountPool.getAvailableAccount<TraeCredential>(
-            this.product.id, options.model, triedStreamAccounts,
-          )
-          if (next === null || next === undefined || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
-          }
-          triedStreamAccounts.add(next.entry.id)
-          credential = next.credential
-          currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
-          if (!response.ok) {
-            const text = await response.text().catch(() => '')
-            const kind = classifyTraeError(response.status, text)
-            if (!shouldRotateTraeAccount(kind)) {
-              throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(response.status), { status: response.status })
-            }
-            // 新账号在 HTTP 层就失败 → 继续下一轮（受 rotateBudget 约束）。
-            continue
-          }
-          continue
+          if (await rotate()) continue
+          throw new LlmError(error.message, 'QUOTA_EXCEEDED')
         }
 
         // ① 空响应重试（同账号，一次）。
         const empty = error instanceof LlmError
           && error.message.includes('upstream returned no events')
-        if (!empty || attempt >= 1) throw error
+        if (!empty || emptyRetried.has(currentAccountId)) throw error
         if (options.signal?.aborted) throw error
-        response = await this.send(credential, body, options)
-        if (!response.ok) {
-          const text = await response.text().catch(() => '')
-          throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(response.status), { status: response.status })
-        }
+        emptyRetried.add(currentAccountId)
+        response = await this.send(credential, openaiBody, options)
       }
     }
+  }
+
+  /** 当前是否使用官方客户端 `create_agent_task` 对话通道（默认开启）。 */
+  private useAgentTaskTransport(): boolean {
+    if (this.options.chatTransport === 'legacy') return false
+    if (this.options.chatTransport === 'agent-task') return true
+    return isTraeAgentTaskChatEnabled(process.env)
   }
 
   /** 发起一次 chat 请求；网络失败映射为可重试的 TRANSPORT 错误。 */
   private async send(
     credential: TraeCredential,
-    body: string,
+    openaiBody: Record<string, unknown>,
     options: GenerateOptions,
   ): Promise<Response> {
     this.sendCount += 1
+    const machineGeneration = this.machineIdGeneration()
+    if (this.useAgentTaskTransport()) {
+      const remoteMeta = this.remoteMeta.get(options.model)
+      try {
+        return await openAgentTaskStreamResponse(credential, this.product, {
+          fetchImpl: this.fetchImpl,
+          model: options.model,
+          messages: openaiBody.messages,
+          tools: openaiBody.tools as Parameters<typeof openAgentTaskStreamResponse>[2]['tools'],
+          toolChoice: openaiBody.tool_choice,
+          reasoningEffort: typeof openaiBody.reasoning_effort === 'string' ? openaiBody.reasoning_effort : undefined,
+          maxTokens: typeof openaiBody.max_tokens === 'number' ? openaiBody.max_tokens : undefined,
+          temperature: typeof openaiBody.temperature === 'number' ? openaiBody.temperature : undefined,
+          stop: Array.isArray(openaiBody.stop) ? openaiBody.stop.filter((x): x is string => typeof x === 'string') : undefined,
+          channel: this.channelFor(options.model),
+          maxContextWindow: remoteMeta?.maxContextWindow,
+          maxModeOutputTokens: remoteMeta?.maxModeOutputTokens,
+          maxMode: this.maxModeFor(options.model),
+          // GitHub #298：上游对同一 `session_id` 只接受 3 次无状态轮次 ⇒ 每满 3 轮换新一代。
+          // `conversation_id` 仍从原 DSH `sessionId` 派生（传入 sessionId 不动）。
+          sessionId: options.sessionId,
+          taskSessionId: this.nextAgentTaskSession(options.sessionId),
+          machineIdGeneration: machineGeneration,
+          signal: options.signal,
+        })
+      } catch (error) {
+        if (options.signal?.aborted) throw error
+        if (isTransportError(error)) {
+          throw new LlmError(`trae: transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+        }
+        throw error
+      }
+    }
+    // 旧通道现场做 OpenAI → SOLO 转换（tools/messages 浅拷贝，避免 normalizeTools 与
+    // transformSOLOMessage 原地改写共享的 parameters 与 tool_calls[].function）。
+    // ★ 第四参传 DSH 的会话 id（issue #218 ①：促销模型要求 body 里有 session_id）
+    const legacyTools = Array.isArray(openaiBody.tools)
+      ? (openaiBody.tools as Array<Record<string, unknown>>).map(t => ({
+          ...t,
+          function: t && typeof t.function === 'object' && t.function !== null ? { ...(t.function as Record<string, unknown>) } : t.function,
+        }))
+      : undefined
+    const legacyMessages = Array.isArray(openaiBody.messages)
+      ? (openaiBody.messages as Array<Record<string, unknown>>).map(m => (
+          m && typeof m === 'object' && Array.isArray(m.tool_calls)
+            ? {
+                ...m,
+                tool_calls: (m.tool_calls as unknown[]).map(tc =>
+                  tc && typeof tc === 'object' && tc !== null ? { ...(tc as Record<string, unknown>) } : tc,
+                ),
+              }
+            : m
+        ))
+      : undefined
+    const bodyObj = transformToSOLOBody(
+      {
+        ...openaiBody,
+        ...(legacyTools ? { tools: legacyTools } : {}),
+        ...(legacyMessages ? { messages: legacyMessages } : {}),
+      },
+      undefined,
+      this.channelFor(options.model),
+      options.sessionId,
+    )
+    const body = JSON.stringify(bodyObj)
     const headers = new Headers(
-      traeSOLOHeaders(credential, this.product, true, this.machineIdGeneration()),
+      traeSOLOHeaders(credential, this.product, true, machineGeneration),
     )
     try {
       return await this.fetchImpl(`${this.product.agentHost}/api/agent/v3/llm_utils_chat`, {
@@ -1613,6 +1928,50 @@ export class TraeAdapter extends LlmAdapter {
       }
       throw error
     }
+  }
+
+  /**
+   * 本轮 `create_agent_task` 该用哪个 `session_id`，并登记一次使用（GitHub #298）。
+   *
+   * - 没传 `sessionId` ⇒ 返回 `undefined`（调用方回落 v3Body 的随机 id，逐字节同旧行为）；
+   * - 首代 = DSH 会话 id 原值（**旧行为逐字节不变**，前 3 轮完全照旧）；
+   * - 每满 {@link TRAE_AGENT_TASK_SESSION_MAX_USES} 轮换一个随机新 id
+   *   （{@link newAgentTaskSessionId}）⇒ 第 4 轮起不再撞 `4000105`；
+   * - 收到 `4000105` 时外层调 {@link forceNextAgentTaskSession} 立刻换新（不等计数）。
+   *
+   * 表容量有上限（{@link TRAE_AGENT_TASK_SESSION_TRACK_LIMIT}）：插入新键时若已满，
+   * 淘汰最旧的一条（Map 插入序 FIFO；`get` 不刷新序）。被淘汰的会话等同「重启」：
+   * 下次会用回原 DSH 会话 id，若该原值已耗尽则由 4000105 兜底重发自愈（多 1 次零产出请求）。
+   */
+  private nextAgentTaskSession(sessionId: string | undefined): string | undefined {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return undefined
+    let state = this.agentTaskSessions.get(sessionId)
+    if (state === undefined) {
+      state = { current: sessionId, uses: 0 }
+      if (this.agentTaskSessions.size >= TRAE_AGENT_TASK_SESSION_TRACK_LIMIT) {
+        const oldest = this.agentTaskSessions.keys().next()
+        if (!oldest.done) this.agentTaskSessions.delete(oldest.value)
+      }
+      this.agentTaskSessions.set(sessionId, state)
+    }
+    if (state.uses >= TRAE_AGENT_TASK_SESSION_MAX_USES) {
+      state.current = newAgentTaskSessionId()
+      state.uses = 0
+    }
+    state.uses += 1
+    return state.current
+  }
+
+  /** 上游已明确回 `4000105`：不管本轮计数，立刻换一个随机新 `session_id`（同账号重发用）。 */
+  private forceNextAgentTaskSession(sessionId: string | undefined): void {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return
+    const existing = this.agentTaskSessions.get(sessionId)
+    const next = { current: newAgentTaskSessionId(), uses: 0 }
+    if (existing === undefined && this.agentTaskSessions.size >= TRAE_AGENT_TASK_SESSION_TRACK_LIMIT) {
+      const oldest = this.agentTaskSessions.keys().next()
+      if (!oldest.done) this.agentTaskSessions.delete(oldest.value)
+    }
+    this.agentTaskSessions.set(sessionId, next)
   }
 
   /**
@@ -1945,6 +2304,12 @@ export class TraeAdapter extends LlmAdapter {
                   // 已有输出则如实抛真实错误码（绝不重放，防重复计费）。
                   if (ev.errorCode !== undefined && ev.errorMessage !== undefined) {
                     const message = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model)
+                    // GitHub #298：`4000105` = 同一 `session_id` 的无状态轮次耗尽。尚未产出任何
+                    // 内容时抛哨兵，外层换新一代 `session_id` **同账号**重发一次（不写冷却、
+                    // 不换号）；已产出内容后不重放（防重复计费），走下面的 INVALID_REQUEST。
+                    if (ev.errorCode === 4000105 && !gotAnyContent) {
+                      throw new LlmError(message, TRAE_AGENT_TASK_SESSION_EXHAUSTED)
+                    }
                     if (isRotatableTraeStreamCode(ev.errorCode) && !gotAnyContent) {
                       // ⚠️ **errorCode 必须随哨兵带出**（2026-10-05 修）：外层标记
                       // 冷却时长按类别取（quota 24h / hard-plan 12h / soft 60s）。`LlmErrorOptions`

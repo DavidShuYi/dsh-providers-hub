@@ -381,6 +381,11 @@ http://127.0.0.1:18080/authorize?refreshToken=...&userInfo={...}&userJwt={...}
   须按 `fixNicknameMojibake` 回转，修不好则回退「用户+uid末4位」
 - `device_id` 是 **hex32**（`login.sh:34` 的 `openssl rand -hex 16`），
   早期误用「16 位纯数字」（那是 CodeBuddy 的签到格式）
+- ⚠️ 上面这条**只约束登录 URL** 的形态（hex32 与真实客户端一致；本机 4 个存量
+  账号就是这么登录成功的）。**请求头**的设备号是另一条链路的约束：上游只收
+  「纯数字、长度 ≤ 16」，出站时按 `uid` 派生 15 位数字 —— 见本文件
+  「`X-Device-Id` 只接受『纯数字、≤ 16 位』」一节。**别拿后者的结论去改前者**
+  （Gitee IL25VS 建议 1 就是这个方向，已评估否决）
 
 #### ⚠️ 但「带 `code` 的回调」**不是**无效回调（第二次修正，避免过度断言）
 
@@ -713,7 +718,7 @@ issue 是第三方实测，按本仓库规矩须用**自己的账号与 fixture*
 |---|---|---|
 | `1005` | `hard-plan` | 12h（与 `trae-credits.ts` 的 `200 + code === 1005 ⇒ PlanLimit(12h)` 同值） |
 | `4008` | `quota-exceeded` | 24h |
-| `4011` | `soft-rate` | 60s |
+| `4011` | `soft-rate` | 60s（**实测是设备号形态拒绝，但刻意保留短冷却** —— 见本节末的取舍） |
 
 `classifyTraeStreamCode(code, message)` **码优先、文案兜底**（表外码仍喂文案表，
 保持既有行为）；`isRotatableTraeStreamCode(code)` 与它**共用同一张表** ——
@@ -729,6 +734,25 @@ issue 是第三方实测，按本仓库规矩须用**自己的账号与 fixture*
 `{ code: 1005, message: 'plan 权益不足' }` —— 那个 `plan` **恰好**满足了文案表的
 第二腿，于是走 `hard-plan(12h)`，**0ms 那条路径一次都没被走到**。新用例把
 `message` 置空，逐字复刻报障现场。
+
+#### `4011` 为什么**不改**分类与冷却（Gitee IL25VS 建议 3 的评估结论，2026-12-13）
+
+报障者的观察是对的：4011 是**形态拒绝**（同账号同秒只换设备头就能通），
+「等 60 秒」不会让它自愈，于是换号循环看起来在空转。但三条候选改法都更差：
+
+1. **不写冷却（「换号一次即止」）**：冷却的真实作用从来不是「等自愈」，而是
+   「60 秒内**别再为已知坏的账号花上游请求**」—— `AccountPool` 的
+   `candidateAccounts` 会把冷却中的账号排除，**全池冷却时
+   `getAvailableAccount` 返回 `null` ⇒ 上游请求 0 次**。去掉标记后每次调用都会
+   实打实打满 `TRAE_MAX_ROTATE`（3 个）账号 ⇒ **请求量放大 3 倍**，可用性不变；
+   只有个别账号坏时更糟：它若在手动顺序里靠前，**每一次**调用都先撞它一次。
+2. **长冷却（12h/24h）**：正是 `AGENTS.md` §5.1 禁止的形态 —— 把一次上游
+   形态变更放大成「全池一天不可用」（认证/身份类失败**不许**写长状态标记）。
+3. **另立类别名**：纯改名、行为不变，只增加「可换号集合」与冷却表两处漂移风险。
+
+⇒ 真因已在**出站**修掉（`resolveSoloDeviceId` 用 `uid` 派生 15 位数字）。
+本格保留「换号 + 60s」同时还是**真·突发节流**的合法兜底：形态探针里
+「16 位纯数字」曾 4 发 1 次瞬时失败（疑似突发节流）。
 
 ⚠️ **已核实为不可达的伪问题**（2026-10-25 审计 B2-4）：流内分支「没有 HTTP 层那条
 `recordsTraeRateLimit(kind)` 守卫」曾被登记为未修项。但能走到该分支的码全来自
@@ -1290,6 +1314,11 @@ http://127.0.0.1:18080/authorize?refreshToken=...&userInfo={...}&userJwt={...}
   须按 `fixNicknameMojibake` 回转，修不好则回退「用户+uid末4位」
 - `device_id` 是 **hex32**（`login.sh:34` 的 `openssl rand -hex 16`），
   早期误用「16 位纯数字」（那是 CodeBuddy 的签到格式）
+- ⚠️ 上面这条**只约束登录 URL** 的形态（hex32 与真实客户端一致；本机 4 个存量
+  账号就是这么登录成功的）。**请求头**的设备号是另一条链路的约束：上游只收
+  「纯数字、长度 ≤ 16」，出站时按 `uid` 派生 15 位数字 —— 见本文件
+  「`X-Device-Id` 只接受『纯数字、≤ 16 位』」一节。**别拿后者的结论去改前者**
+  （Gitee IL25VS 建议 1 就是这个方向，已评估否决）
 
 #### ⚠️ 但「带 `code` 的回调」**不是**无效回调（第二次修正，避免过度断言）
 
@@ -1579,10 +1608,214 @@ CN 项目每 3~5 次请求主动换 `machine_id` 以「降低 IDE 端点风控�
 插件侧 `traeUsageFromTokenUsage` 在故障前后未改，请求体也没有新增时间戳/随机 id
 （`src/trae-adapter.ts` 最近改动 2026-10-25，早于 10-26）⇒ **判断为上游服务端变更**
 （该时间窗内 trae 模型目录从 12 涨到 35+，疑似集群迁移）；本仓没有可修的客户端缺陷。
-影响：长上下文会话每一步全量重算（用户实测单步 27s~218s、一轮 19 步 27.8 分钟）。
-README 已加「不建议把 trae 当长跑主力」的提示。
+~~影响：长上下文会话每一步全量重算（用户实测单步 27s~218s、一轮 19 步 27.8 分钟）。~~
+~~README 已加「不建议把 trae 当长跑主力」的提示。~~
+
+### ⚠️⚠️ **2026-11-27 更正：「每步全量重算」是错的 —— 账本证明缓存与折扣都生效**（issue #49）
+
+上面那段「恒为 0」的**观测是真的**，但由此推出的「**每一步全量重算**」**是错的**。
+两拨人（@CherishLJ 与 @superangnt）用**官方账户账本**（不看 SSE、只看实扣）做控制变量实测，
+相隔三周、不同账号、方法不同，**冷价吻合到 0.3%**：
+
+| 观测 | 冷启动 | 同前缀复用 | 比值 |
+|---|---|---|---|
+| 16.7k token 实扣积分（`deepseek-v4.1-flash`）| 0.672 | **0.020~0.021** | **≈2%** |
+| 113k token 实扣积分 | 4.523 | **0.094** | **≈2%** |
+| 113k token 首字延迟（TTFT）| 11.9s | **1.7s** | — |
+
+⚠️ **11.3 万 token 若真全量重算，不可能 1.7 秒出首字。** 这是最有说服力的一条。
+
+**定性**：10 月底后端集群改造后，流式 SSE 的 `metadata` 事件把 `prompt_cache_pool_record`
+置为 `null`，且 `token_usage` 帧不再透传命中计数 ⇒ **只扣低价、不报数字**。
+
+### ⚠️ 三条**修正后的边界**（原结论里没有）
+
+1. **折扣率因模型而异，不是统一 2%**（实测）：
+
+   | 模型 | 折扣系数 | 说明 |
+   |---|---|---|
+   | `deepseek-v4.1-flash` | **0.029** | 约 1/34 |
+   | `glm-5.3-flash` / `glm-5` | **0.312** | 约 1/3.2 |
+   | `mimo-v2.6-pro` | **0.365** | 约 1/2.7 |
+   | **`minimax-m3`** | **1.005** | ⚠️ **无折扣（唯一实测不命中）** |
+
+   ⇒ **不要按「统一 2%」预估成本** —— 在 GLM 系上会**低估 10 倍**。
+
+2. **`minimax-m3` 是渠道级结论的例外**：间隔 75 秒复测仍 `cacheRead 193/15707`、系数 1.005。
+   ⇒ 「可以放心长跑」这句话对**它**不成立。（样本薄：只做了一次 75 秒间隔复测。）
+
+3. **两轮间隔太短会出假阴性**：首轮扫描用 1.8 秒间隔时 `mimo-v2.6-pro` 报「未命中」，
+   换 **75 秒**间隔复测才命中（0.365）。⇒ 给某模型下「不命中」结论前必须**加长间隔复测**。
+
+### ✅ 代码**刻意不动**（这条不变）
+
+`traeUsageFromTokenUsage` 如实解析上游字段是**正确**的 —— 上游报 0 就显示 0，
+**编一个数字才是错**。两拨实测者的结论一致：**无需变动代码**。
+
+### 🔧 若要恢复面板命中率：会话级接口（**独立改动，未做**）
+
+补充里给出了一条**能直接拿到真实命中量**的路：
+
+```
+POST https://api5-normal.mchost.guru/api/v1/commercial/get_session_usage
+headers: Authorization: Cloud-IDE-JWT <token>
+body:    {"session_id": "<trae-adapter 请求体里的 session_id>"}
+→ user_usage_group_by_session.extra_info.cache_read_token   ← 真实命中量
+→ user_usage_group_by_session.credits_by_source.trae        ← 实扣积分（5 位小数）
+```
+
+⚠️ **三个实现前提**（缺一不可）：
+1. `credits_float` **只有 2 位小数**（小额被舍入成 0）⇒ 必须读 `credits_by_source.trae`（字符串 5 位）；
+2. 该接口按 `session_id` 归并，而 `trae-adapter.ts` 现在**不发** `session_id` ⇒ 需先补一个会话级稳定 id；
+3. **不同域**（`api5-normal.mchost.guru` vs 现在的 `trae-api-cn.mchost.guru`）+ 不同鉴权头
+   （`Cloud-IDE-JWT`）⇒ 是**新依赖**，不是改两行。
+
+⚠️ 实测「**不带 `session_id` 不影响缓存与计费**」（3×16.8k 扣 0.5216，与预测 0.5153 差 1.2%）
+⇒ 补它**只为恢复 UI 显示，不改变用户成本**。
+
+⇒ **这是独立事项**（改请求体 + 新端点 + 新鉴权），**不在本次文档更正里做**。
 
 ⚠️ 仍待上游确认（拿到答复前不要改代码）：
 1. Max 档 / 1M 集群是否不参与前缀缓存（本轮探针未切 Max 档，只验证了默认档）；
 2. 上游是否已彻底关闭 trae 的前缀缓存（若是，本仓无解）；
 3. 若只是换集群/换 key，官方需要给出新的命中条件（`prompt_cache_key` 已被实测排除）。
+
+---
+
+## `X-Device-Id` 只接受「纯数字、≤ 16 位」—— 4011 的根因（issue #239，2026-12-11 真机 ABAB）
+
+**现象**：对话恒定回
+`event:error {"code":4011,"message":"We're sorry, your requests have exceeded the rate limit. Please wait and try again later."}`，
+与额度、模型、时段无关，且**同一秒换一个头就能通**。
+
+**根因不是身份、是形态**：上游按 `X-Device-Id` 归因设备级限流，而凭据里的
+`device_id` 是 `openssl rand -hex 16` 的 **32 位 hex**（本文件笔记 ③），恒被拒。
+签到链路早已用 15 位数字（`seededDigits(15, uid, 'devid')`），故对话与签到
+**对同一账号是两套设备身份** —— 这也解释了为什么「签到一直正常、对话一直 4011」。
+
+### ABAB（同账号 / 同模型 `deepseek-v4.1-flash` / 只换这一个头 / 同分钟交错）
+
+| 账号（uid 位数） | 32 hex | 15 位数字 | 结果 |
+|---|---|---|---|
+| `TRAE_ACCOUNT_11A7A652`（16） | 2/2 → 4011 | 2/2 → 200 SSE | 决定性 |
+| `TRAE_ACCOUNT_4CA7E96B`（14） | 2/2 → 4011 | 2/2 → 200 SSE | 决定性 |
+| `TRAE_ACCOUNT_E8B1C418`（14） | 2/2 → 4011 | 2/2 → 200 SSE | 决定性 |
+| `TRAE_ACCOUNT_34F96529`（16） | 2/2 → 4011 | 2/2 → 200 SSE | 决定性 |
+
+合计 16 发：32 hex **8/8 = 4011**；15 位数字 **8/8 = 200**（`metadata` + `output` 帧齐全）。
+
+### 形态边界（追加探针，2 个账号）
+
+| 形态 | 结果 |
+|---|---|
+| 32 hex（凭据原值 / 随机 32hex / 16 hex 含字母） | **4011** 16/16 |
+| 15 位字母 | 4011 2/2 |
+| 20 / 17 位纯数字 | 4011 6/6 |
+| 12 / 14 / 15 位纯数字 | 200（8/8、4/4、16/16） |
+| 16 位纯数字 | 200 3/4（1 次瞬时失败，疑似突发节流） |
+
+⇒ 接受域 ≈ **纯数字且长度 ≤ 16**；32 hex 必然落在域外。**随机 15 位数字也能通**
+⇒ 决定变量是**形态**，不是「哪个具体设备号」；用 uid 派生只是为了让身份稳定、
+且与签到同源（社区方案的核心论据），并非「必须这个值」。
+
+### 修法与守卫
+
+`src/trae.ts`：新增 `resolveSoloDeviceId(credential)` —— `uid` 为纯数字
+（`/^\d{6,}$/`，实测本机 uid 有 14 与 16 两种长度）时返回
+`deriveDeviceId15(uid)`（**复用签到同一份实现、同一 salt**），否则回退
+`credential.device_id`；`traeSOLOHeaders` 改为经它取头。**登录/取票/续期/落盘/
+冷却表/machine_id 全未动。**
+
+`tests/unit/trae-device-id.spec.ts`（16 条）：形态、回退、**同源逐字相同**、
+出站点覆盖（对话 `llm_utils_chat` 与目录 `batch_get_detail_param` 真跑断言发出的头；
+外加源码级守卫：`X-Device-Id` 只允许出现在 `src/trae.ts` 的 3 处代码位置 ——
+TRAE 没有原生搜索链路，故用扫描代替逐站点断言）。
+
+变异实测：改回 `credential.device_id` ⇒ 9 红（含形态与同源）；给 SOLO 另写一份
+salt 不同的派生 ⇒ 4 红（同源被打穿）；去掉 uid 回退 ⇒ 4 红。
+**注意**：只改共享实现的 salt **不会**变红 —— 那两条链路一起变、同源仍成立，
+所以「同源」必须靠「另写一份」这类变异来锁。
+
+### 存量凭据**不需要重登**（2026-12-13 探针，Gitee IL25VS 第 ③ 点）
+
+报障者推断「旧 `device_id` 登录时写死、无法原地改造 ⇒ 升级后要重新登录」。
+**方向反了**：修复发生在**出站时**（`traeSOLOHeaders` → `resolveSoloDeviceId`），
+压根不读 `credential.device_id`，因此**存量凭据直接生效**。
+
+本机真实凭据探针（`reports/il25vs-probe-devid.mjs`，纯函数、**零网络**、不打印
+token；该脚本是本地草稿、未入库）：
+
+| 断言（4 个 `TRAE_ACCOUNT_*` 账号，4/4 全 PASS） | 结果 |
+|---|---|
+| 出站设备号是 **15 位纯数字** | PASS |
+| 与 `deriveDeviceId15(uid)` 逐字相同（经**签到链路**独立复算，非同一调用点） | PASS |
+| 与 `resolveSoloDeviceId(credential)` 相同 | PASS |
+| 凭据里的 `device_id` **仍是 32 位 hex 且未被改写** | PASS |
+| 出站头 **≠** 凭据 `device_id`（⇒ 现场派生，不读存量值） | PASS |
+
+⇒ 升级即生效，**回评时必须纠正「请重新登录」这一条**（否则用户白重登一遍）。
+派生值本身是账号的伪匿名标识，故不入库、只在探针输出里看。
+
+## HTTP 403 JSON `access_rejected [U002]` 与流内 `4011` 的区分（issue #292，2026-12-24）
+
+**与上文「`4011` 为什么不改分类与冷却（Gitee IL25VS 建议 3）」不冲突**：那一条针对的是
+**HTTP 200 SSE 流内 `event:error` `code=4011`、文案 `We're sorry, your requests have exceeded the rate limit...`**，
+该形态继续保留 `soft-rate`、60 秒冷却、换号与 `TRAE_STREAM_ERROR_KINDS` 原样，本改动**一行未动**。
+
+2026-12-24 起（本机实测自 2026-12-23T17:53:23Z 起 100% 复现）出现另一种完全不同的返回形态：
+
+- **状态码**：`HTTP 403`（不是 200），`Content-Type: application/json`（**不是** SSE 事件流）；
+- **响应体**（48 字节，完整原文）：`{"code":4011,"message":"access_rejected [U002]"}`（无空格紧凑 JSON，网关/WAF 直接拒绝，请求未进入模型调度）；
+- **范围**：官方 master（`a1c2ba35`）在 3 个账号（1 个 Lite 会员、2 个免费未充值）× 3 个模型（`deepseek-v4.1-flash-1214`、`kimi-k3.2-flash`、`minimax-m4`）× 全部 `function` 通道、`X-Device-Id` 已是 15 位纯数字、`X-Uid` 已携带、`DSH_TRAE_ROTATE_MACHINE_ID=1` 开关下**全部 HTTP 403 `access_rejected [U002]`**（`repro` 矩阵 12 组头部变体 + 9 组账号×模型 = 21/21 全 403，耗时 50~176ms）。
+
+### 为什么老链路会放大请求并给出错误提示
+
+`llm_utils_chat` 收到 HTTP 403 后，master 旧链路依次发生：
+
+1. `stream()` 的「401/403 先 refresh 再重发一次」分支在**分类之前**执行（该分支不读 body），导致 403 也触发一次 `refresh()` 并重发一次；
+2. 进入换号循环后，`classifyTraeError` 靠子串 `'4011'` 命中 `soft-rate`，写 **60 秒模型级 `modelRateLimits` 冷却**，并 `rotate()` 换下一个账号；
+3. 单账号最多打 `1（首轮）+ 1（403 refresh 后重发）+ 1（rotate 内）` 次，`TRAE_MAX_ROTATE = 3` 下一个请求最多打出 **4 次** 403（3 账号池实际发出 `acc1 → acc1(refresh) → acc2 → acc3` 共 4 次），全部失败后在循环尾部抛出 `所有账号均不可用`；
+4. 抛错走 `httpErrorCode(403)` → **`AUTH`**，宿主 UI 的 `failureMessage` 会把整条 message 替换成通用「API 密钥无效 / 请登录」，网关侧 `type` 也落成 `authentication_error` —— 用户看到「限流 / 密钥失效」，被误导去重登，但重登完全无效。
+
+### 本仓库采取的修法（PR1：错误分类 + 快速失败）
+
+- **判据收窄到可证伪的形态**（`isTraeEndpointRejection`）：必须同时满足 `status === 403`、body 是合法 JSON 对象、且 `message` / `msg` / `error.message` **任一非空字符串字段**包含 `access_rejected`（大小写不敏感）。
+  - 逐字段检查而不是「取第一个字符串」：`{"message":"","msg":"access_rejected [U002]"}` 也识别（空 `message` 不能挡掉 `msg`），`{"error":{"message":"…"}}` 嵌套形态也识别；`errorDetail` 同步读嵌套 `error.message`，最终文案不会只剩 `code=4011`。
+  - 裸 `{"code":4011}` 不含 `access_rejected` → 仍判 `soft-rate`（不误伤）；
+  - HTTP 200 流内 `event:error` 4011 `exceeded the rate limit` → 走 `classifyTraeStreamCode`，完全不经本判据；
+  - 普通 HTTP 403 HTML/WAF 拦截页、`invalid token` → 不是 JSON 或不含 `access_rejected` → 维持原分类；
+  - HTTP 429 + 同文案 → `status !== 403` 不命中，仍走 429 `soft-rate`（它是真限流）；HTTP 401 / 500 + 同文案同样不命中（`isTraeEndpointRejection(401|500, …) === false`：401 仍走 refresh 路径，500 按 `server` 分类）。
+- **四类动作全部对齐**（有池 / 无池一致）：
+  1. **不刷新 token**：在 `stream()` 401/403 refresh 分支**先预读 body 判据**，命中即抛。未命中时该响应**不会**再被消费：紧随其后的 `refresh()` + `resolveCredential()` 成功时用 `send()` 的新响应覆盖 `response`；refresh 后凭据为空时只用原 `response.status` 构造 AUTH 错误（状态码仍是原始 401/403）。因此**不重装 `Response`**（旧实现的重装是死代码，已删）。
+  2. **不轮换账号**：`shouldRotateTraeAccount('access-rejected') === false`，并在 `!response.ok` 分支的最前面（进入池换号判断之前）直接抛专用错误，保证有池/无池行为完全一致。
+  3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
+  4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
+     - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本」。
+     - **网关出口实情**：`failureToOpenAiError` 保留 `status: 422`，但 `type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST`；`normalizeUpstreamFailure` 因 `looksLikeMissingModel` 为 false 原样透传。用例直接断言 `gw.status` / `gw.body.error.type` / `gw.body.error.code` 与 `norm.type`。
+
+### 测试与反向验证
+
+- 行为级测试 `tests/unit/trae-access-rejected.spec.ts`（19 例）：分类矩阵（含 401/429/500 边界、`msg` / `error.message` / 空 `message` 兜底）、有池/无池首响应即拒绝、P1（401→refresh→403）与 P2（429→rotate→403）的循环内守卫、401+access_rejected 仍 refresh 的边界、msg/error.message 经 adapter 的最终文案、P9（refresh 后凭据为空时 status 仍 401）、真 401 与 429 与裸 4011 与流内 4011 对照组，以及宿主 `classifyRateLimitFailure` / `looksLikeMissingModel` / 网关 `failureToOpenAiError` / `normalizeUpstreamFailure` 的交叉守卫。另有 `tests/unit/trae-errors.spec.ts` 23 例（含 `access-rejected` 在四个分类谓词与冷却表上的断言）。
+- **双审变异复核（2026-12-24，每次只改一处、跑 `trae-access-rejected.spec.ts` + `trae-errors.spec.ts`，跑完按原文恢复）**：
+
+| 编号 | 植入的缺陷 | 结果 |
+|---|---|---|
+| M3 | 删掉循环内 `kind === 'access-rejected' \|\| …` 的提前抛错（落回 `AUTH`） | **红**：P1/P2 报 `expected 'AUTH' to be 'INVALID_REQUEST'`（2 failed / 40 passed） |
+| M8 | 文案删「刷新或重新登录不会恢复」并塞入字面 `AUTH` | **红**：有池/无池两条主用例（2 failed / 40 passed） |
+| M17 | `isTraeEndpointRejection` 额外放行 401 | **红**：分类矩阵 + 「401+access_rejected 仍 refresh」行为用例（2 failed / 40 passed） |
+| M18 | 删 `msg` / `error.message` 兜底（只认顶层 `message`） | **红**：兜底矩阵 + 三条 adapter 变体用例（4 failed / 38 passed） |
+| M16 等价 | 预读后重装 `Response` 丢 `status`（原死代码 M16/M19 的语义） | **红**：P9 `expected 200 to be 401`（1 failed / 41 passed） |
+
+- M16/M19 的原「重装 Response」经查是**死代码**（该响应在未命中端点拒绝后会随 refresh 重发被覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 AUTH 且 `failure.status` 仍是 401」。
+- 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
+- PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。**两个 PR 均已合入 master**（#293 → `c5f87062`，#294 → `1844c277`）：默认走新通道，`DSH_TRAE_CHAT_TRANSPORT=legacy` 可回退。
+
+## `create_agent_task` 默认对话通道与回退开关（2026-12-24，issue #292 PR2）
+
+- 旧 `llm_utils_chat` 明文端点遭上游返回 HTTP 403 JSON `{"code":4011,"message":"access_rejected [U002]"}` 端点级拒绝后，默认对话通道切至官方桌面客户端 `POST {agentHost}/api/agent/v3/create_agent_task`（AES-256-GCM 加密体 + 桌面 3.4.38 头）。完整协议细节与踩坑记录见专项笔记 [`docs/agent-notes/trae-agent-task.md`](./trae-agent-task.md)。
+- 设备号/机器指纹头通过展开 `traeSOLOHeaders(...)` 继承，不在 `src/trae-agent-task.ts` 或 `src/trae-agent-task-wire.ts` 中写出设备头字符串字面量（遵守出站点③守卫）。
+- 回退旧通道：环境变量 `DSH_TRAE_CHAT_TRANSPORT=legacy`（兼容 `llm_utils_chat`/`off`/`0`）或适配器选项 `chatTransport: "legacy"`。
+- **流内与断流错误边界**：预缓冲阶段收到带结构化数字 code（如 4011/1005/4008）的错误 → 透传为 SOLO `event: error` 走既有换号冷却；未产出任何可见内容的空回答/提前断流（无 code）→ 返回空 SSE 流交给 `consumeSse` 抛 `upstream returned no events`，复用 `stream()` 的同账号一次空响应重试；无 code 的非空错误 → 抛 `SERVER`；已产出后无 code 中断抛 `SERVER` 绝不重放。全程**绝不伪造 4011 写冷却**。
+- 工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE`（在 `toolNote` 之后，同步 `query`/`user_input.query`/`user_input.messages`/`render_context.variables` 四处），否则模型易同参重复调工具。
+

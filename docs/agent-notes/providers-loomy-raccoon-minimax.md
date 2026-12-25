@@ -129,7 +129,7 @@
    **IKL80H**，2026-10-15 修）。每日赠送额度按**自然日**重置，用滑动窗口会让
    23:50 烧光的账号被封到**次日 23:50** —— 用户原话「0 点后 loomy 能用（自己账号
    实测），但插件说模型未到重置时间，不给用」。时长判据抽在
-   `loomyCooldownResetAtMs`（`quota` = 当日 24:00、`rate` = 撞墙 +1h）。
+   `loomyCooldownResetAtMs`（`quota` = 当日 24:00、`rate` = 撞墙 **+5 分钟**）。
    ⚠️ `raccoon-adapter.ts` 的 `RACCOON_QUOTA_COOLDOWN_MS` 至今仍是 +24h ——
    **别照抄它**，也别为「跟 raccoon 保持一致」把这里改回去：两家的**失败分类表**
    必须逐格同构（有对拍用例），**冷却时长**自本条起**刻意分开**（各自取决于额度
@@ -411,27 +411,258 @@ bug** —— 用户已明确接受（「设置关闭思考实际思考了可以�
 **真实依据**：2026-09-26 对生产端点逐项实测 + 客户端 `app.asar` 逆向
 （工具 `scripts/raccoon-asar.mjs`）。
 
-### 1. 官方登录链路**不可复用**，微信扫码才是可行路径
+### 1. ⚠️⚠️ 登录链路：**扫码确认页已死**，浏览器授权才是活的那条（2026-11-17 改）
 
-官方桌面端（`build/electron/main/desktopLogin.js`）走
-「网页授权 → `office-raccoon://auth/callback?code=` →
-`POST /login_with_authorization_code`」。
+> ⚠️⚠️ **本节整条被推翻并重写**。旧结论（「官方链路不可复用，微信扫码才是
+> 可行路径」）**作废**：它成立的前提是「扫码链还活着」，而那个前提**已经不
+> 成立**了。旧文字保留在下面的「作废的旧结论」里，**别再照着它改代码**。
 
-⚠️ **本插件收不到那个自定义协议回调**（宿主侧 Node 进程），
-且 `/code/authorize` 页面的回调地址**写死在 Web bundle 里**
-（`hl()` 直接 `new URL("office-raccoon://auth/callback")`），改不成 localhost。
+#### 现在的实测事实（2026-11-17 三条，逐条有探针）
 
-**可行路径**：二维码的 `code` 由**客户端本地随机生成**
-（`CryptoJS.lib.WordArray.random(16)` → 32 位 hex），服务端只做轮询查询。
-⚠️ **实测任意自造 code 都被接受**并进入 `pending`：
+| 事实 | 证据 | 探针 |
+|---|---|---|
+| **扫码确认页 `/login/mp` 自 2026-11-04 起全 404**（含微信 UA），而**签发本身是成功的** | 2026-11-14/15 实测 + 2026-11-17 复验 | `pnpm test:e2e:raccoon-authorize` ① |
+| **`/authorize` 授权页活着**（HTTP 200，且**原样回显** `login_source`/`appname`/`desktop_callback`/`redirect`/`state`） | 同上 | 同上 ② |
+| **换码端点还在**：`POST /api/web/auth/v1/login_with_authorization_code` 对一枚瞎编的 code 回 **HTTP 400 `{code:200035}`**（= 官方常量 `AUTHORIZATION_CODE_NOT_FOUND`） | 同上 | 同上 ③ |
+
+⇒ **症状形态**：用户点「扫码」，签发成功、二维码画得出来，扫进去**只看到一个
+404 页**，而界面上零报错。⇒ 插件侧必须**让位**给浏览器授权。
+
+#### 官方客户端现在走的那条链（我们采纳的那条）
 
 ```
-POST /api/web/auth/v1/login_with_qrcode_code  {"qrcode_code":"1790405291292abcdef123456"}
-→ 200 {"code":0,"message":"success","data":{"status":"pending"}}
+系统浏览器打开  {gateway}/authorize?login_source=desktop&appname=…&desktop_callback=loopback
+                      &redirect=http://127.0.0.1:<port>/auth/callback&state=<64 hex>
+   ↓ 用户在**网页里**登录（手机号 / 微信扫码 —— 那是页面自己的另一张**活的**二维码）
+   ↓ 用户点「确认授权」⇒ 页面申请一枚**一次性** authorization_code
+   ↓ 页面把 code 投递回 redirect（desktop 形态下参数名是 **`code`**，不是 `authorization_code`）
+   ↓ 我们 POST /api/web/auth/v1/login_with_authorization_code { authorization_code }
+   ↓ 拿到 access_token（+ 网关配发的 refresh_token）⇒ 落进 DSH 凭据服务
 ```
 
-状态机：`pending` → `logging`（带 `expired_at`）→ `success`（带
-`access_token`/`refresh_token`）/ `canceled`。轮询间隔 **2000ms**。
+⚠️ **`office-raccoon://` 自定义协议那条**（旧结论说「回调地址写死在 Web
+bundle 里，改不成 localhost」）**已不成立**：现在的官方页面**认** loopback
+形态（`desktop_callback=loopback`），页面自己的解析器就要求那条 redirect 的
+形状（`^http://127\.0\.0\.1:[1-9][0-9]{3,4}/auth/callback$`）。
+
+#### 落地：`src/raccoon-authorize.ts`（新文件）
+
+- `buildRaccoonAuthorizeUrl`：按**官方页面自己的解析器规则**前置校验
+  （端口 1024..65535 **且**页面正则的 4~5 位、`state` 64 位小写 hex、
+  `appname` ≤ 100、参数名全在白名单 `{login_source, appname, state,
+  redirect, ide, org, lang, desktop_callback}` 内 —— **多一个键整条链接作废**）。
+  一个页面会拒收的 URL **不该**拿给用户（那是没有下一步的死路）。
+- `startRaccoonAuthorizeReceiver`：回环接收端，**七条规则**逐条重述官方接收端
+  （GET-only / `Host` 等于自己的 authority / 来源是回环 / 存在的 `Origin` 必须
+  等于网关 origin / 存在的 `Sec-Fetch-Dest` 必须是 `document` / 路径与查询键
+  严格受限 / `state` 常量时间比对）。**一次性**：有效回调被取走后回 409。
+- `exchangeRaccoonAuthorizationCode`：成功门是官方那道门（`access_token`
+  **且**（一枚**有效**的 IAM 令牌 **或** 一枚 refresh token））；差一点就是
+  **拒绝 + 具名原因**，**绝不**产出半截凭据。
+
+#### 四条不能凭直觉改的点
+
+1. ⚠️ **`iss` 是「裸 host + `/iam`」**（`xiaohuanxiong.com/iam`，**无 scheme**）。
+   `iss` 是**等值**比较 ⇒ 按带 scheme 的严格等值去比，会**误拒每一枚真令牌**。
+   官方客户端算的是 `new URL(LOGIN_URL).host + "/iam"`。
+2. ⚠️ **IAM 形态的判定只看 `iss` 的后缀**（`endsWith('/iam')`）—— 所以一枚
+   **带 scheme** 的 `iss` **仍然**算 IAM 形态（它过不了上面那条严格等值检查，
+   但那是**另一条**判据）。两条判据分工不同，别把它们写成同一条。
+3. ⚠️ **页面投递时用的参数名在 desktop 形态下是 `code`**（非 desktop 才是
+   `authorization_code`）—— 见页面 chunk 的
+   `r.searchParams.set(e.desktop ? "code" : "authorization_code", t)`。
+   接收端只认 `code` + `state`，认错名字 = **永远收不到回调**。
+4. ⚠️ **本地页服务器在登录落定的那一刻就关了**（既有契约：结果落定即关服务器）
+   ⇒ 页面那句「登录成功」是**尽力而为**的（页面 2 秒一轮，换码往往在两拍之间
+   就完成了）；**真正的成功信号来自 Jet Hub 那边的 `login.poll`**。页面的
+   轮询失败分支必须说「登录已完成或页面已关闭」，不能停在「等待中」。
+5. ⚠️ **上游形状是「单测锁不住」的**：单测只能锁「代码按某个形状写」，锁不住
+   「那个形状本身对不对」 ⇒ 三条上游事实各由**一条 e2e 探针**固定。
+6. ⚠️ **官方源码是权威**：`app.asar` 里的
+   `build/electron/main/client/account/webLoginLoopback.js`（接收端七条规则 +
+   `maxConnections = 8` / `headersTimeout = 5000` / `requestTimeout = 10000` /
+   `setTimeout(20000, socket => socket.destroy())`）、
+   `build/electron/main/account/desktopLogin.js`（换码成功门 + `200035`）、
+   `build/shared/client/iamToken.js`（两条令牌判据）—— 本仓的实现与它们
+   **逐条对齐**，改之前先读那三份。
+   ⚠️ **`iss` 已用真实凭据复验**（2026-11-17）：那枚真实 token 的
+   `iss = "xiaohuanxiong.com/iam"`、`sub` 非空、`exp` 未过期 ⇒ 严格等值**通过**。
+
+#### ⚠️⚠️ 回环接收端的**收尾**：必须在「结果落定」时关掉（真实安全缺陷，2026-11-17 修）
+
+授权码是**一次性凭据**，而一个**还开着**的回环接收端就是「凭据交换漏洞」——
+本机任何进程都能往那个端口投递一枚 code，把凭据换成**它自己的**账号。而
+`state` 是**公开**的（在 URL 里、也在授权页的上下文里）⇒ 挡不住。
+
+⚠️⚠️ **必须挂在「结果落定」上，而不是只挂在 `close()` 上**：
+流程可以从**三条不同的路**落定 —— 授权换码成功 / **短信登录成功** / 扫码成功
+—— 而 `close()` **全仓无人调用**（`jet-hub-rpc.ts` 不调它）。
+只挂在 `close()` 上 ⇒ 「授权等待中，用户改用短信登录成功」这条路**留着那个
+口子整整 5 分钟**（接收端自己的超时），实测还能在流程结束后**真的**再换
+一次码（`login_with_authorization_code` 实打实发出去一次）。
+
+⇒ 修法：`result` 落定的收尾里 `cancel()` 掉接收端，**与关本地页服务器同一处**
+（它们是两件独立的事：本地页承载扫码/短信，回环承载授权回调，**而后者才是
+凭据入口**）。
+
+⚠️ **判据必须行为级**（断言「那个端口还在不在」），**不是**源码文本断言
+（`cancel()` 出现在源码里，改个写法就假红）。
+
+#### ⚠️⚠️ 换码失败时**必须让流程落定**（真实 UX 死锁，2026-11-17 修）
+
+换码失败（授权码失效 200035 / 网络故障 / IAM 校验不通过）时若只写状态、
+**不** `settleErr` ⇒ `result` 永远悬挂 ⇒ `jet-hub-rpc.ts` 里的
+`raccoonStarted.result.then(...)` 永远不跑 ⇒ **占位账号条目永远留着**、
+前端 `login.poll` 一直转圈到它自己的 5 分钟上限，而页面那边**已经**显示了
+「授权码已失效」⇒ 两边的症状**不同形**（一个「卡住」一个「失败」），用户
+无从判断到底成没成。
+
+⚠️ 失败原因**只报原因词**（换码的报文可能回显那枚授权码）。
+
+#### ⚠️ 两条「够不着」的判据（如实登记，**别当成没写**）
+
+1. ⚠️ **回调 URL 总长上限取 4096 而不是官方的 8192**：Node 的
+   `maxHeaderSize: 8192`（含请求行与各头）在 URL 长到约 **8160** 时就回
+   **431**（实测 8150 → 200、8160 → 431）⇒ **任何长于 8192 的 URL 根本到不了
+   我们的处理器** ⇒ 写 8192 等于**一条永远走不到的死代码**（本仓反复记过
+   「判据够不着 ⇒ 等于没有」）。取 4096 ⇒ 它**真的**生效、**真的**能被单测
+   打到。
+2. ⚠️ **协议相对 URL（`//evil/…`）靠的是 `url.origin` 严格等值那一腿**，
+   **不要**再加一条 `raw.startsWith('//')` 的显式检查 —— 那是**同义判据**
+   （本仓记过的坑：一文件两套同义判据），而且它**测不出差别**（变异把它去掉，
+   origin 那腿照样拒 ⇒ 实测**无牙**）。
+
+
+#### ⚠️ 与「扫码链」的关系：不是替换，是**让位**
+
+- **扫码 Tab 与短信 Tab 都还在**（短信是可用兜底），但**默认 Tab 改成
+  「浏览器登录」** —— 默认停在扫码上 = 用户点开就看到一个**必然 404** 的二维码。
+- 扫码路径**一行未删**（上游哪天把 `/login/mp` 修回来，它就又能用了）。
+- 两条路**共用同一个本地登录页服务器**（`raccoon-login-page.ts`），浏览器授权
+  是**第三个 Tab**，另有三个端点：`/raccoon/authorize/{start,status,cancel}`。
+
+#### ⚠️ 单测里**绝不能真的开窗**
+
+`startRaccoonLoginFlow` 多了一个 `openAuthorizePage` 注入点，单测必须传
+`() => {}`。理由（与 officeace 那次同型）：那会在**用户桌面**上弹出真实浏览器
+窗口，而它会**真的**加载授权页并（若浏览器里已有会话）**真的**投递一个回调
+⇒ **消费掉接收端**，让用例测到的东西完全不是它想测的。
+
+#### 判据与证据
+
+- 单测：`tests/unit/raccoon-authorize.spec.ts`（**返工后 41 条**，回环接收端
+  **真起 socket**、每条拒绝真发 HTTP 请求）；`tests/unit/raccoon-login-page.spec.ts`
+  的「浏览器登录（官方那条链）的整条流程」段（本地页 + 回环 + 换码**串起来**，
+  **返工后该文件 45 条**）。
+- 变异：`node scripts/mutate-raccoon-authorize.mjs` —— 作者自述 **20/21 有牙**
+  （`a1849cf` 时点；前一版自述是 14/14）
+  （⚠️ 该脚本**不入库**：本仓的 `scripts/*` 是 gitignore 的本地工具目录，
+  惯例是「脚本本地留、结论入账」—— 与 `scripts/probe-raccoon-vision.mjs`
+  同款）。它会**先跑基线**（基线不绿就直接停），每个变异**自证注入成功**
+  （锚点未命中报 `PATCH-NOT-APPLIED`，**不**当成「无牙」），跑完**还原并复验**。
+- ⚠️⚠️ **但「14/14 有牙」这句在库里无法复核**（脚本不存在），而**独立复跑
+  后确实有假绿**：双审计各跑 28 / 44 条变异（有牙 16 / 27，其余是真绿、
+  红在超时上、或红因不是断言），Lead 又抽样 16 条 ⇒ 三处判据**对同批对象
+  是假绿**，已在本次返工修掉：
+  1. **默认 Tab 判据可被同名调用满足** —— 唯一判据是
+     `expect(html).toContain("selectTab('browser');")`，而**同一个字符串**在
+     上面那个点击处理器里也有一份（`tabBrowser.addEventListener(…)`）⇒ 把默认
+     调用改成 `selectTab('qr')`、甚至包进 `if (false)` 都**全绿**（用户点开看到
+     一个必然 404 的二维码而 CI 全绿）。已改成「取最后一次调用的实参 + 要求它
+     **独立成行**」。
+  2. **「宿主开浏览器」那一步零守卫** —— 删掉 `openAuthorizePage(url)` 调用行、
+     或把注入点默认值改成空函数，都全绿（用户点「浏览器登录」毫无反应）。
+     已补开窗 spy 断言（`opened.length === 1` 且就是那条 URL）。
+  3. **「缺 `Origin` / 缺 `Sec-Fetch-Dest` 必须被接受」零用例** —— 而官方页面
+     投递走的是**顶层导航**（`r.navigate(t)`），顶导**不发 `Origin`**：将来有人
+     按「安全加固」把 `typeof … === 'string' &&` 去掉，就会**测试全绿而生产
+     100% 收不到回调**。已补三条（都不带头 / 只带对 Origin / 只带对
+     Sec-Fetch-Dest，**每格新建接收端**，因为一次性回调会回 409）。
+  - 另修两处**行为**（不是判据）：换码成功门把 `=== ''` 改成 `.trim() === ''`
+    （`' '` 原先能穿过那道门、产出「空白凭据」），以及换码 POST **无条件**挂
+    `AbortSignal.timeout`（原先只在**没注入 fetcher** 时挂，而生产调用点恒传
+    fetcher ⇒ 生产路径**永远没有截止时间**、上游挂住要白等满 5 分钟）。
+  ⚠️ **唯一一条无牙的如实登记**：M17「网络异常那一支不落定」—— 那一支
+  **正常走不到**（`exchangeRaccoonAuthorizationCode` 自己把**所有**异常都
+  吃掉了、从不抛）⇒ 那不是判据没用，是**分支不可达**。它**仍然保留**
+  （万一换码那段将来加了新的抛出点，流程不能永远悬挂），代码里也写了注释
+  说明这一点。**不为它编恒真用例**（本仓纪律）。
+- 上游形状：`pnpm test:e2e:raccoon-authorize`（**不登录、不换码、零消耗**）。
+
+#### 官方页 bundle 逐字对账（2026-11-17 抓取，**这是本节最硬的一条证据**）
+
+上述「官方页面自己的解析器规则」不是照抄参考实现，而是从**线上 bundle 原文**
+读出来的：`GET /authorize` 的 HTML 里挑出 15 个 `.js`（15 抓 15 成），其中
+`_next/static/chunks/app/(identity)/authorize/page-a9a490b1d3d34d0c.js`
+（18 191 B）就是那个页面自己的解析器。逐字对账结果：
+
+| 我们的判据 | 官方原文 | 结论 |
+| --- | --- | --- |
+| 参数白名单（8 个名字） | `let k=["login_source","appname","state","redirect","ide","org","lang","desktop_callback"]` | **逐字相同、同序** |
+| `redirect` 正则 + 1024..65535 | `if(!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{3,4}\/auth\/callback$/.test(e)\|\|!/^[a-f0-9]{64}$/.test(t))return!1; … return Number(t.port)>=1024&&65535>=Number(t.port)` | **正则逐字相同**，且官方**自己也写两条判据**（正则允许 `1000..1023` 那类四位端口，是**范围判据**收窄的 ⇒ 别把其中一条当冗余删掉） |
+| desktop 形态回调参数名 | `r.searchParams.set(e.desktop?"code":"authorization_code",t)` | **`code`**（**逐字证实**） |
+| 投递方式 | `r.navigate(t)`（`new URL(…).navigate`） | **顶层导航** ⇒ **不发 `Origin`** ⇒ 接收端「存在才查」是**必需**，不是宽松 |
+| `appname` ≤ 100 | `a.length>100` | 一致 |
+| `desktop_callback=loopback` 的四条约束 | `if(e.has("desktop_callback")&&("loopback"!==i\|\|!r\|\|o\|\|!E(n,s)))return null` | loopback + desktop + **`ide` 为空** + `E(redirect,state)`，**逐条对上** |
+
+⚠️ 官方另有「**删掉**非白名单键」的净化路径（`for(let e of [...t.keys()]) k.includes(e)||t.delete(e)`），
+与「**多一个键整条作废**」的严格路径**并存**；我们只生成 5 个白名单键 ⇒ 两条都不触发。
+⚠️ 官方**签发**授权码走的是另一个端点（`POST /api/web/auth/v1/authorization_code`，
+body `{captcha_param}`，**需要登录态 + 滑块**）⇒ 我们用的是它的**配对的另一半**
+（`login_with_authorization_code`，**不需要登录态**）；两个端点是「签发 / 消费」关系，
+别把前者当成「我们该调的端点」。
+⚠️ `iss` 的形态（`'xiaohuanxiong.com/iam'`，**裸 host 无 scheme**）在这两个 chunk 里
+**零命中**；它是靠 `~/.dsh/.credentials.yaml` 里**两个真实账号**的 access_token
+payload 实测确证的（`iss === 'xiaohuanxiong.com/iam'`、`aud === ['xiaohuanxiong.com']`），
+而 `raccoonIamTokenIsValid(tok, 'https://xiaohuanxiong.com/iam')` 对同一枚真令牌
+**判 false** ⇒ 带 scheme 的严格等值会**误拒每一枚真令牌**。
+
+#### 本地登录页端点的来源闸门（2026-11-17 补）
+
+`/raccoon/authorize/{start,status,cancel}` 三个端点由**本地页服务器**承载
+（只绑 `127.0.0.1`、端口随机、只在该次登录期间存在）。单绑回环**不够**：
+**同源策略挡不住 DNS rebinding** —— 把 `evil.example` 解析到 `127.0.0.1` 之后，
+浏览器就把它当同源，攻击者页面能读到 `state`，然后顶层导航投递一个**他自己**的
+`authorization_code` ⇒ **攻击者账号的凭据就进了用户池**。已加两条闸门：
+
+- `Host` 必须**恰好**等于 `127.0.0.1:<监听端口>`（判据用 `request.socket.localPort`）；
+- `Sec-Fetch-Site` 存在时必须 ∈ `{same-origin, none}`（`none` 是用户在地址栏直接
+  打开 `loginUrl`，必须放行，否则第一条链就断了）。
+
+两条都**只在信息可得时才判**：非浏览器客户端与测试替身都不带这些头，
+fail-closed 会把整条登录链锁死。已补三条用例（恶意 Host ⇒ 403 且正确 Host 仍
+200；`cross-site`/`same-site` ⇒ 403 而 `none`/`same-origin` ⇒ 200；**不带这些头
+⇒ 200**）。
+
+#### 已登记但**结构上不可达**的两处（别为它们编用例）
+
+1. `src/raccoon-login-page.ts` 里「拿到空 `authorizeUrl` ⇒ 落 failed + cancel」
+   那一支：`state` 与端口都在 `startRaccoonAuthorizeReceiver` 里**提前校验、非法
+   即抛错**，被上面的 `catch` 接走 ⇒ 永远不会带着空 URL 成功返回。（我曾写了一条
+   用例断言它，跑出来是 `Error: authorize: state 必须是 64 位小写 hex` ⇒ **红因是
+   我的假说错**，已删除并在此登记。）
+2. 接收端的「来源是回环」判据：本机**无法产生非回环来源**，结构上不可测。
+   实现用 `req.socket.remoteAddress`（**不看 `X-Forwarded-For`**）是正确的。
+
+⚠️ 另记一条**「IAM 形态凭据不可续期」**：官方那枚 IAM 令牌可以不配
+`refresh_token`，而我们的成功门**照收**（与既有 `credentialFromEnvelope` 一致，
+**不是**本次新引入）⇒ 落库的凭据 `refresh_token === ''` ⇒
+`isRaccoonRefreshable()` 为 false ⇒ 续期调度器**跳过**它；推理侧 401/403 时
+`refresh()` 会在**发任何网络请求之前**抛 `RefreshTokenExpiredError`（**诚实、不烧号**）
+⇒ **用户可见后果：这枚凭据到期后必须重新登录**。
+
+#### 作废的旧结论（保留供追溯，**别照着改代码**）
+
+> **旧 §1（已作废）**：官方桌面端走「网页授权 → `office-raccoon://auth/callback?code=`
+> → `POST /login_with_authorization_code`」；**本插件收不到那个自定义协议回调**，
+> 且 `/code/authorize` 页面的回调地址**写死在 Web bundle 里**，改不成 localhost
+> ⇒ 可行路径是「客户端本地随机生成 code + 服务端只做轮询查询」。
+>
+> **为什么作废**：① 那条链的**入口**现在也认 loopback 了（见上）；
+> ②「本地随机 code + 轮询」这条**服务端侧**也已经不接了（2026-11-14 起
+> 必须由 IAM 签发，见本节下一条）；③ 最要紧的是 **扫码确认页已死**，
+> 「可行路径」早已不可行。
+
 
 ### 2. 手机号必须 AES-128-CFB 加密；短信强制阿里云滑块
 
@@ -473,8 +704,9 @@ mode  = CFB, padding = NoPadding
 ⚠️ **`NaN` / 负数仍然不加后缀**（那才是真正「取不到」的情形）——
 不要把这两条合并成一条「1 倍或缺失都不显示」。
 
-⚠️ 同理适用于**兜底表**：`raccoon-product.ts` 里 `sn-kimi-k3` 的
-`name` 必须写 `'Kimi-K3 · x1'`，不能写 `'Kimi-K3'`
+⚠️ 同理适用于**兜底表**：`raccoon-product.ts` 里该模型的
+`name` 必须写 `'Kimi-K3.1-Pro · x1'`（2026-11-17 上游把 `sn-kimi-k3` 改名成
+`sn-kimi-k3-1-pro`；改名前是 `'Kimi-K3 · x1'`），不能只写 `'Kimi-K3.1-Pro'`
 （兜底表与 `raccoonDisplayName` 的输出形态必须一致，否则远端/回退两条路径
 显示不同）。
 
@@ -482,15 +714,59 @@ mode  = CFB, padding = NoPadding
 `tests/unit/raccoon-product.spec.ts` 的兜底表断言、
 `tests/e2e/raccoon-probe.e2e.spec.ts` 的远端实测断言。
 
-### 3. ⚠️ 每日 300 积分**没有端点**，不要实现签到按钮
+### 3. ⚠️⚠️ 每日 300 积分的触发器在**办公端**（2026-11-15 更正旧结论）
 
-实测「每日积分发放」是**服务端按日自动发放**的（账单
-`biz_type: 'daily_grant'`；该账号 13:30 注册、13:31 即到账）。
-**不存在可调用的签到接口**。
+> **旧结论（已作废）**：本节的标题原本是「每日 300 积分**没有端点**，不要实现
+> 签到按钮」，依据是「`/points/v1|v2` 下 `sign_in` / `check_in` / `daily` /
+> `claim` 全 404」。**那条 404 本身仍然成立**（本次逐个复验，仍是 Go mux 的
+> 纯文本 `404 page not found`）—— 结论下早了：触发器**不在 points 前缀下**。
 
-故能力矩阵是 `{ balance: true, onboardingTasks: true }`，
-**不登记 `dailyCheckin`** —— 登记了会让「一键签到」按钮每次点击都必然失败
-（与 CodeArts 早期「对不支持的 provider 无条件发请求」同类）。
+真正的触发器是**办公端**的只读 GET：
+
+```
+GET /api/web/office/v3/setting_info
+  Authorization: Bearer <access_token>
+  X-Client-Platform: desktop-windows
+  X-Client-Version: v1.0.35
+  X-Raccoon-Language: zh
+```
+
+它的本职是「拉办公端设置」（空间用量、每日提问次数…），但服务端在处理它时
+**顺带结算当日每日积分**。
+
+#### 实测取证（2026-11-16 00:14 UTC+8，刚跨日的第一次调用）
+
+| 账号 | `available_points` 前 → 后 | `daily_points` 前 → 后 | popups |
+|---|---|---|---|
+| RaccoonEmma | 7676 → **7976** | 1730 → 2030 | `{source:'daily', points:300, expire_at:'2026-11-22T23:59:59+08:00'}` |
+| RaccoonJames | 7054 → **7354** | 1800 → 2100 | 同上 |
+| RaccoonWilliam | 5565 → **5865** | 1209 → 1509 | 同上 |
+
+- 三个账号**全部 +300**，且 `daily_points` 同步 +300（不只是总数）；
+- 紧接着**再调一次** ⇒ `popups: []` + 余额不变 ⇒ **按天幂等**，重复调用不会多发；
+- 账单（`/points/v2/bills?type=income`）在触发后**立刻**就能看到当天那笔
+  `daily_grant`（本次三个账号都是），但**不要依赖它**——官方文档写了
+  「积分记录同步可能存在一定延迟」，故成功判据以**余额前后差**为准（见下）。
+
+#### 能力矩阵与实现
+
+现在是 `{ balance: true, dailyCheckin: true, onboardingTasks: true }`：
+
+| 能力 | 含义 | 实现 |
+|---|---|---|
+| `balance` | `GET /points/v1/balance` | `fetchRaccoonCreditBalance` |
+| `dailyCheckin` | **每天一次**的每日积分结算 | `claimRaccoonDailyCheckin` → `GET /office/v3/setting_info` |
+| `onboardingTasks` | **每号一次**的桌面端登录奖励 | `claimRaccoonLoginReward` |
+
+⚠️ **成功判据必须是「余额前后差」**，不能只看触发请求 200：
+`before → 触发 → after`，差额 > 0 才是 `claimed`；差额为 0 才回落到账单判据
+区分「今天早些时候已到账」与「确实没发」。触发请求 200 只证明请求到了，
+**不等于发了积分**（本项目在别的渠道踩过这个假成功）。
+
+⚠️ **`precheckStatus` 必须是 `false`**：raccoon **没有**与 `CheckinStatus`
+同构的状态端点（状态判据在余额差 / 账单里），而骨架的默认值是 `true` ⇒
+不传 false 时会拿 **buddy 式**的 `fetchCheckinStatus` 去打 Raccoon 端点，
+那是一次**必然失败的真实上游请求**（与 loomy 同型，本仓已记录过一次）。
 
 ⚠️ 同时**不要**把 `login/points/grant` 当作每日签到：它是**幂等一次性**的
 （已领过返回 `granted:false`，账单里能看到上一次记录），
@@ -501,13 +777,35 @@ mode  = CFB, padding = NoPadding
 | 来源 | 金额 | 触发 |
 |---|---|---|
 | 新人注册礼包 | 3000 | 注册时服务端自动发放（`biz_type: reward_grant`） |
-| **桌面端登录奖励** | 3000 | `POST /api/web/desktop/v1/login/points/grant` |
-| 每日积分发放 | 300 | **服务端按日自动发放** |
+| **桌面端登录奖励** | 3000 | `POST /api/web/desktop/v1/login/points/grant`（每号一次） |
+| 每日积分发放 | 300/日 | **`GET /api/web/office/v3/setting_info`**（按天幂等结算） |
+
+#### ⚠️⚠️ 「登录奖励是否已领」必须走 v2 + `type=income`
+
+旧实现查的是 `GET /points/v1/bills?paging.limit=50&paging.offset=0`。
+2026-11-15 用 3 个真实账号实测该窗口：
+
+```
+GET /points/v1/bills?paging.limit=50&paging.offset=0
+  → 50 条，biz_type ∈ {daily_grant, desktop}，reward_grant **0 条**
+GET /points/v2/bills?paging.limit=100&type=income
+  → 21 条，reward_grant 4 条（桌面端登录奖励 3000 + 移动端登录奖励 3000 +
+    新人注册礼包 3000 + 使用体验补偿积分 1500）
+```
+
+v1 那个接口按时间倒序返回**全部**记录（对话消耗 `desktop` 也在里面），
+正常使用的账号几十条消耗就把发放记录挤出了窗口 ⇒ 明明领过的账号永远显示
+「未领取」，点下去又永远 `granted:false`。
+
+⇒ 现在只走 `GET /api/web/points/v2/bills?paging.limit=100&type=income`
+（`type` 合法值实测 `all` / `income` / `expense`，其余返回 400）。
 
 ⚠️ 判定「登录奖励是否已领」**不能只按 `biz_type === 'reward_grant'`**
 （注册礼包也是它），必须同时匹配 `event_name === '桌面端登录奖励'`。
-服务端**没有单独的奖励状态端点**，只能查 `GET /points/v1/bills` 明细
-（`fetchRaccoonOnboardingStatus`）。
+服务端**没有单独的奖励状态端点**，只能查账单明细（`fetchRaccoonOnboardingStatus`）。
+
+⚠️ 反过来，**每日签到**的账单判据只用 `biz_type === 'daily_grant'`，
+**不看 `event_name`**（那是展示文案，上游随时可能改字）。
 
 ### 4. 零客户端依赖（硬约束，有测试守住）
 
@@ -670,6 +968,10 @@ mode  = CFB, padding = NoPadding
 | `sn-sensenova-6-8-flash` | ✅ | ✅ 2/2 |
 | `sn-sensenova-6-8-flash-lite` | ✅ | ✅ 1/1 |
 | `sn-kimi-k3` | ✅ | ✅ 1/1 |
+
+> ⚠️ 上表是 **2026-10-21 的实测记录**（按当时的 id）。之后上游滚过两次版本：
+> `sn-deepseek-v4-1-flash` → `-1017`、`sn-kimi-k3` → `sn-kimi-k3-1-pro`（2026-11-17）——
+> **新 id 没有重新做过带图实测**，靠的是「默认支持识图」策略（见下）。
 | `sn-glm-5-3` | ✅ | ⚠️ **1/3**（provider 侧节点不一致，见下） |
 
 ⇒ **6 个兜底可见模型全部能读图**（2026-10-21 远端新增的
@@ -726,12 +1028,185 @@ fallback 组（`raccoon-4eb26a` / `raccoon-0c119c` / `raccoon-ecc5fd`），
 ⚠️ 已做**反向验证**：短路「基础 id 命中黑名单」那两行 → 2 条变红；把默认
 `return true` 改成 `false` → 7 条变红。
 
+### ⚠️ 目录漂移：兜底表与 e2e 断言必须**有牙**（2026-11-17）
+
+**症状**：`pnpm test:e2e:raccoon` 红在 `visible 模型数量: expected 7 to be 6`
+—— 上游已加/删模型，而断言还写着旧的 6 条。更糟的是失败信息只说「7≠6」，
+**不点名**是哪个漂了，得自己再跑一遍探针才知道。
+
+**当期实测（`GET /api/web/llm/v2/model_catalog`，10 个 chat 条目 / 7 个 visible）**：
+上游新增 `sn-qwen4-max`（`ability_level 0`（**实测值**；2026-11-17 首版笔误写成 3，审计核对远端 payload 更正）、`context_window 1_000_000`、
+`max_tokens 100_000`（网关硬限 65_536，见 IKS1L5）、`tags` 含 `vision/reasoning`），
+并把 `sn-deepseek-v4-1-flash` **换成了同族版本 `sn-deepseek-v4-1-flash-1017`**
+（旧基础 id 已不在目录里 —— 与本文 §11 记的 2026-10-21「远端上架 `-1017`」是
+同一种滚版本形态，只是这次旧 id 被**下架**了）。
+⇒ 兜底表补一条、改一条 id/展示名（展示名跟着远端 `description` 带上 `-1017`，
+与客户端一致）。⚠️ 请求 id **必须**用完整版（剥版本号会 404，
+见 `RACCOON_MODEL_VERSION_SUFFIX`；`raccoonSupportsImageWith` 才剥）。
+
+**⚠️⚠️ 同一天内又滚了一次（这就是本节判据存在的理由）**：本次会话里 19:4x
+还看到 `sn-kimi-k3`，21:4x 再打同一个端点，它已经变成 **`sn-kimi-k3-1-pro`**
+（`Kimi-K3.1-Pro`，仍 1 倍），旧 id 同样**不在**目录里 —— **漂移间隔约 1.5 小时**。
+⇒ 兜底表跟着改成 `sn-kimi-k3-1-pro` / `Kimi-K3.1-Pro · x1`。
+据此可以断定：**这张表天然是易腐的**，「一次对齐」不值钱，值钱的是**漂移当天就会红**
+（判据 2）。⚠️ 也**不要**因为「上游换 id」就推断「旧 id 还能用」：目录里没有的 id
+按 `normalizeRemoteModel` 之外无任何兜底，离线/请求期会 404；旧 id 的兼容只到
+`resolveModel` 优雅降级（保守 `['text']`）为止。
+
+**⚠️⚠️ 顺带抓到表里一条「已经腐坏」的旧条目**：`sn-glm-5-3-flash` 表里写
+`GLM-5-3-Flash · x0.2→x0.1`，而远端当天已是 `billing_multiplier =
+billing_effective_multiplier = 0.2`（那条活动**已结束**）。这不只是显示过期：
+`priceFactorFromName`（`aggregate-core.ts`）**取箭头右侧**，聚合路由会把一个
+实际 0.2 倍的模型当 0.1 倍来挑（「同档倍率升序」挑便宜就挑错了）⇒ 已改为基线
+`x0.2`。**未改但已登记**：两个 `sn-sensenova-*` 的 `· 免费` 同样是「限免」
+活动（`billing_status_note = 限免到 11月30日`、`billing_discounts` 带 `end_at`）——
+今天它**真**是 0 倍，现在改成 `x0.5` 反而当天就不准，且会连带改聚合价格因子
+⇒ **2026-11-30 到期后必须回来重测并清掉 `免费`**（这是本表唯一的已知过期风险）。
+
+**⚠️⚠️ 两条判据（这是本节的重点，别再退回去）**：
+
+1. **兜底表不得烘焙「会过期」的活动价**。`sn-qwen4-max` 当期是
+   `billing_status=discount`（0.75 → 0.5，活动至 2026-11-22）。把
+   `x0.75→x0.5` 写进编译期兜底表，活动结束/换档后会长期显示一个
+   **不存在的折扣** —— 正是 qoder 那条「静态兜底表必然腐坏」的形状。
+   故兜底表只写**基线** `x0.75`，折后价由远端目录在 `toCatalogEntry` 现算。
+   单测 `兜底表一律只写基线倍率` 锁死这条（断言**全表** `name` 不含 `→`）。
+2. **e2e 判据用「双差集 + 表==远端」，不用数量/`>=`**。`EXPECTED_VISIBLE_IDS`
+   是基线快照（**顺序也照抄远端**），`missing`（基线里已下架/换 id）与
+   `extra`（上游新上架）**各点名报出**，再断言
+   `RACCOON.fallbackModels` 的 id 与之**逐字同序**。放宽成 `toBeGreaterThan`
+   或 `>= 兜底表条数` 会让漂移重新静默 —— 这次漂移就是这么静默过去的。
+   ⚠️ 带活动的模型（`sn-qwen4-max` / `-1017` / `glm-5-3-flash` / `sensenova`）
+   的 `name` 用正则 `^X · x基线(→x…)?$`（`sensenova` 再加 `免费` 一支）：
+   活动期间与活动结束两种形态都吃得下，而**基线倍率写错照样红**。
+   ⚠️ 名字层只能这么测 —— **静态表 vs 时间相关事实**的漂移本质上只能靠
+   重新测量发现（单测写的是同一个过期常量，永远对）。
+3. **三条「取值域」守卫**（差集管的是「哪几条」，这三条管的是「字段还对不对」，
+   任一失真都是**静默**的）：
+   - `name === model_name`：请求 id 取自 `entry.name`（`normalizeRemoteModel`）；
+     上游若把真模型名放 `model_name`、`name` 变展示名，我们会用错 id 发请求
+     （全 404 且只在会话期暴露）。今天 10/10 两条字段逐字相同 ⇒ 断言「不许分叉」。
+   - `billing_effective_multiplier` 必须是 `number`：该字段非 number 时代码走
+     `NaN` ⇒ 展示名**静默丢** `· x…` 后缀（用户看到「没有计费信息」，而这是
+     当年报障过的形态）。
+   - id 不重复：`parseRaccoonModelCatalog` **不去重**，而差集判据对重复**完全无感**
+     （`missing`/`extra` 都空）⇒ 选择器会出两行同一模型。
+
+**† 变异验证**：从 `EXPECTED_VISIBLE_IDS` 删掉 `sn-qwen4-max` ⇒
+该用例变红且报文为 `{ missing: [], extra: ['sn-qwen4-max', …] }`（有牙）。
+
+**‡ 顺手记下的一处名不副实**（本次未改）：`tests/unit/raccoon-auth.spec.ts`
+的「promotions 只由 `billing_discounts` 决定（不猜）」用例，断言体实际只测了
+`billing_status_note`，与用例名不符 —— 做活动徽标（issue #101 第二腿）时
+应当补成真断言，别让它继续挂着这个名字。
+
+### ⚠️⚠️ 活动徽标腿：chip 与时间判据（2026-11-18，issue #101 的第五家）
+
+**背景**：三家（buddy / qoder / trae / lobsterai）都已接活动徽标，而 raccoon
+`git grep promos` 在 `raccoon-adapter.ts` / `raccoon-auth.ts` **零命中** ——
+上游明明一直在下发计费活动字段，我们**读丢了**。本次接上：`billing_status` 决定
+chip、「`billing_discounts[]`」决定有效期，悬停腿走 `promotionCandidates()`。
+
+**上游实测**（`GET /api/web/llm/v2/model_catalog`，2026-11-17 21:4x，10 个 chat 条目）：
+
+| 字段 | 形态 |
+|---|---|
+| `billing_status` | 白名单 `normal` / `discount` / `limited_free`（**唯一**决定画不画 chip） |
+| `billing_multiplier` | 原价倍率（`0.75` / `0.5` / `0.2` / `1`） |
+| `billing_effective_multiplier` | **当前生效**倍率（折扣价只认它；`0` = 限免） |
+| `billing_status_note` | 整句说明（「限时折扣至11月22日」/「限免到11月30日」） |
+| `billing_discounts` | **10/10 条目都有该键**，多数是 `[]`；活动中的形如 `[{name, multiplier, active, start_at, end_at}]` |
+| `points_multiplier` | **全部缺失** ⇒ 读它是一条死分支（别再补） |
+
+日期是 **ISO-8601 UTC 带 `Z`**（`2026-11-22T15:59:59Z` = CN 时间 11-22 23:59:59）；
+`daily_start` / `daily_end` 在这次探测里**没出现**，但客户端解析器会读它 ⇒ 已按「声明了就得能读」处理。
+
+**⚠️⚠️ 最容易踩的一格：`billing_discounts[].multiplier` 是「折扣比」，不是折后价。**
+Qwen4-Max 实测 `billing_multiplier 0.75` + `multiplier 0.67` ⇒ 折后 `0.5`（0.75×0.67≈0.5）。
+拿它当折后价会画成「当前 0.67 倍」，而**客户端也从不显示这个字段**（它只用来校验条目非空）。
+
+**判据逐字来自官方客户端**（`C:\Program Files\raccoon-ai\resources\app.asar`，2026-11-11 版）：
+
+- 解析层 `build/electron/main/client/models/hostedModelPresentation.js`：条目只保留
+  「`name` 非空 **且** `multiplier` 是有限数」的；`text()` = trim 后空串视同缺失。
+- 行内 chip（`out/_next/static/chunks/app/layout-8098b7d063162e43.js` 的 `aM`）：
+  `limited_free` ⇒ 只画「限免中」**不画倍率**；`discount` ⇒ 画「限时折扣」且
+  `title = billing_status_note`；`normal` ⇒ 不画 chip。
+- 悬停明细（同文件的 `az`）：摘要 = `originalLimitedFree` / `originalPrefix` +
+  （有 effective ⇒ `currentRate`；没有 ⇒ **上游 note**，再没有才是「限时折扣」）；
+  再逐条 discount：`dailyStart && dailyEnd` **优先**画「每日 s–e」，否则
+  `active === true && endAt` 画「活动至 …」。
+- i18n（chunk `67406`）：`freeOffer 限免中 / Free for now`、`limitedDiscount 限时折扣 / Limited-time discount`、
+  `originalLimitedFree 原 {{original}} 倍，当前限免`、`originalPrefix 原 {{original}} 倍，`、
+  `currentRate 当前 {{effective}} 倍`。倍率格式 `aL = String(Number(x.toFixed(2)))`。
+  ⇒ 我们**没有编任何一句文案**，填充的只有上游自己的数字。
+
+**⚠️ 时间腿的两处刻意分叉（都不是漏做，改前先读这段）**：
+
+1. **`start_at`/`end_at` 读了但读不懂 ⇒ fail-closed（`dailyUnusable`）**：那是
+   「上游声明了结束时刻而算不出来」，继续挂徽标正是 issue #101 的事故形态。
+2. **`billing_discounts` 整个读不懂（非数组）⇒ 退回 `billing_status` 快照，chip 照画**：
+   `billing_status` 是上游自己对「此刻在打折」的表态，chip **不依赖** discounts 才成立；
+   读不懂只损失「哪一天结束」。这与 1 方向相反是有意的 —— 1 是「知道却算不出」，
+   这里是「本来就没告诉」，把后者判死等于**少报**真实活动。两种情况都会留一条 warn
+   （`billing_discounts is not an array` / `cannot be parsed`），且 warn 按消息**去重**
+  （挂在 `toCatalogEntry` 上，每次 `listModels` × 每条模型都跑）。
+
+**其他取舍**：
+
+- **不给颜色**：payload 里没有任何颜色字段（客户端画的是 Tailwind 类）⇒ `tone` 落
+   `neutral`，与 lobsterai 同一条纪律（不替上游发明 hex）。
+- **每条模型只画一枚**：多条 `billing_discounts` 时按「状态相符（限免⇒0 倍 / 折扣⇒0<m<1）、
+  优先 `active`」挑一条；实测每模型只有 1 条。
+- **兜底表不带活动**（编译期快照，红线「静态表必然腐坏」）⇒ 离线 `promotionCandidates()`
+  返回空，与 buddy 同形；在线路径的候选只在 `remoteModels` 里。
+- `plugin-src/client/model-label.js` **不需要按 provider 白名单**：它只看
+  「`promotion.candidates` 的返回表里有没有这个 provider」，实现了 `promotionCandidates()`
+  的家自动出现 ⇒ 接上本方法即得到悬停。
+
+**† 变异验证（8 条，7 条一次就红）**：chip 文案互换 / 倍率精度 2→4 位 /
+丢掉 `validUntil` / 不写 `snapshotActive` / 徽标改用 `Date.now()`（不走注入时钟）/
+候选表不过滤 normal / 多条 discount 不再优先 `active` ⇒ 全部 RED。
+**⚠️ 第 8 条第一次是 GREEN，但那是「变异没打中被测腿」不是无牙**：我废掉的是
+`declaredFrom` 那一支，而用例走的是 `declaredUntil`；换成打中 `declaredUntil` 后
+⇒ RED（2 failed）。这条要记在案：**绿了先怀疑锚点，不要直接登记「无牙」**。
+
+**⚠️⚠️ 审计补的三条静默缺口（同日，全部是「没有异常、没有红、没有日志」形态）**：
+
+1. **未知 `billing_status` 会静默吞掉整枚 chip**。`src/raccoon.ts` 的既有归一是
+   `rawStatus === 'discount' || 'limited_free' ? rawStatus : 'normal'`
+   —— 对展示名无害，但上游哪天加了第四种状态（`discount_trial` 之类），chip 就
+   **不画且全仓零日志**（与 qoder「黑名单 ⊃ 收缩目录」同族）。修法：原料表新增
+   `statusUnknown`（**原文**），构造函数见到它就播一条诊断；chip 仍然不画
+   （读不懂的东西不画）。⚠️ 白名单状态**不许**带这个键，否则变成「每模型一条噪声」。
+2. **`Date.parse` 对无时区时间串是「本地时区」语义** ⇒ 上游若把 `Z` 去掉，
+   `Date.parse` **照样成功**、只是整体**错 8 小时**（`'2026-11-22T23:59:59'` 在 UTC+8
+   机器上被读成 `15:59:59Z`）。那是「静默说错一天」，比不画更糟。修法：本家**不复用**
+   共享的 `instantMs`，改用 `raccoonInstantMs` —— 只放行带 `Z` 或 `±HH:MM` 的 ISO；
+   `date only`（`'2026-11-22'` = 当天 00:00Z）**同样拒绝**（差整整一天）。
+   ⚠️ 拒绝后走既有的 fail-closed + warn，报文里明写「必须有 timezone designator」。
+3. **多条 `active` 折扣取错条目会「少报」**：原实现取数组里第一条 active，若它已经
+   结束而另一条还在跑，chip 就被判成过期（chip 唯一的用途就是「此刻在打折」）。
+   修法：多条 active 时取 **`end_at` 最晚**的那条（读不懂 end_at 的排最后）。
+
+三条各自一条单测 + 变异（**M9** 未知状态不播诊断 / **M10** 放开时区判据回到
+`Date.parse` 宽松语义 / **M11** 多条 active 不再取最晚）⇒ 全部 RED，还原后复跑绿。
+
+未做/未采纳：
+
+- 客户端 chip 的 `title`（`billing_status_note`）在宿主徽标契约里**没有位置**
+  （只有 `text`+`tone`）⇒ 那句说明走悬停腿的 `hover.zh`，与 #110 的方案 A 同一条通路。
+- `sn-sensenova-*` 的**名字里**的「免费」来自兜底表（烘焙），chip 到期会自动消失，
+  但**名字不会** ⇒ 2026-11-30 之后仍须回来清（本文 §3「目录漂移」已登记同一笔债）。
+
 ### e2e 探针
+
 
 ```
 pnpm test:e2e:raccoon        # 只读：凭据/模型目录/倍率/积分余额/账单，零消耗
 pnpm test:e2e:raccoon-chat   # ⚠️ 发推理：标准 OpenAI SSE + reasoning_content 形态
 pnpm test:e2e:raccoon-tools  # ⚠️ 发推理：**tools 是否被接受**（第 9 条的正式判据）
+pnpm test:e2e:raccoon-authorize # 只读：**上游形状**（/login/mp 已死、/authorize 活着、换码 400/200035），零消耗
 ```
 
 ### ⚠️ 报错文案：`400` 与 `401` 的语义
@@ -747,13 +1222,19 @@ pnpm test:e2e:raccoon-tools  # ⚠️ 发推理：**tools 是否被接受**（�
 
 `classifyLoomyFailure`（`src/loomy-adapter.ts`）与 `classifyRaccoonFailure`
 （`src/raccoon-adapter.ts`）**逐格同构**：接口形态同族（额度错误没有专用 HTTP
-状态码，文案是主通道）、四个类别同义（`quota` / `rate` / `auth` / `other`）、
-`rate` 冷却同档（1h）。
+状态码，文案是主通道）、四个类别同义（`quota` / `rate` / `auth` / `other`）。
+**⚠️ 冷却时长自 2026-12-15（issue #249）起两家**全部**不再同档**：loomy
+`quota` = UTC+8 当日 24:00、`rate` = **撞墙 +5 分钟**；raccoon 仍是 +24h 兜底。
+**分类表仍必须逐格同构**（有对拍用例），**时长不属于分类判据** —— 它取决于各自的
+失败形态取证结论与额度结算周期（loomy 的 `rate` 还要考虑**恢复窗口不稳定**，
+故取保守上界而非「实测值」）。
 
-⚠️ **但 `quota` 的冷却时长自 2026-10-15 起刻意不再同档**（loomy `quota` =
-**UTC+8 当日 24:00**；raccoon 仍是 +24h 兜底）—— 见本节末「loomy 的 quota 冷却终点」。
-**分类表仍必须逐格同构**（有对拍用例），只有**时长**这一格分开了：时长取决于各自的
-额度结算周期，不属于分类判据。
+⚠️ loomy 的 `rate` 原为 1 小时（沿用 trae `soft-rate` 的档位），issue #249 推翻了它 ——
+但**被推翻的是「1h」这个量级，不是「恢复窗口是个固定值」**：报文带
+`metadata.provider_name`（讯飞侧推理**集群瞬时繁忙**，非账号级配额、非账号被罚），
+而报障者 2026-12-16 复测证明 **429 与请求频率没有稳定对应关系**（详见下文
+「恢复窗口不稳定」一节）⇒ 5 分钟取作**保守上界**。旧值让每次 429 白丢约 58 分钟
+可用性，并把短暂繁忙放大成 1 小时不可用。
 
 **真实缺陷（同型复发）**：raccoon 在 `7b524ff` 把判据收窄了两处，loomy **未同步**，
 于是同一报文在两个 provider 上被判成**不同类别**，危险方向恒定朝 loomy
@@ -849,6 +1330,127 @@ qoder / zcode / codearts 三家同口径。
 ⚠️ 已做**反向验证**：把 loomy 的顺序与 `insufficient` 判据改回修复前 →
 3 条变红（含对拍那条）；恢复后 44/44 绿。
 
+### ⚠️ loomy 的 `rate` 冷却：**5 分钟保守上界**（issue #249，2026-12-15），不是 1 小时
+
+`LOOMY_RATE_LIMIT_COOLDOWN_MS` 原为 `3_600_000`（沿用 trae `soft-rate` 的档位）。
+issue #249 推翻了它 —— 但**推翻的是「1h」这个量级，不是「恢复窗口是个固定值」**：
+
+| 事实 | 值 |
+|---|---|
+| 报文 | `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","param":null,"code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}` |
+| `metadata.provider_name` 的含义 | 讯飞侧推理**集群瞬时繁忙**，非账号级配额、非账号被罚 |
+
+#### ⚠️⚠️ 恢复窗口**不稳定**（2026-12-16 报障者复测，推翻了上一轮的「约 2 分钟」表述）
+
+同账号、同模型：
+
+| 节奏 | 结果 |
+|---|---|
+| 8 秒间隔，账号 B | `#1` **429**，`#2`~`#4` **200** ← 第 2 发（8 秒后）就恢复 |
+| 8 秒间隔，账号 A | 4 发全 **200** |
+| 15 秒 × 14（3.7 分钟） | 全 200（零 429） |
+| 3 秒 × 12（50 秒） | 全 200（零 429） |
+| **零间隔** × 8（1.2 秒内） | 全 200（零 429） |
+
+⇒ **429 与「请求频率」没有稳定对应关系**：零间隔 8 发一次不触发，而 8 秒间隔
+第 1 发就撞上。观测到的恢复历时**既有约 8 秒，也有约 2 分钟**（2026-12-15 那轮
+两轮独立复现）。
+
+⇒ 5 分钟取作**保守上界**（不是「实测恢复时间」）：比 1 小时少白丢约 58 分钟，
+上游若只是瞬时繁忙代价只有几分钟，若更持久多等几分钟也无害。
+**别按「窗口恒为 2 分钟」调参** —— 那是把一次观测当规律。
+冷却的作用是「**别再为已知会失败的号花上游请求**」，**不是**「等上游自愈」：
+何时放行由讯飞侧决定。
+
+**文案**（`loomyRateLimitHint`，只在 `status === 429` 时附加）：带上
+`error.metadata.provider_name` 与 `error.message`，并明写「属上游集群繁忙，
+非本账号额度问题」—— 用户看到 429 的第一反应是怀疑自己的账号，这句话是给他们的。
+
+⚠️ **解析必须逐层容错**（`parseLoomyUpstreamError`）：`error` 可能是对象/字符串/缺失、
+`metadata` 可能缺失、`provider_name` 可能是**嵌套对象**（`String(...)` 会产出
+`[object Object]` 写进用户文案，比没有更糟）⇒ 非字符串一律当「没拿到」，
+文案退化成「上游集群繁忙」那一小段，**绝不抛错**。
+
+**机制性副作用（已观察，未改）**：冷却时长同时决定 `loomyRateLimitHint` 文案里的
+分钟数（两者读同一个常量）⇒ 改时长会同时改文案，变 `3_600_000` 时 4 条用例变红
+（其中一条是「文案写 5 分钟」那条）。这是刻意的集中，避免「常量改了文案没改」。
+
+**守卫与变异实测**：
+
+| 变异 | 结果 |
+|---|---|
+| `LOOMY_RATE_LIMIT_COOLDOWN_MS` 退回 `3_600_000` | **5 红**（纯函数终点、5 分钟后重新选号 + 1h 反向对照、端到端写入值、无池路径文案） |
+| 恢复后 | **108/108 绿**（`loomy-adapter.spec.ts`） |
+
+### ⚠️⚠️ 上游**静默改写模型**：此前全仓零校验（issue #249 问题 2，2026-12-15）
+
+报障者取证（账号 A 目录只有 `spark-x2.6-low` / `spark-x2.6-4b`）：
+
+| 请求的 model | HTTP | 响应里的 `model` | points_consumed |
+|---|---|---|---|
+| `deepseek-v4.1-flash-1017` | **200** | **`spark-x2.6-low`** | 1 |
+| `qwen3.8-flash` | **200** | **`spark-x2.6-low`** | 1 |
+
+⚠️ 被改写成的是「**该账号目录里的第一个 chat 模型**」，不是某个固定 id ——
+账号 A 目录只有两个模型，两次都落到排第一的 `spark-x2.6-low`。别把
+`spark-x2.6-low` 当成规则常量。
+
+账号 B（目录 12 个模型）请求同样的模型 ⇒ 响应 `model` **原样**；积分流水确认
+**按降级后的模型扣分**。
+
+**本仓现状（本轮独立核实）**：全仓 `responseModel` / `actualModel` /
+`model !== options.model` **零命中**，唯一的响应校验是 loomy 的
+`rebuildAuthBusinessFailure`（只认认证业务码 `100002`，其余一律放行）。
+⇒ **没有任何 adapter 校验响应 model**，34 个渠道路由全都没做。
+
+**修法：只告警，不换号、不报错**（采纳报障者建议）。理由：换号会引入新语义
+（换谁？被改写大概率换号也绕不开），且与限流换号路径混在一起后失败归因更难推理。
+
+**主理人定案（2026-12-16）**：降级保持 **warn-only** —— 只 `ctx.logger.warn`，
+不换号、不改文案；若将来要让用户在本轮看到被降级，需新开 per-request 用户通知通道，
+本仓目前没有。本轮**不改任何行为**（不加 UI）。
+
+**判据挂在共享消费器的 `onFrame` 旁路**（`consumeOpenAiSse` 的既有扩展点，
+Cline 用同一个口子取网关路由元数据）—— 因为 loomy chat 恒 `stream: true`，而
+**每一帧都是标准 OpenAI chunk、带顶层 `model`**。两条**独立**依据：
+① 2026-09-26 侦察记录（`docs/superpowers/specs/2026-09-26-loomy-protocol-recon.md`
+的「✅ 实测流式响应」，首帧即 `"model":"spark-x"`）；
+② **报障者 2026-12-16 真机验证**：`loomyad.xunfei.cn` 流式响应的**首帧**即带顶层
+`model`（首帧 `keys = id,object,created,model,choices`）⇒ 挂 `onFrame` 的位置正确。
+
+三条边界：① 帧里没有 `model` / 不是非空字符串 ⇒ **静默跳过**（拿不到就不报，
+不为凑校验猜字段）；② **只告警一次**（每帧都带 `model`，不节流会刷爆日志）；
+③ 只读不改，不动流。
+
+**未动 token-ledger**：账本记的是**请求**模型，响应被改写后遥测会失真（积分按实际
+模型扣、账本按请求模型记）。本轮**刻意不改** —— 账本字段语义（是「用户要的」还是
+「实际计的」）需要单独定义，且改动面横跨记账与遥测两边。已在 issue 中登记为待办。
+
+**守卫与变异实测**：
+
+| 变异 | 结果 |
+|---|---|
+| 两处 `onFrame: guardModelRewrite` 删掉（= 不校验） | **2 红**（「不一致有 warning」、「多帧只告警一次」） |
+| 恢复后 | **108/108 绿** |
+
+### 选号按账号目录「优先」（issue #249 遗留 3）
+
+目录本就按账号逐个拉取（`src/index.ts` 的 loomy `fetchRemoteModels`），此前只取并集、
+逐账号结果被丢弃 ⇒ 选号不知道「谁的目录里有这个模型」。现新增
+`src/loomy-account-catalog.ts` 的 `LoomyAccountCatalogStore`（**内存**表，随每轮目录
+刷新整表替换）与 `preferLoomyAccountsByCatalog`；`fetchRemoteModels` 只记**成功拿到**
+的账号，拉取失败保持「未知」。
+
+选号（`LoomyBalanceSelector.select`）在既有余额分档排序**之后**叠加顶层分组：
+目录含所请求模型的账号在前、其余在后，**两组内保持原顺序**；目录不含的账号**仍兜底**
+（不是严格过滤）。目录无数据 / 覆盖不全 / 查询抛错 ⇒ 原排序（未知不等于不含）。
+锁定永久积分时只在**可用候选**之间应用该优先，避免只剩永久积分的命中号越过有今日
+额度的未命中号。`createCredentialResolver` 的 loomy 分支把 `modelId` 传给选择器。
+
+守卫：`tests/unit/loomy-account-catalog-priority.spec.ts`（4 条基本守卫 + 顶层维度 +
+锁永久 + modelId 接线；变异 M1 改成严格过滤 → 2 红、M2 去掉优先 → 2 红、M3 目录查询
+抛错 → 1 红，恢复后 11/11 绿）。
+
 ### ⚠️ 401 续期后必须**重新反查账号 id**（loomy 与 raccoon 同款，2026-10-06）
 
 `options.resolveCredential` 是**池优先**的（loomy 还叠加余额分档：
@@ -865,6 +1467,119 @@ raccoon 在 `51ded6a` 修了这处，**loomy 当时未同步**（同一次审计
 ⚠️ 已做**反向验证**：去掉 loomy 的反查块 → 对应用例变红；恢复后全绿。
 
 ---
+
+## ⚠️⚠️ Raccoon 扫码登录已迁到 IAM：本地随机 code 100% 失效（Gitee IKVA90，2026-11-14）
+
+### 症状
+
+用户点「扫码登录」→ 弹出页面 → 用手机扫 → **插件一直转圈、零报错**，直到 5 分钟超时。
+不是「拿不到 token 而报错」，是**连错误都没有**。
+
+### 根因：`qrcode_code` 不再由客户端生成
+
+旧实现（本仓到 `dd81abb` 为止）是 `generateQrCode() = randomBytes(16).toString('hex')`，
+依据是当时客户端里的 `CryptoJS.lib.WordArray.random(16)`。2026-11-14 官网改版后
+**服务端只认自己签发的 `qr-<uuidv7>`**，本地随机码在新端点上恒回 401。
+
+### 四格实测（决定性证据）
+
+| 端点 | IAM 签发的 `qr-…` | 我们的本地随机 code |
+|---|---|---|
+| 旧 `/api/web/auth/v1/login_with_qrcode_code` | `200 {"code":0,…,"status":"pending"}` | `200 {"code":0,…,"status":"pending"}` |
+| 新 `/api/iam/v1/auth/mp/qrcode/login` | `200 {"code":"OK",…,"status":"pending"}` | **`401 {"code":"AUTH_QRCODE_INVALID","message":"mini-program QR code invalid"}`** |
+
+⚠️ **旧端点是僵尸**：对**任意**字符串恒回 `pending`，不再推进任何状态。
+所以「继续打旧端点」不会报错，只会让「二维码早就失效」看起来像「一直在等」——
+这就是「零报错转圈」的来源。
+
+### 新协议（三个事实）
+
+1. **签发**：`POST /api/iam/v1/auth/mp/qrcode`（body `{}` 或 `{product_codes:[…]}`，
+   实测四种取值结果全同）⇒ `{qrcode_code: 'qr-…', scan_path: '/login/mp',
+   expires_in: 300, poll_interval: 2, status: 'pending'}`。
+   `expires_in` 与 `poll_interval` 的单位都是**秒**。
+2. **轮询**：`POST /api/iam/v1/auth/mp/qrcode/login`（body `{qrcode_code}`）。
+3. ⚠️⚠️ **信封是两套**：业务 API 是 `{code: 0}`（数字），IAM 是
+   `{code: 'OK', message, request_id, data}`（**字符串** + `request_id`）。
+   **必须分开解析**（`parseIamEnvelope` vs `parseEnvelope`）—— 合在一起写，
+   任何一方都会静默失效，而且失效方式是「一直 pending」。
+
+### 三个必须重签的终态（**两个码 + 两个状态码，缺一个就转圈到超时**）
+
+2026-11-15 真机复测补齐了 410 这条：
+
+| 上游形态 | 含义 | 我们的处理 |
+|---|---|---|
+| `401` + `AUTH_QRCODE_INVALID` | code 不是 IAM 签发的（乱码/伪造） | `expired` ⇒ 重签 |
+| `410` + `AUTH_QRCODE_EXPIRED` | 票曾经有效，但已过 `expires_in`（签真票等自然到期，`t+305s` 实测） | `expired` ⇒ 重签 |
+| 只有 `401`/`410`、`code` 缺失 | 网关换皮 | `expired` ⇒ 重签 |
+| **`5xx`（任意）** | 上游抖动 | **`pending`（绝不能判过期）** |
+
+⚠️⚠️ **反向对照必须有用例**：把精确的 `401/410` 写成 `httpStatus >= 400`，会让 5xx 被当成过期
+⇒ 上游抖一下就**无限重签**（对抗审计 S2 抓出的零守卫）。判据写死 401/410，不写范围。
+
+⚠️ `src/raccoon.ts` 曾经在这条上写错过：注释引用了正确的 `AUTH_QRCODE_EXPIRED`，
+**常量却写成 `AUTH_QRCODE_INVALID`** ⇒ 只认 401 的实现让「票真过期」被当成「继续等」，
+`IKVA90` 的主症状原样保留。两个码现在分别是两个常量。
+
+### 两个必须重签的终态
+
+- `canceled`（用户在手机上取消）
+- `expired`（`401 + AUTH_QRCODE_INVALID`，二维码过期/被消耗）
+
+⚠️ `expired` **不是服务端下发的状态值** —— 服务端只有
+`pending / logging / canceled / success`。它由我们在拿到 `AUTH_QRCODE_INVALID`
+时**合成**（官方前端同款映射：`"AUTH_QRCODE_EXPIRED"===e.code?"expired":"failed"`）。
+
+⚠️ **不能把 `AUTH_QRCODE_INVALID` 也降级成 `pending`**（那样最省事、也最像「网络抖动」）：
+降级 = 页面永远转圈 = 本 issue 的症状原样保留。
+
+### 待解阻塞：`/login/mp` 当前 404 ⇒ **已让位给浏览器授权**（2026-11-17）
+
+二维码落地页 `/login/mp` 在 **2026-11-14 与 2026-11-15 两次实测均全部 404**
+（带/不带 `code`、`appname`、`source=platform`、**微信 UA**、桌面 UA、`www.` 前缀、
+`/login/mp.html`、`/login/mp/index`、`/Login/mp` 都返回 `__next_error__`；
+`/login` 对照 200）。2026-11-15 那次是**逐 UA 复测**（微信 `MicroMessenger/8.0.49`
+与桌面 Chrome 140 各测两档 query），两者都是 `404 + __next_error__`。
+`scan_path` 名为 `/login/mp`，**疑似小程序页面路径被误用于 web 端**。
+
+⚠️ **2026-11-17 复验：仍然全 404**（探针
+`pnpm test:e2e:raccoon-authorize` ①，且已固化进那条探针）。
+
+⇒ **处置变了**：不再只是「常驻一句提示」，而是**让位**给官方客户端自己那条
+浏览器授权链（见本节 §1「现在的实测事实」）。二维码 Tab **保留**（上游哪天
+修回来就能用），但**默认 Tab 改成「浏览器登录」**。
+
+⚠️ 常驻提示的**文案也改了**：旧句是「扫完打不开页面？可直接改用下方「短信登录」」，
+新句是「扫完打不开页面？改用上方「浏览器登录」或下方「短信登录」」——
+因为**第一个**该指的路现在是浏览器授权（唯一还活着的那条），短信是第二个兜底。
+由 `tests/unit/raccoon-login-page.spec.ts` 的「二维码下方必须常驻」那条锁住。
+⚠️ **不要**把它写成「只在签发失败时提示」—— 那样等于对当前这个上游死链**零提示**。
+
+### 守卫清单（8 条变异全部有牙）
+
+| # | 变异 | 红在 |
+|---|---|---|
+| M1 | IAM 失效不再映射 `expired`（降级 `pending`） | `expected 'pending' to be 'expired'` |
+| M2 | 只认 `code` 不认 HTTP 401（网关换皮逃逸） | 同上 |
+| M3 | 登录页只重签 `canceled`（`expired` 不重签） | `expected 1 to be 2`（只签发一次） |
+| M4 | 签发票据打**业务 API** 前缀（不是 IAM） | `expected '…/api/web/aut…' to be '…/api/iam/v1/…'` |
+| M5 | 二维码 URL 丢掉 `source=platform` | `expected null to be 'platform'` |
+| M6 | 拿不到票据时渲染空框（不报原因） | `to contain '二维码获取失败'` |
+| M7 | `escapeHtmlText` 恒等（错误原因未转义） | `to contain '&lt;script&gt;'` |
+| M8 | 轮询间隔写死 2000（无视服务端 `poll_interval`） | `to contain 'var POLL_INTERVAL_MS = 5000;'` |
+
+### 两条过程教训
+
+1. **判据没打中，先怀疑判据**：M7/M8 首版**无牙** —— M7 的夹具错误消息里
+   没有 HTML 特殊字符（`escapeHtmlText` 恒等也全绿）；M8 的夹具
+   `poll_interval = 2` 恰好等于常量 `RACCOON_QR_POLL_INTERVAL_MS = 2000`，
+   于是「写死 2000」与「用服务端值」**逐字节相同**（本仓记过的恒真形态）。
+   修法是 **夹具故意用非默认值**（`poll_interval: 5`）+ 塞真的 `<script>`。
+2. **模板字符串里的反引号会提前终止字符串**：我在页面脚本的注释里写了
+   `` `poll_interval` ``，`tsc` 立刻报 `TS1005: ';' expected`。
+   这是本仓第 N 次踩（同 `jet-hub-styles.js` 的铁律）—— **HTML/CSS/JS 模板里的
+   注释一律不许出现反引号**。
 
 ## ⚠️ MiniMax Code（中国版 + 国际版）provider：不能凭直觉改的点
 
@@ -1315,14 +2030,74 @@ token 都返回 200，与国内站不同）⇒ **「模型目录能读到」不�
 
 ### 4. ⚠️ `timezone_id` 是 **query 参数**，且放错位置**也是 HTTP 200**
 
-签到端点：
+签到端点（2026-12-16 起**必须带官方客户端签名**，见 §4.1）：
 ```
-GET  /minimax-cloud/api/v1/signin/status?timezone_id=<IANA>
-POST /minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>   # body {}
+GET  /minimax-cloud/api/v1/signin/status?<官方设备参数…>&timezone_id=<IANA>
+POST /minimax-cloud/api/v1/signin/claim?<官方设备参数…>&timezone_id=<IANA>   # body {}
 ```
+⚠️ **query 顺序**：实现是**官方设备参数在前、`timezone_id` 在最后**（`yy` 对
+`pathname + search` 整体做摘要，顺序错一个字节签名就变）。本节初版写成
+`timezone_id` 在前，已按实现改正（2026-12-17 审计跟进）。
 ⚠️ 放到**请求头**会回 `1406010011 invalid timezone_id` —— 而且**那也是 HTTP 200**。
 故「HTTP 200 = 成功」在这里**不成立**，必须查业务码
 （`base_resp.status_code`，**不是** `code`）。
+
+### 4.1 ⚠️⚠️ 签到端点必须发官方客户端签名形态（2026-12-16 真机取证）
+
+**症状**：中国版两个账号的 `POST signin/claim` 返回 HTTP 200 + `claim_result: 1` +
+`points: 400` + 响应内 `panel` 今天 `status: 3`，但 `signin/status` 今天仍是
+`status: 2`（可领）、`credit/details` 不出现新积分包、余额不涨；再次请求仍返回
+`claim_result: 1` 且每次换一个新 `claim_id`。界面显示「领取成功 +400」但积分不到账。
+
+**根因**：`requestEnvelope()` 对签到端点只发 `Authorization: Bearer` 裸请求，
+没有官方 CLI 那套设备/版本参数与 `yy` / `x-timestamp` / `x-signature` 签名头。
+
+**修法**：`src/minimax-signin.ts` 的 `buildMinimaxSignedSigninRequest()` 逐字复刻
+官方 CLI `@minimax-ai/code@0.8.8` 的 `bQe()`：完整 query（`device_platform` /
+`biz_id` / `app_id` / `version_code` / `is_desktop` / `desktop_version=0.8.8` /
+`unix` / `timezone_offset` / `sys_language` / `lang` / `device_id` / `os_name` /
+`browser_name=mcode` / `user_id` / `client=mcode`，并保留 `timezone_id`）+
+`User-Agent: MiniMaxCode` + 三个签名头：
+
+```
+yy          = md5(encodeURIComponent(pathname + search) + "_" + "{}" + md5(String(nowMs)) + "ooui")
+x-timestamp = String(Math.floor(nowMs / 1000))
+x-signature = md5(String(Math.floor(nowMs / 1000)) + "I*7Cf%WZ#S&%1RlZJ&C2" + rawBody)
+```
+
+`requestEnvelope()` 只对 `signin/status` 与 `signin/claim` 走签名形态；`credit/details`
+等其余端点逐字保持原 Bearer 请求。国际站 `X-Forwarded-For` 照旧保留。
+
+**2026-12-17 审计跟进（已修）**：
+
+- **`user_id` 语义**：官方 `bQe()` 取的是 `userInfo.realUserID`，而非 `userID`。
+  `credential.user_id` 仍是同账号去重判据（`userID`，语义不动），新增
+  `credential.real_user_id`（`realUserID`）并**在签到时优先使用**；存量凭据
+  只有 `user_id` 时回退它（真机已证明服务端接受）。两者都缺失时**拒绝构造请求**
+  （fail-closed），`requestEnvelope` 返回可操作错误，绝不退回裸 Bearer 的「假成功」。
+  身份读取（`parseMinimaxUserIdentity`）、登录落盘（`persistLogin`）与启动自愈
+  （`repairAccountNicknames`）三处都同步写入 `real_user_id`。
+- **`signedSigninRequestFor` 不再 fail-open**：初版 `catch { return undefined }`
+  会静默退回裸 Bearer；现改为返回 `{ kind: 'error' }` 并由 `requestEnvelope` 判失败。
+- **`timezone_offset` 守卫 hermetic**：builder 新增可选 `timezoneOffsetSeconds`，
+  测试注入固定值（+28800）并独立断言，不再依赖运行机器 `TZ`。
+- **GET `Content-Type: application/json` 有断言**：`minimax-signin.spec.ts` 锁住
+  GET 也带该头（与官方 `bQe()` 一致）。
+- **docs query 顺序已改正**：官方设备参数在前、`timezone_id` 在最后。
+- 真机复核（2026-12-17，两账号当天均已领）：`realUserID` / `userID` / 空串三种
+  `user_id` 的签名 GET 都返回 `code=0`、今日 `status=3`；`userID` 形态 POST 返回
+  `claim_result=2`（幂等），说明服务端当前不校验该字段的具体取值，但官方形态仍是首选。
+
+**真机对照（2026-12-16）**：同样两个账号，裸请求两次 `claim_result: 1` 均不到账；
+官方签名形态 POST 后 `credit/details` 立刻新增 400.00 积分包（29→30 个，到期
+2027-01-15 00:00），`signin/status` 今天 `status: 3`，再次签名请求返回
+`claim_result: 2`（幂等）。见 `tests/unit/minimax-signin.spec.ts`。
+
+**国际版 1406010471**：`base_resp.status_code = 1406010471`（`Daily check-in Credits
+are currently unavailable for this account.`）是上游对该账号不开放签到积分领取。
+实测官方签名形态、直连、经海外代理出口均返回同一业务码，而同账号 `credit/details`
+正常 —— 属账号资格限制，不是插件故障，不要用改请求形态或换代理去「绕」。
+实现只把该业务码翻成可读中文原因，仍按 `failed` 返回。
 
 ### 5. ⚠️ `points` 是**总数**，`bonus_points` **含在其中**，**不得相加**
 

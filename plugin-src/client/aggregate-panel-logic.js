@@ -17,7 +17,7 @@
  * 模型的展开展示参与轮换的子列表中显示了」。
  *
  * ⇒ 面板不再显示「华为云 (2) / 腾讯 (5)」这类**分组标题**，模型直接平铺，
- * 全局按候选渠道数降序（`sortModelsForPanel`）。厂商信息仍可在每个模型**展开后的
+ * 自定义空组置顶，其余按展示名自然排序（`sortModelsForPanel`）。厂商信息仍可在每个模型**展开后的
  * 子列表**里逐条看到 —— 那里显示的才是用户真正要看的渠道维度信息。
  *
  * ⚠️ 随之删除了 `vendorOf` / `groupByVendor` / `VENDOR_OF`：去掉分组后它们
@@ -25,30 +25,17 @@
  * 死配置列为 Important 缺陷）。需要时 git 历史里可找回。
  */
 
-/**
- * 面板模型列表的排序：**全局按候选渠道数降序**（渠道多的在前 —— 冗余度高、
- * 最不容易挂），候选数相同时按 `canonicalId` 升序（结果稳定，便于断言与
- * 面板顺序稳定）。
- *
- * ## ⚠️ 与旧的「先按厂商分组再组内排序」的行为差异
- *
- * 旧实现会先按厂商分段，于是「华为云 6 个候选」可能排在「腾讯 2 个候选」**后面**
- *（因为厂商之间按厂商名升序）。去掉分组后是**全局**降序 —— 这正是本函数存在的原因，
- * 有一条用例专门锁住这个差异。
- *
- * ⚠️ **纯函数**：返回新数组，不改入参（React 靠引用变化重渲染）。
- * ⚠️ 畸形输入一律退化为空数组，不抛错（面板渲染不能因一条坏数据整体崩掉）。
- *
- * @param {Array<{ canonicalId: string, name?: string, candidates?: unknown[] }>} models
- * @returns {Array<unknown>}
- */
+const titleOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+export const isEmptyGroup = m => m?.customGroup === true && (m?.candidates?.length ?? 0) === 0
+const modelTitle = m => String(m?.name || m?.canonicalId || '').trim()
+
+/** 只调整面板卡片顺序，候选轮换和运行目录保持原序。 */
 export function sortModelsForPanel(models) {
   if (!Array.isArray(models)) return []
-  return [...models].sort((a, b) => {
-    const byCount = (b?.candidates?.length ?? 0) - (a?.candidates?.length ?? 0)
-    if (byCount !== 0) return byCount
-    return String(a?.canonicalId ?? '').localeCompare(String(b?.canonicalId ?? ''))
-  })
+  return models.filter(m => m && typeof m.canonicalId === 'string').sort((a, b) =>
+    Number(isEmptyGroup(b)) - Number(isEmptyGroup(a))
+    || titleOrder.compare(modelTitle(a), modelTitle(b))
+    || String(a?.canonicalId ?? '').localeCompare(String(b?.canonicalId ?? '')))
 }
 
 /**
@@ -513,10 +500,26 @@ export function describeCandidateState(candidate, resolved) {
     }
   }
   if (state === 'default-rejected') {
+    // ⚠️⚠️ **文案必须与真实行为一致**（2026-12-19 双审 F2）：
+    //    这类渠道（`WIRED_EXPIRY_PROVIDERS` 之外的 6 家：cline / codely / gemini /
+    //    opencode / qiniu / qurwork）在 `auto` 路由里**会**作为
+    //    「末位后备」被尝试 —— 常规候选都不可用时才轮到它（宿主 `candidatesFor` 的
+    //    `backup`）。旧文案只写「默认不参与轮换」，与真实行为矛盾。
+    //
+    // ⚠️ **已知限制（刻意登记，不修）**：未接入临期折算的渠道**无法被「完全排除」**。
+    //    面板上的「关掉」写的是 `aggregate.setAllowed(false)`（回到默认态），而默认态
+    //    = 「排不进常规、但仍是末位后备」；`setAllowed(false)` 走 `withoutAllowed`
+    //    **直接删键** ⇒ 用户「显式关掉」与「从没选过」**逐字节不可区分**（宿主两条
+    //    路径的 targets 实测相同）。要真正排除需走拒绝表（`aggregate.setRejected`），
+    //    而面板对这类渠道**不提供**该入口（见 `candidateToggleAction` 的四行表：
+    //    `allowed` + 未接入那一格刻意写 `setAllowed(false)`，否则拒绝表会被写进一批
+    //    永不起作用的条目）。⇒ 不引入第三态（那会让门控语义与面板各多一套判据），
+    //    只把话说清楚。
     return {
-      label: '无临期积分 · 未参与',
-      title: '该渠道没有临期积分折算，默认不参与轮换。点击手工打开'
-        + '（打开后它会排在所有能算出临期的候选之后）。',
+      label: '无临期积分 · 仅后备',
+      title: '该渠道没有临期积分折算，默认不参与轮换；'
+        + '当常规候选都不可用时会作为末位后备被尝试。点击手工打开'
+        + '（打开后它会排进常规候选，但仍排在所有能算出临期的候选之后）。',
       pressed: false,
     }
   }
@@ -805,4 +808,172 @@ export function startExpiryReprobe(options) {
     stopped = true
     cancel(handle)
   }
+}
+
+/** 复制按钮「已复制」反馈的停留时长（毫秒）。 */
+export const COPY_FEEDBACK_MS = 1500
+
+/**
+ * 聚合模型卡片的「复制调用 ID」反馈状态机。
+ *
+ * ## 为什么必须独立成可注入定时器的纯逻辑
+ *
+ * 组件（`jet-hub.js` 的 `AggregatePanel`）里原先内联了 `setTimeout(1500)` +
+ * `useEffect` cleanup：单测环境没有 react，那些行**没有任何用例看得见** ——
+ * 对抗实测把 `1500` 改成 `999999`、删掉失败时的清理、永不复位「已复制」，
+ * 整套测试仍然全绿。⇒ 抽出本工厂，用假定时器真跑每一条状态转移。
+ *
+ * ## 不变量（每条都有用例）
+ *
+ * - 成功后立刻 `setCopiedId(id)`；`durationMs` 后只清**自己这一条**
+ *  （`prev === id ? null : prev`）。
+ * - 每次点击**先清旧 timer 再等复制结果**：第 2 次复制较慢或失败时，
+ *  第 1 次的 1500ms 回调也不能在途中提前复位 / 或迟到抹掉新状态。
+ * - 失败（含抛出）：清 timer + `setCopiedId(null)`，并提示完整调用 ID。
+ * - 卸载（`dispose`）后不再 setState、不再建 timer；等待期间被新一次复制
+ *   取代也同理（`generation` 序号 + `active` 闸门）。
+ * - `activate` 重新武装：React 严格模式会 mount → cleanup → mount，
+ *  `dispose` 不能把之后的重挂载永久禁用。
+ *
+ * ⚠️ 生产环境必须走真的 `setTimeout` / `clearTimeout`（默认值即是）；
+ * 参数化只为单测注入假定时器。
+ *
+ * @param {{
+ *   copy: (fullId: string) => Promise<boolean> | boolean,
+ *   setCopiedId: (value: any) => void,
+ *   setNotice?: (message: string | null) => void,
+ *   durationMs?: number,
+ *   schedule?: (fn: () => void, ms: number) => any,
+ *   cancel?: (handle: any) => void,
+ * }} options
+ * @returns {{ copy: (id: string) => Promise<boolean>, activate: () => void, dispose: () => void }}
+ */
+export function createCopyFeedback(options) {
+  const {
+    copy,
+    setCopiedId,
+    setNotice,
+    durationMs = COPY_FEEDBACK_MS,
+    schedule = (fn, ms) => setTimeout(fn, ms),
+    cancel = (handle) => clearTimeout(handle),
+  } = options ?? {}
+  let timer = null
+  let generation = 0
+  let active = true
+
+  const clearTimer = () => {
+    if (timer === null) return
+    const handle = timer
+    timer = null
+    cancel(handle)
+  }
+
+  const copyId = async (id) => {
+    if (!active || typeof copy !== 'function') return false
+    // 新一次点击先让旧定时器作废：即使这次复制较慢（或最终失败），上一次的
+    // 1500ms 回调也不能在途中把「已复制」提前复位。
+    clearTimer()
+    const token = ++generation
+    const fullId = 'aggregate/' + id
+    let ok = false
+    try {
+      ok = (await copy(fullId)) === true
+    } catch {
+      ok = false
+    }
+    // 等待期间已卸载 / 已被更新的一次复制取代 ⇒ 不再写任何状态、不再建定时器。
+    if (!active || token !== generation) return false
+    if (ok) {
+      setCopiedId(id)
+      const handle = schedule(() => {
+        if (timer === handle) timer = null
+        // 只清自己那一条：旧回调即使迟到，也不能抹掉另一个 id 的「已复制」。
+        setCopiedId((prev) => (prev === id ? null : prev))
+      }, durationMs)
+      timer = handle
+      return true
+    }
+    clearTimer()
+    setCopiedId(null)
+    if (typeof setNotice === 'function') setNotice(`复制失败，请手动复制调用 ID：${fullId}`)
+    return false
+  }
+
+  return {
+    copy: copyId,
+    activate() { active = true },
+    dispose() {
+      active = false
+      generation += 1
+      clearTimer()
+    },
+  }
+}
+
+/**
+ * `createCopyFeedback` 的 React 接线（state + 卸载清理）。
+ *
+ * React 由调用方传入（单测环境没有 react）—— 单测用最小 hooks 替身驱动：
+ * 真跑 effect 的 cleanup，删掉 `return () => dispose()` 会立刻变红。
+ *
+ * @param {{ useState: Function, useRef: Function, useEffect: Function }} React
+ * @param {{ copy: (fullId: string) => Promise<boolean> | boolean, setNotice?: (message: string | null) => void }} options
+ * @returns {{ copiedId: any, copy: (id: string) => Promise<boolean> }}
+ */
+export function useCopyFeedback(React, options) {
+  const { copy, setNotice, durationMs = COPY_FEEDBACK_MS } = options ?? {}
+  const [copiedId, setCopiedId] = React.useState(null)
+  const feedbackRef = React.useRef(null)
+  if (feedbackRef.current === null) {
+    feedbackRef.current = createCopyFeedback({ copy, setCopiedId, setNotice, durationMs })
+  }
+  React.useEffect(() => {
+    const feedback = feedbackRef.current
+    feedback.activate()
+    return () => feedback.dispose()
+  }, [])
+  return { copiedId, copy: feedbackRef.current.copy }
+}
+
+/**
+ * 归一化聚合模型检索词：转小写并把空白 / 点号 / 下划线 / 斜杠统一收口为连字符。
+ *
+ * 这样用户输入 `glm-5-3`、`deepseek-v4-1`、`doubao-2-1` 等规范 ID 片段时，
+ * 能匹配 `GLM-5.3`、`DeepSeek V4.1 Flash`、`豆包 2.1 Pro` 等展示名。
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeAggregateSearchKey(raw) {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().toLowerCase().replace(/[\s._/]+/g, '-')
+}
+
+/**
+ * 按搜索词过滤聚合模型列表（纯函数，不改入参）。
+ *
+ * - 支持去掉可选的 `aggregate/` 前缀（不区分大小写）；
+ * - 同时比对 `model.name` 与 `model.canonicalId`（原小写子串或归一化匹配）；
+ * - 畸形入参一律安全退化为空数组或原列表浅拷贝。
+ *
+ * @template T
+ * @param {readonly T[] | null | undefined} models
+ * @param {unknown} query
+ * @returns {T[]}
+ */
+export function filterModelsForPanel(models, query) {
+  if (!Array.isArray(models)) return []
+  const raw = typeof query === 'string' ? query.trim().toLowerCase().replace(/^aggregate\//, '') : ''
+  if (raw.length === 0) return [...models]
+  const normalizedQuery = normalizeAggregateSearchKey(raw)
+  return models.filter((entry) => {
+    if (typeof entry !== 'object' || entry === null) return false
+    const record = /** @type {{ name?: unknown, canonicalId?: unknown }} */ (entry)
+    const fields = [record.name, record.canonicalId].filter((value) => typeof value === 'string' && value.length > 0)
+    return fields.some((field) => {
+      const text = /** @type {string} */ (field)
+      if (text.trim().toLowerCase().includes(raw)) return true
+      return normalizedQuery.length > 0 && normalizeAggregateSearchKey(text).includes(normalizedQuery)
+    })
+  })
 }

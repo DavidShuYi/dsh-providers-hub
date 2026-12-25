@@ -43,6 +43,9 @@
  * @module src/qiniu-messages.ts
  */
 
+import { foldSystemIntoMessages } from './system-prompt-fold.js'
+import { sanitizeToolSchema } from './buddy-adapter.js'
+
 /** DSH 的工具 schema（`GenerateOptions.tools` 的形状）。 */
 export interface QiniuHarnessTool {
   name: string
@@ -75,7 +78,35 @@ export function buildQiniuTools(
       ...(typeof tool.description === 'string' && tool.description.length > 0
         ? { description: tool.description }
         : {}),
-      ...(tool.parameters === undefined ? {} : { parameters: tool.parameters }),
+      /**
+       * ⚠️⚠️ **`parameters` 必须做 schema 规范化**（GitHub issue #217）。
+       *
+       * 原实现是原样透传 `tool.parameters`，而 qiniu 走 OpenAI 兼容网关，
+       * 校验器要求 `parameters` 是**合法 JSON Schema**（且根级应为 `type:'object'`）。
+       * DSH 侧给的形态五花八门 —— 实测这五类都会被上游 400：
+       *
+       * | DSH 给的 | 原样发出的 wire | 上游 |
+       * |---|---|---|
+       * | `{}` | `"{}"`（无 `type`）| ❌ |
+       * | `{description:'x'}` | 无 `type` | ❌ |
+       * | `{type:'object'}` | 缺 `properties` | ❌ |
+       * | `{type:'array'}` | 缺 `items` | ❌ |
+       * | 根级带 `$schema`/`$id` | 原样 | ❌ |
+       *
+       * ⇒ **复用** `buddy-adapter` 的 `sanitizeToolSchema`（已导出、经对抗审计）：
+       * 剥根级 `$schema`/`$id`、裸 schema 才补 `type:'object'`、`object` 缺 `properties` 补 `{}`、
+       * `array` 缺 `items` 补、`pattern` 里的 `\0` → `\x00`、递归 12 处子 schema 位置。
+       *
+       * ⚠️ **不要照抄骨架自写第二份**：那份的判据是踩坑收紧过的
+       * （嵌套层**不得**剥 `$id` —— 会改变相对 `$ref` 的解析基准；只有「没有任何约束关键字」
+       * 的裸 schema 才补 `type`），照抄必然漏抄语义（`AGENTS.md` §5.1 的事故形态）。
+       *
+       * ⚠️ **仍保持「无 `parameters` ⇒ 整个省略该字段」**：既有契约，且
+       * `tests/unit/qiniu-messages.spec.ts` 逐字钉住；只修「带了就必须合规」。
+       */
+      ...(tool.parameters === undefined
+        ? {}
+        : { parameters: sanitizeToolSchema(tool.parameters) }),
     },
   }))
 }
@@ -101,7 +132,10 @@ export interface QiniuPayloadInput {
  *
  * 契约细节（每条都对齐仓库既有适配器）：
  * - `stream` **恒 true**：本适配器只走 SSE 路径，没有非流式分支；
- * - `system` 只有非空才带（空串会被上游当成一条空 system 消息）；
+ * - `system` **不放顶层**：上游只从 `messages[]` 读系统提示词，顶层的 `system`
+ *   被静默忽略（2026-11-17 真机，GitHub #97；qiniu 本机无凭据、未实测，按同源
+ *   协议风险一并处理）⇒ 由 `foldSystemIntoMessages` 折成**第一条** `messages[]`
+ *   成员；空串/undefined 时原样不动；
  * - `max_tokens` **只放行安全正整数** —— 0 / 负数 / NaN 会让 DSH 侧抛
  *   `INVALID_MODEL_MAX_TOKENS`，把整轮对话搞崩（不是降级，是崩）；
  * - `tools` **恒带**（哪怕是空数组）：带工具的请求必须让上游看到 `tools`
@@ -111,10 +145,9 @@ export interface QiniuPayloadInput {
 export function buildQiniuPayload(input: QiniuPayloadInput): Record<string, unknown> {
   return {
     model: input.model,
-    messages: input.messages,
+    messages: foldSystemIntoMessages(input.messages, input.system),
     stream: true,
     tools: buildQiniuTools(input.tools),
-    ...input.system !== undefined && input.system.length > 0 ? { system: input.system } : {},
     ...typeof input.temperature === 'number' && Number.isFinite(input.temperature)
       ? { temperature: input.temperature }
       : {},

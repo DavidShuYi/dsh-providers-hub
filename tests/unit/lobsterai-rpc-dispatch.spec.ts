@@ -121,7 +121,10 @@ describe('account.refresh 分派（T7 回归）', () => {
     // 2026-11-02 fork: monkeycode (channel:true) added -> 24 -> 25.
     // 2026-11-02 fork: monkeycodeintl + baizhi (channel:true) -> 25 -> 27.
     // 2026-11-09 fork: marvis (channel:true) -> 27 -> 28.
-    ).toHaveLength(28)
+    // 2026-11-19 fork: agnescode + agnescodeintl（AgnesCode 两站）-> 28 -> 30。
+    // today + todayintl（Today 两站）-> 30 -> 32。
+    // 2026-12-12: deveco（DevEco Code）-> 33 -> 34。
+    ).toHaveLength(36)
   })
 
   it('buddy 账号刷新**自己的** credentialRef，而不是默认单凭据 ref', async () => {

@@ -7,6 +7,7 @@ import {
   CodeArtsAdapter,
   codeartsQuotaExhaustedMessage,
   errorDetail,
+  DEFAULT_MODELS,
   errorDetailForClassify,
   formatResetIn,
   isBenefitNotFoundBody,
@@ -57,7 +58,14 @@ function makeAdapter(overrides: {
     resolveCredential: async () => credential,
     refresh: async () => { await refresh(); credential = validCredential },
     fetchImpl,
-    fetchRemoteModels: overrides.fetchRemoteModels,
+    /**
+     * ⚠️⚠️ **2026-11-22 起默认「远端成功」**：用户要求「直接走远端，不用本地兜底列表」
+     * ⇒ `catalogEntries()` 在 `remoteModels === undefined` 时返回 `[]`（不再回落静态表）。
+     * 不注入远端的用例因此全部拿不到模型 ⇒ 这里默认造一份。
+     * 要测「远端失败」的用例请显式传 `fetchRemoteModels: async () => []`。
+     */
+    fetchRemoteModels: overrides.fetchRemoteModels
+      ?? (async () => DEFAULT_MODELS.map((id) => ({ id, name: id }))),
     ...overrides.catalogComplete !== undefined ? { catalogComplete: overrides.catalogComplete } : {},
     ...overrides.accountPool !== undefined ? { accountPool: overrides.accountPool as never } : {},
   })
@@ -296,11 +304,26 @@ describe('CodeArtsAdapter', () => {
       // `adapter-preferred display order`），客户端直接 `map` 不排序
       //（`dsh-client-ui-model-selection/lib/client.js` 的 `effortChoices`）
       // ⇒ 写成 `['on','off']` 会让「开启」落在横向档位轴的最左。
-      expect({ model, efforts: resolved.reasoning?.efforts.map(e => e.id) }).toEqual({
-        model, efforts: ['off', 'on'],
+      /**
+       * ★★★ **2026-11-23 改（issue #145）**：档位**按模型**声明真实枚举，不再恒两档。
+       *
+       * ⚠️ 但 `off` / `on` **必须仍在**（第 1 项与最后 1 项）：`dsh-llm` 的
+       * `resolveCallWithInfo()` 对显式请求的档位**严格校验**，不在声明里就抛
+       * `UNSUPPORTED_REASONING_EFFORT` —— 那是**整轮对话失败**，不是降级。
+       * 而 `dsh-agent-default-model` 会把 `reasoningEffort` **持久化在 Config 里**
+       * ⇒ 删掉这两个 id 会**打死所有存过它们的用户**。
+       *
+       * ⇒ 判据：`off` 在最左（最弱）、`on` 在最右（最强），中间是该模型的真实枚举。
+       */
+      const ids = resolved.reasoning?.efforts.map(e => e.id) ?? []
+      expect({ model, first: ids[0], last: ids[ids.length - 1] }).toEqual({
+        model, first: 'off', last: 'on',
       })
       // 展示名必须是中文（DSH 直接渲染 name，不本地化）。
-      expect(resolved.reasoning?.efforts.map(e => e.name)).toEqual(['关闭', '开启'])
+      expect(resolved.reasoning?.efforts.map(e => e.name)[0]).toBe('关闭')
+      // ⚠️ 未登记模型（`deepseek-v4-flash` / `openpangu-*`）仍返回旧的「开启」标签
+      //    —— 它们不校验 `reasoning_effort`，我们**不编枚举**；登记过的模型才带「（最强）」。
+      expect(resolved.reasoning?.efforts.map(e => e.name).at(-1)).toMatch(/^开启/)
       // ⚠️ defaultEffort 必须落在 efforts 内，否则 DSH 会抛
       // INVALID_MODEL_REASONING（dsh-llm 的 normalizeModelInfo 校验；
       // ⚠️ 不是 UNSUPPORTED_REASONING_EFFORT —— 那个码指「请求档位不在声明内」，实测确认）。
@@ -322,14 +345,22 @@ describe('CodeArtsAdapter', () => {
    *
    * 本用例把两者**放在一起比较**，故任何一处漏改都会红。
    */
-  it('⚠️ 未知模型的档位顺序必须与已知模型一致（同一事实不许写两份）', async () => {
+  it('⚠️ 未知模型保持两档（不编枚举）；已知模型才有真实档位', async () => {
+    /**
+     * ★★★ **2026-11-23 改（issue #145）**：判据从「两条路径必须一致」改成
+     * 「**未知模型不编枚举**」。
+     *
+     * 原用例守的是「同一事实不许写两份」—— 那时两条路径**确实**是同一个事实（都是两档）。
+     * 现在已知模型按上游真实枚举声明（3/6/7 档），而 `kimi-*` / `openpangu-*` / 手填 id
+     * **不校验 `reasoning_effort`**（非法值静默接受）⇒ 对它们任何枚举都是**推测**。
+     * ⇒ 宁可不给：**未登记模型保持原来的两档**，而不是编一套看起来合理的档位。
+     */
     const known = await makeAdapter().resolveModel('codearts', 'GLM-5.2')
     const unknown = await makeAdapter().resolveModel('codearts', '手填-不存在的模型-id')
-    expect(unknown.reasoning?.efforts.map(e => e.id))
-      .toEqual(known.reasoning?.efforts.map(e => e.id))
-    expect(unknown.reasoning?.efforts.map(e => e.name))
-      .toEqual(known.reasoning?.efforts.map(e => e.name))
-    expect(unknown.reasoning?.defaultEffort).toBe(known.reasoning?.defaultEffort)
+    expect(unknown.reasoning?.efforts.map(e => e.id), '未登记模型不许编枚举').toEqual(['off', 'on'])
+    expect(known.reasoning?.efforts.map(e => e.id), 'GLM-5.2 有上游真实七档')
+      .toEqual(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'on'])
+    expect(unknown.reasoning?.defaultEffort, '默认档仍必须是声明过的 id').toBe('on')
   })
 
   /**
@@ -381,13 +412,27 @@ describe('CodeArtsAdapter', () => {
      */
     const code = stripCommentsAndKeepStrings(raw)
 
-    // ① 两条「按目录条目产出档位」的路径都必须从同一常量派生（≥2 处）。
+    /**
+     * ★★★ **2026-11-23 改（issue #145）**：档位来源从「一个全局常量」变成
+     * 「**按模型查表**」（`codeartsEffortsFor`）。
+     *
+     * 原判据（两条路径都引用 `CODEARTS_REASONING_EFFORTS`）已经过时：
+     * - **已知模型**（`toCatalogEntry`）现在走 `codeartsEffortsFor(model.id)`；
+     * - **标题请求**（`declaredEfforts`）也必须走**同一个**函数 —— 写成常量会让
+     *   「六档模型上 `max` 被当成不在声明里」⇒ 标题那条腿的档位推理全错；
+     * - **未登记模型**（`unknownModelReasoning`）**仍**用那个常量（保持两档、不编枚举）。
+     *
+     * ⇒ 新判据：**三处各自指向唯一来源**，且不得内联字面量（③ 照旧）。
+     */
     expect(
-      (code.match(/efforts:\s*\[\.\.\.CODEARTS_REASONING_EFFORTS\]/g) ?? []).length,
-      '已知模型与未知模型两条路径都必须引用 CODEARTS_REASONING_EFFORTS',
-    ).toBeGreaterThanOrEqual(2)
-    // ② 标题请求的 declaredEfforts 也必须从该常量派生（允许折行）。
-    expect(code).toMatch(/declaredEfforts:\s*CODEARTS_REASONING_EFFORTS\s*\n?\s*\.map\(/)
+      code.match(/efforts:\s*\[\.\.\.codeartsEffortsFor\(/g) ?? [],
+      '已知模型路径必须走 codeartsEffortsFor（按模型查表）',
+    ).toHaveLength(1)
+    expect(
+      code.match(/efforts:\s*\[\.\.\.CODEARTS_REASONING_EFFORTS\]/g) ?? [],
+      '未登记模型路径仍用那个常量（保持两档、不编枚举）',
+    ).toHaveLength(1)
+    expect(code).toMatch(/declaredEfforts:\s*codeartsEffortsFor\(/)
 
     // ③ 反向：剥掉注释后的**代码**里不得再出现这两档的内联字面量。
     //    覆盖历史/可能的写法：裸串（单/双引号、单行/跨行）、ReasoningEffortId 对象字面量。
@@ -417,6 +462,117 @@ describe('CodeArtsAdapter', () => {
    * （判据 `reasoning_tokens`：true=34、false=n/a 且 reasoning 字符 0、不发=45）。
    * 既然 IDE 用的是 `enable_thinking`，就只留这一份方言，不再发 `thinking`。
    */
+  it('★★ 上游明确上报 cached_tokens=0 时必须保留（不能折成「没上报」）', async () => {
+    // PR #122：`0` = 这次确实没命中缓存，`undefined` = 上游没给这个数。
+    // 旧实现是 `cachedTokens > 0 ? { cacheReadTokens } : {}` ⇒ 明确 0 被丢掉，
+    // 面板上「命中率 0%」与「渠道不给这个数」就分不出来。
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+      + '"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const opts = {
+      provider: 'codearts',
+      model: 'deepseek-v4-flash',
+      messages: [],
+      signal: new AbortController().signal,
+    } as never
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(opts)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage')
+    expect(usage).toMatchObject({
+      usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+    })
+  })
+
+  it('★★ 输出 totalTokens，并在上游给出 cache_write_tokens 时一并透传计入', async () => {
+    // Issue #288：totalTokens 缺席且 cacheWriteTokens 未定义时，DSH normalizeUsage 会整条丢弃 usage。
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+      + '"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":5}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const opts = {
+      provider: 'codearts',
+      model: 'deepseek-v4-flash',
+      messages: [],
+      signal: new AbortController().signal,
+    } as never
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(opts)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage')
+    expect(usage).toMatchObject({
+      usage: {
+        inputTokens: 195,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 5,
+        totalTokens: 1010,
+      },
+    })
+  })
+
+  it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+    // 守卫 M13b / M20c：`> 0` 门改成 `>= 0` 或去掉门槛都会让 0 被输出。
+    for (const details of [
+      { cached_tokens: 800, cache_write_tokens: 0 },
+      { cache_write_tokens: 0 },
+    ]) {
+      const fetchImpl = vi.fn(async () => new Response(
+        `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":${JSON.stringify(details)}}}\n\n`
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ))
+      const adapter = makeAdapter({ fetchImpl })
+      const chunks: Array<Record<string, any>> = []
+      for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage?.usage).toMatchObject({
+        inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+        outputTokens: 10,
+        totalTokens: 1010,
+      })
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cache_write_tokens":5}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(usage?.usage).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+    expect(usage?.usage).not.toHaveProperty('cacheReadTokens')
+  })
+
+  it('read + write > prompt 时 input 钳到 0', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":50}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(usage?.usage).toEqual({
+      inputTokens: 0,
+      outputTokens: 10,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 50,
+      totalTokens: 140,
+    })
+  })
+
   it('maps the "off" effort onto enable_thinking=false, and sends enable_thinking=true for "on"', async () => {
     const seen: Array<Record<string, unknown>> = []
     const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -566,7 +722,15 @@ describe('CodeArtsAdapter', () => {
     const body = seen.at(-1)!
 
     // ① IDE 有、插件曾缺的 5 个
-    expect(body.enable_thinking).toBe(true)
+    /**
+     * ★★★ **2026-11-23 改（issue #145）**：出站**不再发 `enable_thinking: true`**。
+     *
+     * 作者实测它是**削弱开关**而不是开启开关（`glm-5.3` 用 `true` 是 37 reasoning_tokens，
+     * 而**不发该字段是 239**，比值 0.15）⇒ 旧的 `on` 档反而削弱思考。
+     * 现在按模型发 `reasoning_effort`（这里 `GLM-5.2` 传 `'on'` ⇒ 映射到最强档 `max`）。
+     */
+    expect(body.enable_thinking, '不再发布尔开关').toBeUndefined()
+    expect(body.reasoning_effort, '最强档以 reasoning_effort 到达上游').toBe('max')
     expect(body.stream_options).toEqual({ include_usage: true })
     expect(body.temperature).toBe(0)
     expect(body.tool_choice).toBe('auto')
@@ -580,6 +744,71 @@ describe('CodeArtsAdapter', () => {
     expect(body.stream).toBe(true)
     expect(body.tool_stream).toBe(true)
     expect(body.model).toBe('deepseek-v4.1-flash-1017')
+  })
+
+  /**
+   * `prompt_cache_key` 必须**按会话**取值 —— issue #234（与 buddy 同款缺陷）。
+   *
+   * 改前取值 `this.sessionId`：它在构造器里赋值、每个 provider 只造一个 adapter
+   * ⇒ 实为「每产品一个常量」，所有会话共用一个缓存桶。这与本仓自己写下的
+   * `llm-adapter.ts` 长注释「**会话级亲和**让同一会话的多轮/并发请求落同一
+   * 后端实例 ⇒ 命中率稳定」**正相反**：常量 key 提供不了会话级亲和。
+   *
+   * ⚠️ 锁的是「语义回到设计意图」，**不是**实测收益（上游把该字段当分区键还是
+   *    命中开关，本仓无 A/B 证据）。
+   * ⚠️ 必须**同一个 adapter**，否则分不出「每会话」与「每 adapter」。
+   *
+   * 变异验证：改回 `this.sessionId` ⇒ 变红（两次相同且不等于传入值）。
+   */
+  it('prompt_cache_key 按会话取值：不同 sessionId ⇒ 不同 key 且等于传入值', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    const adapter = makeAdapter({ fetchImpl })
+    const run = async (sessionId: string) => {
+      for await (const _ of adapter.stream({
+        provider: 'codearts',
+        model: 'deepseek-v4.1-flash-1017',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        signal: new AbortController().signal,
+        sessionId,
+      } as never)) { /* drain */ }
+    }
+    await run('session-alpha')
+    await run('session-beta')
+    expect(seen.map(body => body.prompt_cache_key)).toEqual(['session-alpha', 'session-beta'])
+  })
+
+  /**
+   * 兜底：不传 `sessionId`（本地 OpenAI 网关路径）⇒ 回落 `this.sessionId`
+   * 且**两次同值**。只锁上一条时，把兜底写成 `?? crypto.randomUUID()` 仍全绿，
+   * 而那会让无名请求每次落进新桶（比改前更差）。
+   *
+   * 变异验证：兜底改 `?? crypto.randomUUID()` ⇒ 变红（两次不同）。
+   */
+  it('不传 sessionId ⇒ 回落 this.sessionId，两次调用同值（兜底不退化）', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    const adapter = makeAdapter({ fetchImpl })
+    for (let i = 0; i < 2; i++) {
+      for await (const _ of adapter.stream(streamOptions)) { /* drain */ }
+    }
+    const keys = seen.map(body => body.prompt_cache_key)
+    expect(keys).toHaveLength(2)
+    expect(typeof keys[0]).toBe('string')
+    expect(String(keys[0]).length).toBeGreaterThan(0)
+    expect(keys[0]).toBe(keys[1])
   })
 
   /**
@@ -685,20 +914,53 @@ describe('CodeArtsAdapter', () => {
     expect(texts).toEqual(['ok'])
   })
 
-  it('★ glm-5.3-flash 已从兜底表移除（实测 404，不再是可用模型）', async () => {
-    // ⚠️⚠️ 2026-10-27 改写（原用例断言「目录里有 glm-5.3-flash」）。
-    //
-    // 旧事实（2026-09，对齐 deveco-code-rust 90aeb17d）：它是 benefit 免费额度
-    // 模型，后端注册 id 全小写 `glm-5.3-flash`。
-    //
-    // 新事实（真机实测）：不带头回 `InferHub.002002009.404 The model is not
-    // registered` —— 它已不是当前可调用的模型。
-    // ⚠️ 至于「它是否随福利活动下线」的**归因**留给 PR #156（那边把 benefit
-    //    判定整体改为只认远端集合），本用例只锁「兜底表不再列它」这一事实。
+  it('★ glm-5.3-flash 已**加回**兜底表（上游 2026-11-22 重新下发）', async () => {
+    /**
+     * ⚠️⚠️ **这条用例第三次改方向**（每次都是「上游事实变了」，不是我们反复无常）：
+     *
+     * - 2026-09：它是 benefit 免费额度模型，目录里有 ⇒ 断言**有**；
+     * - 2026-10-27：真机实测不带头回 `InferHub.002002009.404 The model is not
+     *   registered` ⇒ 断言**没有**；
+     * - **2026-11-22：上游 `/v1/model/builtin` 当天重新下发它**
+     *   （`enable: true`、`display_enabled: true`、`ratio_display: 0.08x`，
+     *   与 IDE 模型列表截图一致）⇒ 断言**有**。
+     *
+     * ⇒ 这正是「静态兜底表必然腐坏」的教科书案例：**每一次变动都要人来改表 + 改用例**，
+     * 而远端目录本来就带着这些信息（`context_window` / `supports_images` / 倍率）。
+     */
     const models = await makeAdapter().listModels('codearts')
-    expect(models.map((model) => model.id)).not.toContain('glm-5.3-flash')
+    expect(models.map((model) => model.id), '上游重新下发 ⇒ 用户应当能在选择器里看到它').toContain('glm-5.3-flash')
     // 默认模型仍是 GLM-5.2。
     expect(models[0]!.id).toBe('GLM-5.2')
+  })
+
+  it('★★ toCatalogEntry 必须把 model_desc 透传成 description（三态；2026-11-18 正向审计指出此层零守卫）', () => {
+    // ⚠️ 为什么单测这一层：`toCatalogEntry` 是 `model_desc` 从「目录解析结果」
+    // 变成「骨架条目的 description」的**唯一**关口 —— 把它那行
+    // `...(model.description === undefined ? {} : { description: model.description })`
+    // 删掉，2026-11-18 实测 **129 条用例全绿**（其余用例只验 id / name / 倍率）。
+    // 后果链：`listModels()` 的条目没有 `description` ⇒ 宿主选择器那行灰字消失，
+    // 且 `model.list` 的补缺段也补不出来（两边都空）⇒ 整条功能静默失效。
+    //
+    // 该方法只读入参与模块级纯函数（`codeartsContextWindow` / `codeartsRateSuffix` /
+    // `codeartsAcceptsImage`），不碰 `this` ⇒ 用原型直调即可，不必造完整 adapter。
+    const entryOf = (model: Record<string, unknown>): Record<string, unknown> => {
+      const toCatalogEntry = (CodeArtsAdapter.prototype as unknown as {
+        toCatalogEntry: (this: unknown, model: unknown) => Record<string, unknown>
+      }).toCatalogEntry
+      return toCatalogEntry.call({}, model)
+    }
+
+    // ① 有介绍 ⇒ 原样落键（不退化成 name / 不截断）
+    expect(
+      entryOf({ id: 'glm-5.3', name: 'glm-5.3', description: '【限时体验】面向复杂编程与长程任务' }).description,
+    ).toBe('【限时体验】面向复杂编程与长程任务')
+    // ② 上游没给 ⇒ **键缺席**（不写空串、不写 undefined）
+    expect(Object.hasOwn(entryOf({ id: 'glm-5.3', name: 'glm-5.3' }), 'description')).toBe(false)
+    // ③ 倍率仍在，且与 description 互不影响（同一条目的两条腿）
+    const withRate = entryOf({ id: 'glm-5.3', name: 'glm-5.3', description: '介绍', rateLabel: '0.7x' })
+    expect(withRate.description).toBe('介绍')
+    expect(withRate.name).toBe('glm-5.3 · x0.7')
   })
 
   it('signs glm-5.3-flash requests with the maas_type: benefit header', async () => {

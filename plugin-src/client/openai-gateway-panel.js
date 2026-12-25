@@ -55,6 +55,10 @@
  * 「复制按钮点了没反应」这类最难自查的失败。
  *
  * @param {string} value 要复制的文本
+ * @param {{ silent?: boolean }} [options] `silent: true` = 自动复制失败时**不弹**
+ *   通用复制面板，直接返回 `false`（调用方自己有链接兜底 UI）。
+ *   ⚠️ 2026-11-23 新增：只给「新建账号时自动打开浏览器」关闭态的自动复制用 ——
+ *   那块面板本身就会显示链接 + 复制按钮，再叠一个全屏复制面板是重复打扰。
  * @returns {Promise<boolean>} 是否写入成功
  */
 // ⚠️ 搜索判据与模型清单**共用同一份实现**（`model-filter.js`）：两处各写一套
@@ -70,7 +74,8 @@ import { isFilterActive, matchesModelQuery } from './model-filter.js';
 // ⚠️ 该模块必须**零 node import**（它同时被 esbuild 打进浏览器 bundle）。
 import { formatGatewayHost, gatewayHttpUrl, isLoopbackHost, isWildcardHost } from '../../src/openai-gateway/config.js';
 
-export async function copyToClipboard(value) {
+export async function copyToClipboard(value, options) {
+  const silent = options?.silent === true;
   // 1) 首选 Clipboard API（安全上下文 / 有权限时）。
   //    ⚠️ 捕获后**必须继续降级**，不能直接 return false —— 见下方 legacyCopy 的说明。
   try {
@@ -86,6 +91,9 @@ export async function copyToClipboard(value) {
   // 3) 兜底：自动复制用不了就把文本摊出来让用户自己 Ctrl+C。
   //    ⚠️ 返回 false（自动复制确实失败，调用方该展开列表/提示），但**同时**弹窗，
   //    保证用户在任何环境下都能拿到文本 —— 「点了没反应」比「丑一点的弹窗」糟得多。
+  //    ⚠️ `silent` 只跳过**这一层**：调用方自己有「链接 + 复制按钮」兜底
+  //    （登录手动模式），再叠一个全屏面板是重复打扰。
+  if (silent) return false;
   showManualCopy(value);
   return false;
 }
@@ -518,14 +526,14 @@ export function gatewayModelsHint(models, source) {
   const providers = new Set(models.map(model => gatewayProviderOf(model))).size;
   // ⚠️ 用户 2026-10-04 第二次精简（5 句 → 4 句 → **1 句**）。留下的三项事实都是
   // 「不看就会配错」的：① 数量（用户要确认「有没有我的渠道」）；② 供应商数；
-  // ③ ID 区分大小写（大小写写错即 404，且用户不会想到去核对大小写）。
+  // ③ 唯一匹配时可以忽略大小写，有歧义时仍须按原样填写。
   //
   // 被删掉的两句为什么可以删（而不是丢了信息）：
   //   - 「必须带供应商前缀」→ 移到了**卡片头 tooltip**（「供应商 key：xxx（模型 ID
   //     的前缀就是它）」）。用户真正抄 ID 时就在那张卡片上，比在这句总述里更近。
   //   - 「行内显示短名、复制出去的是完整 ID」→ 移到两个复制按钮的 tooltip
   //     （「每行一个完整 ID」）。按钮上写着的比远景说明更不容易读漏。
-  const base = `共开启 ${models.length} 个可用模型，来自 ${providers} 个供应商，ID 区分大小写。`;
+  const base = `共开启 ${models.length} 个可用模型，来自 ${providers} 个供应商，ID 唯一匹配时忽略大小写。`;
   // ⚠️ 兜底目录那半句保留：它是**条件性**的（只在宿主的适配器兜底生效时出现），
   // 讲的是「这份清单可能不完整」这一无法从别处推断的事实，不是冗余解释。
   return source === 'adapters'

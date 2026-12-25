@@ -82,6 +82,7 @@ import { installJetHubStyles } from './jet-hub-styles.js'
 // ⚠️ `JetHubPage` 已不在本文件使用：两处入口（含 `settings.section`）都由
 //    `panel-entry.js` 注册。本文件只留它真正用到的两个符号。
 import { JET_HUB_RPC_CHANNEL, providerLabel } from './jet-hub.js'
+import { checkinProviders } from './credits-capabilities.js'
 import { startCarrierContribution } from './zcode-carrier.js'
 import { UsageBadge } from './usage-badge.js'
 import { registerJetHubPanelEntries } from './panel-entry.js'
@@ -92,6 +93,13 @@ import { JetHubPanelEntryCard } from './settings-card.js'
 // 而 `plugins.bundle.config` 与 `conversation.input.right` 注册的是**裸组件**
 // —— 任一处渲染期异常仍会整块消失（插件详情卡片 / 用量徽标）。
 import { withErrorBoundary } from './error-boundary.js'
+// ★ 模型选择器每行的名字与徽标（`conversation.input.model.label`，方案 A）。
+//   该槽是 single：注册成功即成为**所有** provider 行的渲染方，故组件内部必须
+//   同时保住兄弟插件的徽标（读宿主给的 model.badge）。判据与代价见该文件头。
+import { registerModelLabelSlot } from './model-label.js'
+// 「限流中断 → 解禁后自动继续」的报错行行尾按钮（原生 DOM 增强）。宿主侧引擎
+// 在 `src/rate-limit-resume.ts`，两条 RPC 出口见 `src/jet-hub-rpc.ts`。
+import { installRateLimitResumeUi } from './rate-limit-resume.js'
 
 /**
  * ⚠️ **模块级常量，不要在 `apply()` 或 `inject` 回调里新建**（2026-10-25 审计 A3-3）。
@@ -111,6 +119,15 @@ export function apply(ctx) {
     const raw = await callManagementRpc(ctx.connection, JET_HUB_RPC_CHANNEL, endpoint, payload, signal)
     return unwrapRpcResult(raw)
   }
+
+  /**
+   * 「限流中断 → 解禁后自动继续」的**报错行行尾按钮**（原生 DOM 增强）。
+   *
+   * ⚠️ 它必须挂在 `ctx.effect` 上：插件卸载 / 热替换时要把 MutationObserver 与
+   * 轮询定时器一起停掉、把已插入的按钮摘干净，否则留下一个没人收的观察者。
+   * 设置页那一段开关由 `jet-hub.js` 的 `renderSettingsPanel` 渲染（React 树里）。
+   */
+  ctx.effect(() => installRateLimitResumeUi({ rpcCall }), 'jet-hub: 限流续跑按钮')
 
   /**
    * zcode 内部 captcha 载体的贡献循环（二期 Task 4）。
@@ -160,6 +177,29 @@ export function apply(ctx) {
    * 老宿主没有这个服务时整段跳过，插件其余部分照常工作。
    */
   registerJetHubLedgerTab(ctx, rpcCall)
+
+  /**
+   * 模型选择器每行的名字与徽标（`conversation.input.model.label`，方案 A）。
+   *
+   * ## 为什么必须由本插件占这个格子
+   *
+   * 上游活动那句长说明（`hover`）+ 有效期 + 每日时段在宿主徽标契约里**没有格子
+   * 可放**（0.2.2 的 badge 只有 text + tone；宿主回落渲染不带 title）。用户只看
+   * 到一枚「限时免费」却不知道它哪天过期。宿主给的唯一出口就是这个槽位。
+   *
+   * ## ⚠️ 这是 single 槽 ⇒ 注册即接管所有行
+   *
+   * 组件因此两条腿都在：自家渠道画候选 + 长悬停；其余每一行画名字 + 宿主目录
+   * 里那枚 `model.badge`（兄弟插件发布的徽标因此继续可见，不会因为我们占了格子
+   * 而消失）。代价如实登记：兄弟插件**自己**那套行内装饰（负载图标、「新」标记、
+   * 折扣价后缀）不再由它们自己渲染 —— 那是 single 槽的固有形状，不是缺陷。
+   *
+   * ## 与上面两处注册器**刻意分开**
+   *
+   * `panel-entry.js` 的守卫按 `'main'` / `'settings.section'` 精确切片，塞进去
+   * 会让那些判据切错窗口（`ledger-tab.js` 同理）。
+   */
+  registerModelLabelSlot(ctx, rpcCall)
 
   /**
    * **插件详情页**上的自有设置卡片（`plugins.bundle.config`）。
@@ -253,11 +293,39 @@ export function apply(ctx) {
       // 两者缺一不可：只给 store 不 load → current 为 null；
       // 只给实例不 load 也不 store → getSnapshot 不存在。
       resolveDirectory: () => {
-        const directory = ctx.modelDirectories.directoryFor(sessionId);
+      // ⚠️⚠️ **addressed subagent 会话必须交「不可用」占位**（真机事故 2026-12：
+      // 进入 subagent 会话即刷 `[jet-hub usage] 目录 load() 失败`）。
+      //
+      // 根因链：DSH 的 `ModelDirectory.assertAvailable()`（`directory.ts` 的
+      // `load()` / `select()` 第一行都会调它）在
+      // `sessions.subagentAddress(sessionId) !== undefined`（即 addressed subagent）
+      // 时**恒抛** `model selection is unavailable for addressed subagent sessions`。
+      // 官方在同位置（`conversation.input.model`）的写法是先算
+      // `available = subagentAddress(sessionId) === undefined`，只有 available 才
+      // 真正 `directory.load()`。本插件原先**无条件** `load: () => directory.load()`，
+      // 漏了这个守卫 ⇒ `usage-badge.js` 的 `tryResolve` 拿到 load 后调用必 reject
+      // ⇒ 每次渲染刷一条 warn。
+      //
+      // ⇒ subagent 会话下返回 `store: undefined` + no-op `load`：
+      //   `usage-badge.js` 的 `resolved.store !== undefined` 判据会自然走「不渲染」
+      //   分支（不改它的结构与 300/700/1500/2000ms 重试逻辑）。
+      //
+      // ⚠️ **防御式**：`ctx.sessions` 可能不存在（其它宿主版本 / 测试环境）。
+      //   `typeof ... === 'function'` 判不到时**按可用处理**（照旧走 directoryFor），
+      //   绝不因为拿不到 sessions 就把徽标全禁了。
+      const subagentUnavailable = typeof ctx.sessions?.subagentAddress === 'function'
+        && ctx.sessions.subagentAddress(sessionId) !== undefined;
+      if (subagentUnavailable) {
         return {
-          store: directory.store,
-          load: () => directory.load(),
+          store: undefined,
+          load: () => Promise.resolve(),
         };
+      }
+      const directory = ctx.modelDirectories.directoryFor(sessionId);
+      return {
+        store: directory.store,
+        load: () => directory.load(),
+      };
       },
       providerLabel,
       /**
@@ -276,9 +344,20 @@ export function apply(ctx) {
        *
        * ⚠️ 传**位次**（1-based），不是 accountId —— 用户 2026-11-10 要求「跟随位次」：
        *    选「位次 1」后去管理界面拖拽，回来仍是「位次 1」= 新的第 1 个号。
+       *
+       * ★ `tierAtSelection`（S6，2026-11-20）：**选定那一刻该账号的积分档位**。
+       *   服务端靠它判断「起点那一档是否已烧完」——不同则交出首位。
+       *   `undefined` = 算不出（无余额读数 / 恢复默认）⇒ 服务端回落 S5。
+       *   ⚠️ 不能省略：省了之后服务端永远拿不到快照，S6 对**所有新选择**
+       *   都静默不生效，而用户只会觉得「重选了起点还是先烧自己的短期」。
        */
-      writeRotation: (provider, sid, position) =>
-        rpcCall('account.setRotation', { provider, sessionId: sid, position }),
+      writeRotation: (provider, sid, position, tierAtSelection) =>
+        rpcCall('account.setRotation', {
+          provider,
+          sessionId: sid,
+          position,
+          ...(typeof tierAtSelection === 'string' ? { tierAtSelection } : {}),
+        }),
       readBadge: (provider, options) => rpcCall('usage.badge', { provider, ...options }),
       /**
        * 聚合 provider「上次**实际**转发成功的渠道」（P3）。
@@ -287,8 +366,30 @@ export function apply(ctx) {
        * 就要用它把 `aggregate` 重定向成真实渠道，而门控是同步渲染路径。
        * ⚠️ 返回 `{ provider: null }` 表示无历史 ⇒ 徽标**不渲染**。
        */
-      readActiveProvider: (canonicalId) =>
-        rpcCall('aggregate.activeProvider', canonicalId === undefined ? {} : { canonicalId }),
+      readActiveProvider: (canonicalId, sessionId) =>
+        rpcCall('aggregate.activeProvider', {
+          ...(canonicalId === undefined ? {} : { canonicalId }),
+          ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
+        }),
+      /**
+       * 「这个供应商被用户关闭了吗」（Gitee issue IKWS0A）。
+       *
+       * ⚠️ **必须注入**：`usage-badge.js` 的门控用 `props.readProviderClosed`，
+       *    拿不到函数时它**故意**退化成「未关闭」（止损判据读不到时宁可多显示）。
+       *    所以漏了这一行 ⇒ 修复**静默失效**，而徽标看起来一切正常。
+       *
+       * ⚠️ 走 `provider.closed` 而不是 `provider.status`：后者要为每家算
+       *    `total`/`disabled`，内部有 `fullCatalogIds`（自述最长 2000ms），
+       *    而本查询每 5 秒一次（`ACTIVE_PROVIDER_POLL_MS`）。
+       *    新端点是纯内存同步读，零 IO 零上游。
+       *
+       * ⚠️ 客户端拿到的是 `{ closed: Record<string, boolean> }` ⇒ 这里**就地**
+       *    折算成布尔，别把「查表」的责任漏给上层（否则每个调用点都要写一遍
+       *    `?.closed?.[id] === true`，本仓库已有「一语义两处写法」的多次事故）。
+       */
+      readProviderClosed: (provider) =>
+        rpcCall('provider.closed', { providers: [provider] })
+          .then((value) => value?.closed?.[provider] === true),
       // ⚠️ **这里曾有一个 `readExpiryOrder` prop，已删除**（真实死代码，审计实测指出）：
       //    它在 `c12b3ab` 上就已**零消费者** —— `AggregatePanel` 自己直接
       //    `rpcCall('aggregate.expiryOrder', {})`（`jet-hub.js`），从不经过本 prop。
@@ -307,6 +408,35 @@ export function apply(ctx) {
       // budgetMs 缺省由宿主取 10 分钟；传 0 或负数表示不限时。
       claimCredits: (provider, runTasks, budgetMs) =>
         rpcCall('credits.claimAll', { provider, runTasks, budgetMs }),
+      readCheckinTargets: () => rpcCall('credits.claimTargets', { providers: checkinProviders() }),
+      /**
+       * ★ 读「严格手动顺序」开关（2026-11-18 加）。
+       *
+       * ## 为什么弹窗需要它
+       *
+       * 用户要求「弹窗列表按后端选号机制排序」。而后端有**两种**排序策略：
+       *
+       * | 策略 | 条件 | 顺序 |
+       * |---|---|---|
+       * | 档位序 | `strictManualOrder === false` | 临期 → 短期 → 永久 → 不可用 |
+       * | 手动序 | `strictManualOrder === true` | 按用户拖拽序（档位仅判可用性）|
+       *
+       * ⇒ 弹窗必须知道这个开关，否则严格模式下**列表顺序与真实选号不一致**
+       *（用户看到列表第一个，实际请求却发给第三个）。
+       *
+       * ⚠️ 这是**次要状态**：读不到就按 `false`（默认档位序）走，不报错、不阻渲染
+       * —— 与设置页 `loadStrictManualOrder` 同一取向（那次也刻意不摊成红条）。
+       * ⚠️ 宿主侧该端点是**纯内存读**（零网络），可以随徽标每轮刷新一起取。
+       */
+      readStrictManualOrder: async (provider) => {
+        try {
+          const res = await rpcCall('strictManualOrder.getEnabled', { provider });
+          return res?.enabled === true;
+        } catch {
+          // 读不到 ⇒ 按默认（档位序）处理，不让次要状态阻断弹窗
+          return false;
+        }
+      },
     }),
   }, UsageBadgeGuarded))
 }

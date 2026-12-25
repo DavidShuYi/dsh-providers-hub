@@ -26,8 +26,10 @@ import {
   HTTP_HEADER_PRODUCT,
   HTTP_HEADER_PRODUCT_CODE,
 } from './buddy.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
 import type { BuddyProduct } from './product.js'
+import { describeCredentialFailure } from './www-authenticate.js'
 
 /** 签到状态查询端点（权威状态源）。 */
 export const CHECKIN_ACTIVITY_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
@@ -59,6 +61,55 @@ const CODE_ALREADY_CLAIMED = 10001
 const CODE_ALREADY_CLAIMED_ALT = 1001
 const CODE_NO_QUALIFICATION = 1002
 const CODE_ACTIVITY_ENDED = 1003
+/**
+ * 国际版（www.workbuddy.ai）的业务码：`41000` = 活动未开始或已结束，
+ * `40901` = 任务暂不可领取。
+ *
+ * ⚠️ 两个产品的码表**不是同一套**：国内版用 1001/1002/1003，国际版这两条是
+ * 社区实现 `workbuddy_intl_daily.py` 用真实凭据跑出来的（见
+ * `docs/agent-notes/providers-workbuddy-intl-checkin.md`）。把它们归到 `inactive` 而不是 `failed` ——
+ * 「活动没开」是**当天不会到账**的正常状态，报到 `failed` 会让自动签到把它
+ * 当成可重试的故障，一天里反复打上游。
+ */
+const CODE_INTL_ACTIVITY_NOT_STARTED = 41000
+const CODE_INTL_TASK_UNAVAILABLE = 40901
+/**
+ * 「今天已经领过了」的**精确文案**判据（兜底）。
+ *
+ * 国内版用业务码（10001/1001）表达幂等，而国际版的重复领取只保证 HTTP
+ * 400/409 + 一句 `已签到` 文案 —— 业务码未必落在上面那张表里。只在**未知码**上
+ * 才用文案兜底。
+ *
+ * ⚠️⚠️ **这条兜底是「把真实失败翻成假成功」的高危面**（PR #87 对抗审计 P0-1，
+ * 实测 13 条真实失败报文里 9 条被吃掉）。上游的**失败**报文里大量出现
+ * 「已签」两个字，但语义完全不是「今天领过了」：
+ *
+ * | 上游失败报文 | 真实语义 | 宽口径 `/已签|已领|already/i` 的判定 | 应为 |
+ * |---|---|---|---|
+ * | `今日已签到记录写入失败` | **写入失败** | already-claimed（假成功） | `failed` |
+ * | `账号已被限制，今日已签到次数异常` | 风控 | already-claimed | `failed` |
+ * | `请求非法，已签名校验不通过` | 签名校验 | already-claimed | `failed` |
+ * | `当前账号已签出，请重新登录` | **认证失效** | already-claimed | `failed` |
+ * | `already expired` / `already ended` | 活动结束 | already-claimed | `failed` |
+ * | `领取名额已签满，请稍后再试` | 名额满 | already-claimed | `failed` |
+ * | `已签署的用户协议有更新` | 协议 | already-claimed | `failed` |
+ *
+ * **后果链**：`already-claimed` ⇒ `computeClaimSummary` 的
+ * `alreadyClaimed += 1` **且 `coversToday += 1`** ⇒ `auto-checkin.ts` 的
+ * `proven.add(provider)` ⇒ 该渠道当天被记为「已处理」、下个时段不再重试 ⇒
+ * **当天静默漏领 + 反向告诉用户「已领到」**。
+ * ⚠️ 误判成 `already-claimed` 比误判成 `inactive` **严格更糟**：`inactive`
+ * 不计 `coversToday`，只丢一个时段；`already-claimed` 丢**一整天**。
+ *
+ * **因此判据必须是整句锚定**（`^…$`），不能是子串。收窄后漏判的形态会回落到
+ * `failed` —— 那是**安全方向**（`failed` 会重试，且如实告知用户）。
+ * 新增形态时**必须同时**加一条「失败报文 ⇒ failed」的对立面用例。
+ */
+const ALREADY_CLAIMED_TEXT: readonly RegExp[] = [
+  /^(今天|今日)?已(经)?签到(过|了|过了|过的)?[。.!！]?$/i,
+  /^(今天|今日)?已(经)?领取(过|了|过了|过的)?[。.!！]?$/i,
+  /^already (checked in|claimed)( today)?[.!]?$/i,
+]
 
 /** 签到活动状态（字段名已转为 camelCase）。 */
 export interface CheckinStatus {
@@ -400,6 +451,8 @@ export interface CreditBalance {
    * UI 可以据此提示「另有 N 已失效」，既不误导也不丢信息。
    */
   expiredTotal: number
+  /** 日奖励发放记录中最近的到期时刻（毫秒），仅用于展示，不表示该批魔粒仍有余额。 */
+  dailyGrantExpiresAt?: number
   /**
    * `total` 中**即将到期**的额度（可选；`undefined` = 上游未下发该口径）。
    *
@@ -484,6 +537,17 @@ export interface CreditBalance {
     amount: number
     unit: string
   }
+}
+
+/**
+ * 带原因的余额查询结果（与 `ProviderBalanceDetail` 同形）。
+ *
+ * ⚠️ `balance === null` 时 `error` 是**可读原因**（可能来自网关的
+ * `WWW-Authenticate`）；绝不能用 `balance: { total: 0, … }` 表达「查不到」。
+ */
+export interface CreditBalanceDetail {
+  balance: CreditBalance | null
+  error?: string
 }
 
 /**
@@ -582,7 +646,7 @@ async function postJson(
     } catch {
       // 非 JSON：多半是网关 HTML 错误页（凭据失效的典型表现）。
       // 如实带上状态码，让「HTTP 401/403 → 凭据问题」这条线索浮出来。
-      return { ok: false, message: describeNonJsonResponse(response.status, text) }
+      return { ok: false, message: describeNonJsonResponse(response.status, text, response.headers) }
     }
     if (typeof parsed !== 'object' || parsed === null) {
       return { ok: false, message: UNPARSABLE_RESPONSE_MESSAGE }
@@ -597,14 +661,18 @@ async function postJson(
 /**
  * 把「响应不是 JSON」整理成可读原因。
  *
- * 凭据过期时腾讯网关返回 HTML 错误页，原始报错是
+ * 凭据失效时腾讯网关返回 HTML 错误页，原始报错是
  * `Unexpected token '<', "<html> <h"... is not valid JSON` —— 用户既不知道
  * 发生了什么，也看不出该重新登录。这里改为明确指向凭据问题并附状态码。
+ *
+ * ⚠️ 401/403 还读 `WWW-Authenticate` 的 `error_description`（会话被撤销时
+ * 那句「Session has been revoked」只在这个响应头里）—— 解析与文案由
+ * `www-authenticate.ts` 统一提供，与补偿积分模块共用同一份实现。
  */
-function describeNonJsonResponse(status: number, text: string): string {
+function describeNonJsonResponse(status: number, text: string, headers?: Headers): string {
   // 401/403 基本就是凭据失效；其余状态也一并如实给出，不做过度推断。
   if (status === 401 || status === 403) {
-    return `凭据已失效（HTTP ${status}），请重新登录该账号`
+    return describeCredentialFailure(status, headers)
   }
   const snippet = text.trim().slice(0, 80).replace(/\s+/g, ' ')
   return `服务端返回了非 JSON 响应（HTTP ${status}）：${snippet}`
@@ -618,7 +686,7 @@ function describeNonJsonResponse(status: number, text: string): string {
 export async function fetchCheckinStatus(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<CheckinStatus | null> {
   const result = await postJson(CHECKIN_ACTIVITY_STATUS_PATH, credential, product, fetcher)
   if (!result.ok) return null
@@ -652,21 +720,35 @@ export async function fetchCheckinStatus(
 export async function claimDailyCheckin(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ClaimOutcome> {
   const result = await postJson(DAILY_CHECKIN_PATH, credential, product, fetcher)
   if (!result.ok) {
     return { kind: 'failed', code: -1, message: result.message }
   }
   const body = result.body
-  const code = typeof body.code === 'number' ? body.code : -1
+  // ⚠️ 上游有时把业务码下发成**字符串**（`"41000"` / `"0"`）。只认 number 会把
+  //    新登记的 41000/40901 全部失效（落到 -1 ⇒ failed ⇒ 一天里反复重试），
+  //    也会把成功的 `"0"` 判成失败。两处都接受，非数值仍是 -1。
+  const rawCode = body.code
+  const code = typeof rawCode === 'number'
+    ? rawCode
+    : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())
+      ? Number.parseInt(rawCode.trim(), 10)
+      : -1
   const message = readString(body, 'msg')
 
   if (code === CODE_ALREADY_CLAIMED || code === CODE_ALREADY_CLAIMED_ALT) {
     return { kind: 'already-claimed', message: message.length > 0 ? message : '今天已签到' }
   }
-  if (code === CODE_NO_QUALIFICATION || code === CODE_ACTIVITY_ENDED) {
+  if (code === CODE_NO_QUALIFICATION || code === CODE_ACTIVITY_ENDED
+    || code === CODE_INTL_ACTIVITY_NOT_STARTED || code === CODE_INTL_TASK_UNAVAILABLE) {
     return { kind: 'inactive', message: message.length > 0 ? message : '当前无领取资格' }
+  }
+  if (code !== 0 && ALREADY_CLAIMED_TEXT.some((pattern) => pattern.test(message.trim()))) {
+    // ⚠️ 只在**未知码**上兜底，且必须**整句**匹配 —— 子串匹配会把
+    //    「今日已签到记录写入失败」这类失败报文翻成假成功（见常量处的长注释）。
+    return { kind: 'already-claimed', message }
   }
   if (code !== 0) {
     return { kind: 'failed', code, message: message.length > 0 ? message : '领取失败' }
@@ -752,23 +834,14 @@ function parseCreditPackage(entry: Record<string, unknown>): CreditPackage {
 }
 
 /**
- * 查询账号的积分余额（剩余 credits）。
+ * 解析 `get-user-resource` 的响应体为 {@link CreditBalance}。
  *
- * 两个产品通用（见 {@link USER_RESOURCE_PATH} 的说明）。网络失败、响应非法或
- * 业务码非 0 时返回 null —— 与 {@link fetchCheckinStatus} 同款语义，让调用方
- * 能把「查不到」与「余额为 0」区分开，不要把网络故障显示成 0 积分。
- *
- * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。这与签到端点的
- * 单层 `data` 结构不同，是本接口最容易解析错的地方。
+ * 业务码非 0 / 任一层结构缺失 / `Accounts` 不是数组时返回 `null` ——
+ * 与 {@link fetchCreditBalance} 的「查不到」语义一致（**不是 0**）。
+ * 抽出来让 `fetchCreditBalance` 与 `fetchCreditBalanceDetailed` 共用同一份
+ * 判据，避免「详细版」另写一套解析而分叉。
  */
-export async function fetchCreditBalance(
-  credential: BuddyCredential,
-  product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
-): Promise<CreditBalance | null> {
-  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
-  if (!result.ok) return null
-  const body = result.body
+function parseCreditBalanceBody(body: Record<string, unknown>): CreditBalance | null {
   if (body.code !== 0) return null
   // data.Response.Data —— 两层嵌套，逐层校验，任一层缺失即视为不可解析
   const outer = body.data
@@ -798,6 +871,75 @@ export async function fetchCreditBalance(
     packages.reduce((sum, pkg) => sum + (pkg.active ? 0 : pkg.remaining), 0),
   )
   return { total, packages, expiredTotal }
+}
+
+/**
+ * 余额响应不可用时的可读原因（业务码非 0 / 结构不认识）。
+ *
+ * ⚠️ 保留上游 `msg` 原文（排障线索）；**不把「查不到」写成 0** —— 调用方拿到的
+ * 仍是 `balance: null`，只是多了一句能行动的原因。
+ */
+function describeCreditBalanceFailure(body: Record<string, unknown>): string {
+  const code = body.code
+  if (code !== 0) {
+    const codeText = typeof code === 'number' || typeof code === 'string'
+      ? String(code)
+      : '缺失'
+    const msg = readString(body, 'msg')
+    return msg.length > 0
+      ? `上游拒绝（业务码 ${codeText}）：${msg}`
+      : `上游拒绝（业务码 ${codeText}）`
+  }
+  return '余额响应结构不认识（缺少 data.Response.Data.Accounts）'
+}
+
+/**
+ * 查询账号的积分余额（剩余 credits），**带真实失败原因**。
+ *
+ * 与 {@link fetchCreditBalance} 打同一个端点、同一份解析；区别只在失败时不再
+ * 只回 `null`（共享骨架会给它统一补一句写死的「余额查询失败」，把 401 被撤销 /
+ * 业务码拒绝的真实原因吞掉），而是把原因交给调用方透出到面板。
+ *
+ * ⚠️ 失败时 `balance` 恒为 `null`（**绝不允许写成 0** —— 0 是「已用光」的语义）。
+ *
+ * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。
+ */
+export async function fetchCreditBalanceDetailed(
+  credential: BuddyCredential,
+  product: BuddyProduct,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
+): Promise<CreditBalanceDetail> {
+  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
+  // postJson 的 message 已含可读原因（401/403 还带 WWW-Authenticate 的说明）。
+  if (!result.ok) return { balance: null, error: result.message }
+  const balance = parseCreditBalanceBody(result.body)
+  if (balance === null) {
+    return { balance: null, error: describeCreditBalanceFailure(result.body) }
+  }
+  return { balance }
+}
+
+/**
+ * 查询账号的积分余额（剩余 credits）。
+ *
+ * 两个产品通用（见 {@link USER_RESOURCE_PATH} 的说明）。网络失败、响应非法或
+ * 业务码非 0 时返回 null —— 与 {@link fetchCheckinStatus} 同款语义，让调用方
+ * 能把「查不到」与「余额为 0」区分开，不要把网络故障显示成 0 积分。
+ *
+ * ⚠️ 本函数**保持返回 `null` 的语义不变**（其它调用方依赖它）。需要真实失败
+ * 原因时用 {@link fetchCreditBalanceDetailed}。
+ *
+ * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。这与签到端点的
+ * 单层 `data` 结构不同，是本接口最容易解析错的地方。
+ */
+export async function fetchCreditBalance(
+  credential: BuddyCredential,
+  product: BuddyProduct,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
+): Promise<CreditBalance | null> {
+  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
+  if (!result.ok) return null
+  return parseCreditBalanceBody(result.body)
 }
 
 /**

@@ -31,10 +31,13 @@
  * ## ⚠️ 只覆盖**已接入临期折算**的渠道（刻意不在此写数字：权威是
  * `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`，抄一份必然漂移）
  *
- * 未接入的渠道（`qoder` / `qodercn` / `cline` / `raccoon` / `minimax` /
- * `gemini` / `opencode`）**刻意缺席**：它们的余额响应没有跨账号的到期口径
- *（见 `aggregate-expiry.ts` 的逐渠道判据表）。缺席的**运行时后果**是
- * `credentialExpiry` 返回 `UNUSABLE`（该候选本轮被剔除）。
+ * 未接入的渠道（`cline` / `codely` / `gemini` / `opencode` / `qiniu` /
+ * `qurwork`）**刻意缺席**：它们的余额响应没有跨账号的到期口径（`qiniu` 甚至
+ * 没有余额端点，见 `aggregate-expiry.ts` 的逐渠道判据表与
+ * `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED` 逐条理由）。
+ * 缺席的**运行时后果**是 `credentialExpiry` 返回 `UNUSABLE`（该候选本轮被剔除）。
+ * ⚠️ `qoder` / `qodercn` / `minimax` / `minimaxintl` / `raccoon` / `deveco`
+ * **都已接入**（旧注释把前四家与 raccoon 当作未接入样本，已过期）。
  *
  * ## ⚠️⚠️ **但「哪些虚拟模型可以播报」不由本表派生**（2026-10-08 设计复审更正）
  *
@@ -57,6 +60,7 @@
  */
 
 import {
+  sharedPackageExpiry,
   accioExpiry,
   buddyExpiry,
   codeArtsExpiry,
@@ -74,13 +78,31 @@ import {
   qoderExpiry,
   // ⚠️ AStudio（讯飞 AstronStudio，2026-10-20 新增）
   astudioExpiry,
+  qwenworkExpiry,
   // ⚠️ MiniMax Code（中国版 / 国际版共用，2026-10-20 新增）
   minimaxExpiry,
   zcodeExpiry,
   // ⚠️ MonkeyCode 国内站 / 国际站 + 百智云（本 fork 独有，2026-11-02 新增）
   monkeycodeExpiry,
   baizhiExpiry,
+  // ⚠️ AgnesCode（国内站 / 国际站共用，本 fork 独有，2026-11-19 新增）
+  agnescodeExpiry,
+  todayExpiry,
+  doubaoExpiry,
+  // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19 新增）：两家均无逐包到期时间。
+  raccoonExpiry,
+  devecoExpiry,
 } from './aggregate-expiry.js'
+// ⚠️ AgnesCode（2026-11-19）：两站共用同一个折算原语，但**必须各传各的 product**
+//（账号池不互通、域名族不同）。
+import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
+import type { AgnescodeCredential } from './agnescode.js'
+import { TODAY, TODAY_INTL } from './today-product.js'
+import type { TodayCredential } from './today.js'
+import type { DoubaoCredential } from './doubao.js'
+// ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19 新增）。
+import type { RaccoonCredential } from './raccoon.js'
+import type { DevecoCredential } from './deveco.js'
 // ⚠️ Qoder（国际版 / 中国版，2026-10-20 新增）：与 minimax 同款 —— 两站共用
 //    同一套 `src/qoder*.ts` 实现，差异全在 `src/qoder-product.ts` 的
 //    `QODER` / `QODER_CN` 常量（域名 / client_id / 模型表）。
@@ -110,6 +132,7 @@ import type { MinimaxCredential } from './minimax.js'
 import type { AccioCredential } from './accio.js'
 import type { OfficeAceCredential } from './officeace-auth.js'
 import { CODEBUDDY, WORKBUDDY, type BuddyProduct } from './product.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { LOBSTERAI } from './lobsterai-product.js'
 import { TRAE } from './trae-product.js'
 import type { BuddyCredential } from './buddy.js'
@@ -128,6 +151,9 @@ import type { ProviderRuntime } from './provider-runtime.js'
 // ⚠️ 只导入**类型**（`CreditBalance` 是取数原语的返回形状）：本表只是「选哪个原语」，
 //    不解释余额内容（那个判据在 `aggregate-expiry.ts` 的各家原语里）。
 import type { CreditBalance } from './credits.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import type { QwenworkCredential } from './qwenwork.js'
 
 /** 一个渠道的临期折算实现（`ProviderRuntime.expiry` 的非空形态）。 */
 export type ProviderExpiry = NonNullable<ProviderRuntime['expiry']>
@@ -143,6 +169,7 @@ export type ProviderExpiry = NonNullable<ProviderRuntime['expiry']>
  *    那与中国版的实际行为**完全一致**，只对国际站少一层绕行。
  */
 export interface ProviderExpiryDeps {
+  readonly lobsteraiFetchFor?: (id?: string) => typeof fetch
   /**
    * MiniMax 国际站的 `X-Forwarded-For` 绕行头（**惰性**读，用户随时可改）。
    *
@@ -218,6 +245,21 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
       context?.cachedBalance === undefined
         ? undefined
         : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      getChannelFetcher(product.id, context?.accountId ?? ''),
+    ),
+  }
+}
+
+/** 千问办公双站临期折算工厂：只换 product，折算原语复用 aggregate-expiry 的 qwenworkExpiry。 */
+function qwenworkFamilyExpiry(product: QwenworkProduct, deps: ProviderExpiryDeps): ProviderExpiry {
+  return {
+    credentialExpiry: (c, context) => qwenworkExpiry(
+      c as QwenworkCredential,
+      product,
+      context?.cachedBalance === undefined
+        ? undefined
+        : async () => (await context.cachedBalance!(context.accountId)) as CreditBalance | null | undefined,
+      getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }
@@ -230,11 +272,21 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
  */
 export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Record<string, ProviderExpiry>> {
   return {
+    // 千问办公两站共用同一折算原语（qwenworkExpiry），只换 product 与通道 fetcher。
+    qwenwork: qwenworkFamilyExpiry(QWENWORK, deps),
+    qwenworkintl: qwenworkFamilyExpiry(QWENWORKINTL, deps),
     // ⚠️ 两个 buddy 系产品：原语相同、product 不同（`CODEBUDDY` / `WORKBUDDY`）。
     buddy: buddyFamilyExpiry(CODEBUDDY),
     workbuddy: buddyFamilyExpiry(WORKBUDDY),
     loomy: { credentialExpiry: (c) => loomyExpiry(c as LoomyCredential) },
-    codearts: { credentialExpiry: (c) => codeArtsExpiry(c as CodeArtsCredential) },
+    codearts: {
+      credentialExpiry: (c, context) => codeArtsExpiry(
+        c as CodeArtsCredential,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      ),
+    },
     zcode: { credentialExpiry: (c, context) => zcodeExpiry(c as ZcodeCredential, context) },
     lobsterai: {
       credentialExpiry: (c, context) => lobsteraiExpiry(
@@ -243,6 +295,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        deps.lobsteraiFetchFor?.(context?.accountId),
       ),
     },
     trae: {
@@ -290,6 +343,87 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
       credentialExpiry: (c, context) => marvisExpiry(
         c as MarvisCredential,
         MARVIS,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      ),
+    },
+    // ⚠️ AgnesCode（两站，2026-11-19）：与 marvis **同格**（订阅池只有两个标量桶、
+    //    没有任何逐笔日期 ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE`）。
+    //    ⚠️ 三处必须同改（本表 + `WIRED_EXPIRY_PROVIDERS` + 折算原语
+    //    `agnescodeExpiry`）—— 漏任何一处都是**静默**的（聚合轮换列表里看不到它）。
+    //    ⚠️ `agnescodeintl` **必须传 `AGNESCODE_INTL`** —— 但要说清**为什么**，因为
+    //    2026-11-19 我实测证伪了原注释给出的那个理由：「传国内站会让国际账号的余额
+    //    请求打到错误 base」**不成立** —— `fetchAgnescodeBalance` 的 host 取的是
+    //    **凭据里的 `bff_base`**（`src/agnescode.ts:579`，那才是权威），`product`
+    //    在余额路径上**只贡献超时**。
+    //    ⇒ 真正会因传错站而坏的是**手工录入无 base** 的那条路径：
+    //    `parseAgnescodeCredential` 用 `product.fallbackBffBase` 补 base，国际站账号
+    //    手工录入时若传错站，会补成 `.cn` 的 base ⇒ 恒 401 ⇒ 折算恒 `UNUSABLE`。
+    //    守卫在 `tests/unit/expiry-runtime-parity.spec.ts` 的
+    //    「必须拿到 INTL 的 product」（行为判据：断真实调用里的实参）。
+    agnescode: {
+      credentialExpiry: (c, context) => agnescodeExpiry(
+        c as AgnescodeCredential,
+        AGNESCODE,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AGNESCODE.id, context?.accountId ?? ''),
+      ),
+    },
+    agnescodeintl: {
+      credentialExpiry: (c, context) => agnescodeExpiry(
+        c as AgnescodeCredential,
+        AGNESCODE_INTL,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AGNESCODE_INTL.id, context?.accountId ?? ''),
+      ),
+    },
+    today: {
+      credentialExpiry: (c, context) => todayExpiry(
+        c as TodayCredential,
+        TODAY,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(TODAY.id, context?.accountId ?? ''),
+      ),
+    },
+    todayintl: {
+      credentialExpiry: (c, context) => todayExpiry(
+        c as TodayCredential,
+        TODAY_INTL,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(TODAY_INTL.id, context?.accountId ?? ''),
+      ),
+    },
+    doubao: {
+      credentialExpiry: (c, context) => doubaoExpiry(
+        c as DoubaoCredential,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      ),
+    },
+    // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19）：无逐包到期时间，折算走
+    //    「有余额即 NEVER、烧光即 UNUSABLE」（与 modelscope / marvis 同格）。
+    //    三处必须同改（本表 + `WIRED_EXPIRY_PROVIDERS` + 折算原语）。
+    raccoon: {
+      credentialExpiry: (c, context) => raccoonExpiry(
+        c as RaccoonCredential,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      ),
+    },
+    deveco: {
+      credentialExpiry: (c, context) => devecoExpiry(
+        c as DevecoCredential,
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
@@ -360,6 +494,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        context?.accountId,
       ),
     },
     baizhi: {
@@ -414,6 +549,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
            * ⇒ 两站都显式传，判据同形。
            */
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, context?.accountId ?? ''),
           ...context?.cachedBalance === undefined
             ? {}
             : {
@@ -437,6 +573,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
           jwt: credential?.jwt ?? '',
           organizationCode: credential?.organizationCode ?? '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, context?.accountId ?? ''),
           ...context?.cachedBalance === undefined
             ? {}
             : {
@@ -509,9 +646,9 @@ function qoderFamilyExpiry(product: QoderProduct, deps: ProviderExpiryDeps): Pro
       // ⚠️ **按 `accountId` 现取**（与 `minimaxIntl` 同款）：账号可能随时改代理。
       //    `context.accountId` 缺失时传空串 —— 与解析器的契约一致
       //    （空 id 会去查「登录预置」那条，查不到则直连）。
-      deps.qoderFetchFor === undefined
-        ? undefined
-        : deps.qoderFetchFor(context?.accountId ?? ''),
+      product.id === QODER.id && deps.qoderFetchFor !== undefined
+        ? deps.qoderFetchFor(context?.accountId ?? '')
+        : undefined,
     ),
   }
 }
@@ -550,11 +687,12 @@ function minimaxFamilyExpiry(product: MinimaxProduct, deps: ProviderExpiryDeps):
        * 一致性由 `expiry-runtime-parity.spec.ts` 的真跑 `apply()` 锁住。
        */
       product.id === 'minimaxintl'
-        && deps.minimaxIntlFetchFor !== undefined
-        && context?.accountId !== undefined
-        && context.accountId !== ''
-        ? deps.minimaxIntlFetchFor(context.accountId)
-        : undefined,
+        ? (deps.minimaxIntlFetchFor !== undefined
+            && context?.accountId !== undefined
+            && context.accountId !== ''
+            ? deps.minimaxIntlFetchFor(context.accountId)
+            : undefined)
+        : getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }

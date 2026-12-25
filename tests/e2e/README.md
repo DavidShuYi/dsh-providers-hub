@@ -21,6 +21,7 @@
 | `accio-chat-probe.e2e.spec.ts` | `DSH_ACCIO_CHAT_E2E=1` + `DSH_ACCIO_CHAT_E2E_CONFIRM=yes` | 发一条极小请求。**默认用全目录最低倍率模型** `1Drift-N8kP2Q7wR5mX`（x0.013，实测最低）。可用 `ACCIO_PROBE_MODEL` 覆盖，⚠️ **未知 id 直接拒绝**、倍率超 x0.2 需 `ACCIO_PROBE_ALLOW_EXPENSIVE=1` |
 | `accio-tools-probe.e2e.spec.ts` | `DSH_ACCIO_TOOLS_E2E=1` + `DSH_ACCIO_TOOLS_E2E_CONFIRM=yes` | 工具调用**往返**（带 tools → 结构化 `tool-call` → 回传结果 → 最终正文）+ **思考链分离逐字对账**。⚠️ 另断言 `accioToolCallMergeTransform` 真的生效：同一个 id **恰好一个块**且参数**非空**（未合并会变成「N 个块 + 首块 `{}`」⇒ harness 把同一工具执行 N 次） |
 | `accio-image-probe.e2e.spec.ts`（`pnpm test:e2e:accio-image`） | `DSH_ACCIO_IMAGE_E2E=1` + `DSH_ACCIO_IMAGE_E2E_CONFIRM=yes` | **图片通路**（issue IKLR7V 的验收与**证据留存**，见下）。经**生产适配器全链路**发一张**现场生成**的 16×16 四象限纯色 PNG（左上红/右上绿/左下蓝/右下白），判据三条同时成立：**没抛错 + 字节桥接真被调用 + 四色全对**。另含纯文本对照，以及 ⚠️⚠️ 「`multimodal:false` 的模型带图必须被**本地拒绝**」——实测上游对它是**静默忽略图片**（GLM 5.1 会据此**幻觉**出四个颜色），这条是本家 `inputModalities` 写 `['text']` 的**唯一依据**，单测锁不住 |
+| `doubao-image-probe.e2e.spec.ts`（`pnpm test:e2e:doubao-image`） | `DSH_DOUBAO_IMAGE_E2E=1` + `DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes` | **豆包真实上传 + 识图**。逐个验证 `0` / `3` / `9` / `seed-lite-7b` / `person-minimax-m4` 的**本仓当前路由**：生产适配器读图后由 `uploadDoubaoImages` 以纯 Node HTTP 走 ImageX 四步协议（prepare_upload → ApplyImageUpload → TOS 直传 → CommitImageUpload；不启动浏览器、不使用默认超时覆盖）上传，再发 `10052` 附件块。判据是读图桥与上传器真被调用且四色全对；统一使用 256×256（16×16 在 Lite / Auto 上均实测过误读），模型 `0` 还验证纯文本追问仍记得旧图且上传次数不增加。会真实上传图片并消耗额度，默认整体跳过 |
 
 ## ⚠️ 图片探针的 fixture 不入库
 
@@ -211,7 +212,31 @@ pnpm test:e2e:accio-refresh
 
 # ⚠️ 会消耗 Accio 积分：**图片通路**（四象限色块图四色全对 + multimodal:false 必须被拒）
 pnpm test:e2e:accio-image
+
+# DevEco Code（华为内置模型通道）：免费通道，不消耗积分，但会消耗**新建会话额度**
+#    默认只跑 ①~⑥（⑦ 需 DSH_DEVECO_E2E_RATELIMIT=1）。凭据在仓库外时：
+#    npx cross-env DSH_DEVECO_E2E=1 DSH_DEVECO_CREDENTIAL_FILE=<仓库外 JSON> \
+#      npx vitest run --config vitest.e2e.config.ts tests/e2e/deveco-chat-probe.e2e.spec.ts
+pnpm test:e2e:deveco
 ```
+
+## ⚠️ DevEco 探针：两轮连跑需间隔 ≥60 s
+
+`deveco-chat-probe.e2e.spec.ts` 受一条比「积分」更紧的闸门约束：上游对**新建会话**
+限流（实测 ≈5 次/分钟），且这个额度**按账号、按时间窗**计算，探针的各轮之间共享它。
+
+- 带 `DSH_DEVECO_E2E_RATELIMIT=1` 的那一轮会跑 ⑦，它**故意把额度打满**。
+- 紧接着再跑一轮（哪怕不带该变量）时，窗口往往还没翻页 ⇒ 本轮**任何**新建会话的
+  请求都会被限流报文顶替。实测过同一个原因的两种表现：间隔 ≈7 s 时只有 ⑥ 红；
+  间隔 ≈20 s 时 ③④ 直接失败。前者曾让人误以为「只有 ⑥ 受影响」。
+- 探针的处理：由 ③（本轮第一个新建会话的请求）统一识别残留窗口。命中时
+  ③④⑤⑥⑦ 整组跳过、原因**只在开头打印一次**，①②（续期、目录，不建会话）照常断言，
+  退出码为 0。判据刻意很窄：只有「在产出任何正文之前」就被限流才算；鉴权 / 400 /
+  网络 / 超时 / 空回复一律照常失败，不会被当成窗口残留跳掉。
+
+⇒ **两轮之间请间隔 ≥60 s**。脚本里不写固定 `sleep`（会把干净窗口下的运行白白拖慢），
+等待由运行者负责。每轮收尾会打印 `本轮共使用 N 个上游会话`，它是「一轮烧多少额度」
+的客观依据；数字变大说明有用例在多建会话，应当被看见。
 
 ## ⚠️ Accio 图片探针：为什么它必须存在，以及两个账号来源
 

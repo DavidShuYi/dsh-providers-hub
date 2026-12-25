@@ -36,6 +36,10 @@
  *  （含 HTTP 状态码与错误体摘要），压成笼统一句会丢掉唯一有用的线索。
  * - `accio`：三条失败路径的**用户动作完全不同**（未登录 / 一般查询失败 /
  *   响应里没有余额字段），而 `fetchAccioBalanceDetailed` 自己给得出这三句。
+ * - `buddy` / `workbuddy`：401/403 往往是**服务端撤销了会话**（网关回 HTML
+ *   错误页，真因在 `WWW-Authenticate` 的 `error_description` 里）—— 必须
+ *   提示「凭据已失效，请重新登录」，笼统一句「余额查询失败」会让用户反复
+ *   刷新而不知道该重登。
  *
  * 故这些渠道给 `fetchBalanceDetailed`，文案由实现自己负责。
  * **绝不允许把「查不到」写成 0**（0 是「已用光」的语义）。
@@ -49,7 +53,9 @@
  *（三者都没传 `fetchImpl`）逐字等价，故生产行为不变。
  */
 
+import { guardedLobsteraiFetch, lobsteraiPaused } from './lobsterai-safety.js'
 import { CODEBUDDY, WORKBUDDY } from './product.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
 import { CLINE } from './cline-product.js'
 import { GEMINI } from './gemini.js'
@@ -68,8 +74,9 @@ import {
   fetchMinimaxCreditBalanceDetailed,
   fetchMinimaxSigninStatus,
 } from './minimax-credits.js'
-import { fetchRaccoonCreditBalance } from './raccoon-credits.js'
+import { claimRaccoonDailyCheckin, fetchRaccoonCreditBalance } from './raccoon-credits.js'
 // ⚠️ **本 fork 独有**（魔搭，2026-10-17）：魔粒余额原语。
+import { claimModelscopeDaily } from './modelscope-checkin.js'
 import { fetchModelscopeBalanceDetailed } from './modelscope-credits.js'
 import type { ModelscopeCredential } from './modelscope.js'
 import { MODELSCOPE } from './modelscope-product.js'
@@ -88,6 +95,14 @@ import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
 import { claimCodelyDailyCheckIn, fetchCodelyBalanceDetailed } from './codely-credits.js'
 import type { CodelyCredential } from './codely-auth.js'
 import { fetchAccioBalanceDetailed } from './accio-credits.js'
+// ⚠️ AgnesCode（2026-11-19）：订阅积分池（两个标量桶，无逐笔日期）。
+import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
+import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import type { QwenworkCredential } from './qwenwork.js'
+import { fetchTodayBalanceDetailed } from './today-credits.js'
+import { TODAY, TODAY_INTL } from './today-product.js'
 import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
 // ⚠️ **本 fork 独有**（豆包，2026-10-29）：签到/余额原语（端点待实测，如实 inactive）。
 import { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } from './doubao-credits.js'
@@ -96,11 +111,12 @@ import { fetchAutoclawBalanceDetailed, claimAutoclawDailyQuota } from './autocla
 import { AUTOCLAW_INTL } from './autoclaw-product.js'
 import { fetchTraeCreditBalance, claimTraeDailyCheckin, fetchTraeCheckinStatus } from './trae-credits.js'
 import { collectBuddyGrowth } from './buddy-growth.js'
+import { keepWorkBuddyIntlActivity } from './workbuddy-intl-activity.js'
 import { fetchZcodeBalance, type ZcodeBalanceResult } from './zcode-upstream.js'
 import {
   claimDailyCheckin,
   fetchCheckinStatus,
-  fetchCreditBalance,
+  fetchCreditBalanceDetailed,
   type CheckinStatus,
   type ClaimOutcome,
   type CreditBalance,
@@ -134,6 +150,12 @@ import {
 import { claimBaizhiDailyCheckin, fetchBaizhiBalanceDetailed } from './baizhi-credits.js'
 import type { BaizhiCredential } from './baizhi.js'
 import { BAIZHI } from './baizhi-product.js'
+// ⚠️ QuWork（2026-12-08）：积分在账号域 `llm.rrzu.com`，与模型网关不同域。
+import { fetchQurworkBalanceDetailed } from './qurwork-credits.js'
+import type { QurworkCredential } from './qurwork.js'
+import { DEVECO } from './deveco-product.js'
+import { fetchDevecoCreditBalance } from './deveco-credits.js'
+import type { DevecoCredential } from './deveco.js'
 import type { MonkeycodeCredential } from './monkeycode.js'
 import { MONKEYCODE, MONKEYCODE_INTL } from './monkeycode-product.js'
 
@@ -155,6 +177,13 @@ export interface ProviderCreditsDeps {
   /** Raccoon auth 实例（省略时回退到自由函数 + 全局 fetch）。 */
   readonly raccoon?: {
     fetchCreditBalance(credential: RaccoonCredential): Promise<CreditBalance | null>
+    /**
+     * 每日签到（办公端结算）。
+     *
+     * ⚠️ 与余额同一条口径：走实例方法才能保住注入的 `fetchImpl`
+     * （测试替身 / 代理）。省略时回退到自由函数。
+     */
+    claimDailyCheckin(credential: RaccoonCredential): Promise<ClaimOutcome>
   }
   /** ZCode auth 实例（省略时回退到自由函数 + 全局 fetch）。 */
   readonly zcode?: { fetchBalanceFor(credential: ZcodeCredential): Promise<ZcodeBalanceResult | undefined> }
@@ -208,6 +237,8 @@ export interface ProviderCreditsDeps {
    * ⚠️ 同样必须**惰性**调用（按 `accountId` 现取）：账号可能随时在面板里改代理。
    */
   readonly minimaxIntlFetchFor?: (accountId: string) => typeof fetch
+  /** DevEco Code 的按账号传输层（积分端点需与代理 / 账号网络配置一致）。 */
+  readonly devecoFetchFor?: (accountId: string) => typeof fetch
 }
 
 /**
@@ -226,7 +257,7 @@ export interface ProviderCreditsDeps {
  * 「没有额度」而不是「查不到」），故给一个具名占位包，让 UI 至少能显示
  * 「0 / 0」并带上 `result.planName`。
  */
-export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
+export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance | null {
   const packages: CreditPackage[] = result.buckets.map((bucket) => {
     const remaining = bucket.availableUnits ?? bucket.remainingUnits ?? 0
     const total = bucket.totalUnits ?? 0
@@ -248,21 +279,6 @@ export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
         : (result.expiresAt !== undefined ? new Date(result.expiresAt * 1000).toISOString() : ''),
     }
   })
-  if (packages.length === 0) {
-    packages.push({
-      name: result.planName ?? 'ZCode 免费额度',
-      unit: 'token',
-      remaining: result.remaining,
-      total: result.total,
-      used: Math.max(0, result.total - result.remaining),
-      active: true,
-      cycleStartTime: '',
-      cycleEndTime: '',
-      expiredTime: result.expiresAt !== undefined
-        ? new Date(result.expiresAt * 1000).toISOString()
-        : '',
-    })
-  }
   /**
    * ★★ 「**已领、但还没到生效时刻**」的计划 —— 单独成一个包（2026-10-23 实测）。
    *
@@ -302,6 +318,35 @@ export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
         : '',
     })
   }
+  /**
+   * ⚠️⚠️ **「上游一个桶都没下发」必须当「查不到」，不能当「额度为 0」**（2026-11-28，Gitee IKYNB9）。
+   *
+   * ## 报障现场
+   *
+   * 用户两个「鸡蛋号」（免费号），**一个本机领取的显示正常、另一个在别的机器领的显示 0**，
+   * 而**两个号在 ZCode 官方客户端里都能正常显示额度并可用**
+   * ⇒ 上游**有**数据，是本插件的口径读不到 ⇒ **不能判成 0**。
+   *
+   * ## 原实现错在哪
+   *
+   * 原来 `packages.length === 0` 时会**造一个 0/0 的包**：
+   *
+   * ```
+   * packages.push({ name: 'ZCode 免费额度', remaining: 0, total: 0, active: true, … })
+   * ```
+   *
+   * ⇒ 用户在界面上看到「ZCode 免费额度 0 / 0」，与「真的用光了」**完全同形**。
+   * 这违反本仓红线「**查不到不得判死**」（同族：zcode 的「证据不足不得判死」
+   * 「查不到不得判死」、baizhi 的「值必须写实」）。
+   *
+   * ## 为什么不能简单当成「已用光」
+   *
+   * 真·用完的形态是 **桶还在、`remaining_units` 为 0**；而这里是 **`balances: []`（零个桶）**
+   * —— 上游根本没下发任何额度信息。两种形态必须分开。
+   *
+   * ⚠️ 若既有桶又有待生效计划（`packages.length > 0`），照常返回 —— 那条路径不变。
+   */
+  if (packages.length === 0) return null
   return {
     // 仍是**全桶汇总**，与 `packages` 逐项之和一致（`fetchZcodeBalance` 就是这么累加的）。
     total: result.remaining,
@@ -401,12 +446,15 @@ export function createProviderCredits(
      * ⚠️ 这三条文案是用户报障修来的，**逐字保留**。
      */
     codearts: {
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         // 用带原因的版本：`fetchCodeArtsAccountInfo` 只回 null，会把
         // 「AK 限流」「签名失败」「凭据过期」压成同一句笼统文案，
         // 用户与排查者都拿不到线索（本端点就因此把一次 401 显示成了
         // 无信息量的「账户信息查询失败」）。
-        const result = await fetchCodeArtsAccountInfoDetailed(credential as CodeArtsCredential)
+        const result = await fetchCodeArtsAccountInfoDetailed(
+          credential as CodeArtsCredential,
+          getChannelFetcher('codearts', call?.accountId ?? ''),
+        )
         if (!result.ok) return fail(`账户信息查询失败：${result.message}`)
         const info = result.info
         if (!info.isCreditPackage) {
@@ -427,13 +475,18 @@ export function createProviderCredits(
        * 故 `precheckStatus: false` 跳过外部那次 CodeBuddy 式的状态查询 ——
        * 用 `fetchCheckinStatus` 打华为端点既发错请求又必然失败。
        */
-      claim: (credential) => claimCodeArtsDailyCheckin(credential as CodeArtsCredential),
+      claim: (credential, entry) =>
+        claimCodeArtsDailyCheckin(
+          credential as CodeArtsCredential,
+          getChannelFetcher('codearts', entry.id),
+        ),
       precheckStatus: false,
     },
 
     lobsterai: {
-      fetchBalance: (credential) =>
-        fetchLobsteraiCreditBalance(credential as LobsteraiCredential, LOBSTERAI),
+      fetchBalance: (credential, call) =>
+        fetchLobsteraiCreditBalance(credential as LobsteraiCredential, LOBSTERAI,
+          guardedLobsteraiFetch(call?.accountPool, call?.accountId)),
       /**
        * LobsterAI 的 `clientVersion` 是签到必填参数，需**动态**解析
        *（带 TTL 缓存，通常无额外网络开销）—— 故必须惰性调用，不能在注册时
@@ -445,11 +498,17 @@ export function createProviderCredits(
        * 领取流程内部已做 slot/context 预检 ⇒ `precheckStatus: false`
        *（外部再查一次纯属重复请求）。
        */
-      claim: async (credential) => {
+      claim: async (credential, entry, call) => {
+        // ⚠️ 只看**上游受限**（policyBlockedAtMs）—— `enabled === false` 是用户
+        // 手动停用，只影响自动选号；停用账号同样有当日积分可领（AGENTS §4.2）。
+        if (entry?.policyBlockedAtMs || lobsteraiPaused(call?.accountPool, entry?.id)) {
+          return { kind: 'failed', code: -1, message: 'LobsterAI 账号受限，已暂停签到' }
+        }
         const clientVersion = deps.lobsteraiClientVersion !== undefined
           ? await deps.lobsteraiClientVersion()
           : LOBSTERAI.fallbackClientVersion
-        return claimLobsteraiDailyCheckin(credential as LobsteraiCredential, LOBSTERAI, clientVersion)
+        return claimLobsteraiDailyCheckin(credential as LobsteraiCredential, LOBSTERAI, clientVersion,
+          guardedLobsteraiFetch(call?.accountPool, entry?.id))
       },
       precheckStatus: false,
     },
@@ -512,10 +571,22 @@ export function createProviderCredits(
      * ⚠️ 用 {@link ProviderCredits.fetchBalanceDetailed}：三种失败的**用户动作**
      * 完全不同（Key 失效 → 重生成；端点侧拒绝 → 多半是账号未实名，换 Key 无用；
      * 缺字段 → 上游改版该报「读数格式变了」），压成笼统的「查询失败」会误导。
+     *
+     * ⚠️⚠️ **`precheckStatus: false` 的理由（2026-11-15，PR #83）：本家必须在账本上
+     * 预检，不是查状态端点。** `claimModelscopeDaily` 自己先读一遍发放记录，
+     * 只要今天已经有 `daily_active`（且金额 > 0）就直接返回 `already-claimed`，
+     * **一次登录请求都不发**。外部再走一遍 `CheckinStatus` 只会多打一次上游
+     * —— 而本家唯一的状态来源就是同一份发放记录，等于把同一个请求发两遍。
+     *
+     * ⚠️ 反过来也成立：**「不发登录请求」这条约束只有 claim 内部守得住**
+     * （外部预检看不见「今天已到账但 `CheckinStatus` 未就绪」这个中间态）。
+     * 所以这一格**不要**照抄 `codearts`/`autoclaw` 那几家的 `true`。
      */
     modelscope: {
       fetchBalanceDetailed: async (credential) =>
         fetchModelscopeBalanceDetailed(credential as ModelscopeCredential, MODELSCOPE),
+      precheckStatus: false,
+      claim: (credential) => claimModelscopeDaily(credential as ModelscopeCredential),
     },
 
     /**
@@ -650,16 +721,32 @@ export function createProviderCredits(
         return balance === null ? fail('积分查询失败（凭据失效或响应异常）') : ok(balance)
       },
       /**
-       * ⚠️ **raccoon 没有签到端点**：每日 300 积分由服务端按日自动发放
-       *（账单里的 `daily_grant`，实测注册后 1 分钟即到账）⇒ **刻意不提供 `claim`**。
-       * 客户端按能力矩阵（`raccoon: { balance: true, onboardingTasks: true }`，
-       * **无** `dailyCheckin`）根本不会渲染「一键领取积分」按钮。
+       * 每日签到 = **办公端 `setting_info` 结算触发器** + 余额差核对。
        *
-       * ⚠️ 文案**逐字保留**，含那句可操作指引「登录奖励请在『新手任务』中领取」
-       * —— 用户看完才知道下一步该点哪里（压成泛化模板会丢掉它）。
+       * ## ⚠️⚠️ 旧注释「raccoon 没有签到端点」已作废（2026-11-15 真实账号复验）
+       *
+       * 原依据「`/points/v1|v2` 下 `sign_in` / `check_in` / `daily` 全 404」
+       * **仍然成立**，但结论下早了 —— 每日积分的触发器在**办公端**：
+       * `GET /api/web/office/v3/setting_info` 带桌面端身份头访问一次，服务端就
+       * **按天幂等**结算当日每日积分。实测（2026-11-16 00:14 UTC+8，3 个真实
+       * 账号）三个账号的 `available_points` 各 **+300**，响应带
+       * `point_grant_popups: [{source:'daily', points:300}]`；紧接着再调一次
+       * ⇒ `popups: []` + 余额不变。
+       *
+       * ⚠️ 走实例方法（`deps.raccoon.claimDailyCheckin`）以保留注入的
+       * `fetchImpl`；未传实例时回退到自由函数，与余额查询同一条口径。
+       * ⚠️ 必须 `precheckStatus: false`：本渠道**没有**与 `CheckinStatus` 同构的
+       * 状态端点（签到状态判据在余额差 / 账单里），而骨架默认值 `true` 会拿
+       * **buddy 式**的 `fetchCheckinStatus` 去打 Raccoon 端点 —— 一次**必然失败的
+       * 真实上游请求**（与 loomy 同型）。幂等由服务端按天保证，不需要外部预检。
        */
-      claimUnavailableReason: 'Raccoon Work 不支持每日签到（每日积分由服务端自动发放；'
-        + '登录奖励请在「新手任务」中领取）',
+      claim: async (credential) => {
+        const viaInstance = deps.raccoon?.claimDailyCheckin
+        return typeof viaInstance === 'function'
+          ? await viaInstance.call(deps.raccoon, credential as RaccoonCredential)
+          : await claimRaccoonDailyCheckin(RACCOON, credential as RaccoonCredential)
+      },
+      precheckStatus: false,
     },
 
     /**
@@ -744,16 +831,17 @@ export function createProviderCredits(
     },
 
     /**
-     * 豆包（Doubao，字节跳动）：**签到端点已真机实测**（2026-11-03），余额无概念。
+     * 豆包：余额与签到**双双真机接上**（签到 2026-11-03、余额 2026-11-26），整条腿零浏览器。
      *
-     * ⚠️ 用 `fetchBalanceDetailed` + 显式 `claim` 两个原语（`doubao-credits.ts`）：
-     *    前者**无条件**回 `{ balance: null, error: '豆包无积分余额概念…' }` ——
-     *    这是如实的「没有这个概念」，不是「还没实测」。**正常路径不会调用到它**：
-     *    `credits.balances` 端点在查表分派**之前**就把豆包短路成
-     *    `{ accounts: [] }`（`src/jet-hub-rpc.ts`），故统计带永远拿到空列表、
-     *    不会因为没有余额而把 `creditsPartial` 误置位。保留它只为让本表形状
-     *    统一（`credits.claimAll` 与 `credits.balances` 共用这张表），且万一有
-     *    调用方绕过端点时仍能拿到可读原因而不是抛出。
+     * ⚠️ 余额走 `fetchDoubaoBalanceDetailed`：额度面板同款接口
+     *    `POST /alice/commerce/sale/subscription/overview/`（body `{"product_line":"membership"}`，
+     *    **零浏览器、零签名**），映射成 `total`（面板「可用额度」）+ 逐分类（套餐 / 赠送，
+     *    金额是带千分位的字符串）。失败时回 `{ balance: null, error }` 并让统计带亮 warn
+     *    色 —— 那是有意的真警报。
+     *
+     *    ⚠️⚠️ 两条历史结论都已作废：2026-11-13「豆包无余额概念」只是没找到端点；
+     *    2026-11-26 白天「commerce 网关校验 `a_bogus` ⇒ 一律 404」是误判 ——
+     *    404 的唯一原因是把 **POST 写成了 GET**（`a_bogus` 删掉照样 200）。
      * ⚠️ 签到侧是**实测**的（`POST DOUBAO_CHECKIN_PATH` 回
      *    `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`，
      *    2026-11-03 真机 + `docs/agent-notes/providers-doubao.md`）。
@@ -763,15 +851,17 @@ export function createProviderCredits(
      *    被 `buildCheckinPageScript` 真请求），只是它**不能短路签到**。
      */
     doubao: {
-      fetchBalanceDetailed: async (credential) =>
-        await fetchDoubaoBalanceDetailed(credential as DoubaoCredential),
+      fetchBalanceDetailed: async (credential, call) =>
+        await fetchDoubaoBalanceDetailed(credential as DoubaoCredential, {
+          fetchImpl: getChannelFetcher('doubao', call?.accountId ?? ''),
+        }),
       claim: async (credential) =>
         await claimDoubaoDailyCheckin(credential as DoubaoCredential),
       // ⚠️ `precheckStatus: false` 的**真实理由**（2026-11-13 更正）：状态端点
       //    `landing/get` 虽存在，但**已签账号也回空活动**（签完当天就没有可领对象
       //    了，2026-11-03 实测）⇒ 据它短路会把「今天已签」误报成「没有活动」
       //    （`src/doubao-signin.ts:214-217` 逐字记着这条）。预检拿不到确定性结论，
-      //    只会白发一次带 `a_bogus` 签名的请求（那要现场起一棵浏览器进程树）。
+      //    只会白发一次带 `a_bogus` 签名的请求（签名走 vm 沙箱，不开任何浏览器）。
       //    与 codely / loomy 同因。
       precheckStatus: false,
     },
@@ -820,7 +910,20 @@ export function createProviderCredits(
         if (result.enterprise === true) {
           return fail('企业版账号不下发额度数字，请在 ZCode 内查看')
         }
-        return ok(buildZcodeBalance(result))
+        const built = buildZcodeBalance(result)
+        // ⚠️ `null` = 上游既没下发额度桶、也没有待生效计划 ⇒ 如实说「查不到」，
+        //    绝不显示成 0（见 `buildZcodeBalance` 尾部注释）。
+        if (built === null) {
+          if (result.previewError) return fail(result.previewError)
+          if (result.claimablePlans?.length) {
+            return { balance: null, extra: { zcodeQuotaNote: `有 ${result.claimablePlans.length} 个待领取计划，领取后刷新额度` } }
+          }
+          if (result.emptyQuota) {
+            return { balance: null, extra: { zcodeQuotaNote: '暂无可用额度，可在 ZCode 查看编程套餐' } }
+          }
+          return fail('上游未下发任何额度信息（既无可用额度桶，也无待生效计划）—— 这不等于额度为 0，请在 ZCode 客户端核对')
+        }
+        return ok(built)
       },
     },
 
@@ -846,9 +949,11 @@ export function createProviderCredits(
        * ⇒ 本家正式加入 `fetchBalanceDetailed` 那一批（codearts / gemini / cline…），
        * 原因由实现自己给。
        */
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const { balance, error } = await fetchMinimaxCreditBalanceDetailed(
-          credential as MinimaxCredential, undefined, MINIMAX,
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id, call?.accountId ?? ''),
+          MINIMAX,
         )
         return { balance, ...error === undefined ? {} : { error } }
       },
@@ -862,7 +967,11 @@ export function createProviderCredits(
       //
       // ⚠️ 预检只需要「能不能判」，不需要原因 ⇒ 用无原因的简单变体即可。
       fetchStatus: (credential) =>
-        fetchMinimaxSigninStatus(credential as MinimaxCredential, undefined, MINIMAX),
+        fetchMinimaxSigninStatus(
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id),
+          MINIMAX,
+        ),
       /**
        * ⚠️ **必须开启状态预检**（`precheckStatus` 缺省 true，不要传 false）。
        *
@@ -872,8 +981,12 @@ export function createProviderCredits(
        * `todayCheckedIn` 先挡住，避免把「今天已领」报成「+积分」。
        * 反之传 false 会让已签到账号走到 claim 请求（多发一次 POST）。
        */
-      claim: (credential) =>
-        claimMinimaxDailyCheckin(credential as MinimaxCredential, undefined, MINIMAX),
+      claim: (credential, entry) =>
+        claimMinimaxDailyCheckin(
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id, entry.id),
+          MINIMAX,
+        ),
     },
 
     /**
@@ -1001,14 +1114,33 @@ export function createProviderCredits(
     },
 
     buddy: {
-      fetchBalance: (credential) =>
-        fetchCreditBalance(credential as BuddyCredential, CODEBUDDY),
+      /**
+       * ⚠️ 用 `fetchBalanceDetailed`：`fetchBalance` 的 `null` 会被共享骨架统一
+       * 补一句「余额查询失败（余额查询失败）」，把真实原因吞掉。本家的 401/403
+       * 是**服务端撤销了会话**（`WWW-Authenticate` 的 `error_description` 里写着
+       * 「Session has been revoked, please login again」），必须让用户看到
+       * 「凭据已失效、请重新登录」而不是一句泛化失败。
+       */
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchCreditBalanceDetailed(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id, call?.accountId ?? ''),
+        ),
       fetchStatus: (credential) =>
-        fetchCheckinStatus(credential as BuddyCredential, CODEBUDDY),
+        fetchCheckinStatus(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id),
+        ),
       // 预检与面板读数是同一个端点 ⇒ 只声明 `fetchStatus`（端点回落到它），
       // 不再写一份 `claimStatus`（两处声明同一实现必然漂移）。
-      claim: (credential) =>
-        claimDailyCheckin(credential as BuddyCredential, CODEBUDDY),
+      claim: (credential, entry) =>
+        claimDailyCheckin(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id, entry.id),
+        ),
       /**
        * ⚠️ **成长中心（22 项任务）的唯一入口** —— 只有 CodeBuddy 中国版提供。
        *
@@ -1025,23 +1157,64 @@ export function createProviderCredits(
         ),
     },
 
+    /**
+     * WorkBuddy 国际版：**有**签到（2026-11-15 更正）。
+     *
+     * ## 为什么此前写的是「没有签到接口」
+     *
+     * 那条结论来自**只搜 CLI 内核字面量**：内核里确实只有 `get-dosage-notify`
+     * （用量通知）。但签到端点是 **IDE 前端 / 网页前端**直接调的，不在内核里，
+     * 静态搜索必然搜不到 —— 这正是 `credits.ts` 对余额端点记过的同一个坑。
+     * 社区实现（L0NE-6/WorkBuddy-Daily 的 `workbuddy_intl_daily.py`）用真实凭据
+     * 跑通了国际版全链路，端点与国内版**逐字同形**，只有 baseURL 随
+     * `product.endpoint` 切到 `www.workbuddy.ai`。实证与迁移说明见
+     * `docs/agent-notes/providers-workbuddy-intl-checkin.md`。
+     *
+     * ## 国际版与国内版的两处差异（`claim` 之外的部分）
+     *
+     * 1. 国际版的每日奖励**挂在活动上**：活动没开时 `/daily-checkin` 回 `41000`
+     *    （活动未开始或已结束），属正常状态而非失败（`credits.ts` 已归入
+     *    `inactive`）；
+     * 2. 活动没开时积分改由**活跃**异步发放 ⇒ `afterClaimNote` 补一发活跃上报
+     *    （见 `workbuddy-intl-activity.ts`）。这一发对「已签到」的账号同样要跑。
+     *
+     * ⚠️ 精确说法（PR #87 审计 P1-1）：**接线层对四种 `outcome.kind` 都会调用**
+     * `afterClaimNote`（它拿不到种类闸门），真正的闸门在实现内部首行 ——
+     * `keepWorkBuddyIntlActivity` 只对 `claimed` / `already-claimed` 发请求，
+     * `inactive` / `failed` 回 `undefined` 且**零上游请求**。
+     * 悬空不动的话，「领取失败却建了会话」这条副作用链没有任何守卫钉住。
+     */
     workbuddy: {
-      fetchBalance: (credential) =>
-        fetchCreditBalance(credential as BuddyCredential, WORKBUDDY),
-      // ⚠️ 国际版**没有签到接口**，但**状态端点**与余额一样存在（两个产品通用），
-      // 故这里注册 fetchStatus。真正禁止的是 `claimAll`（那由能力表与
-      // `credits.claimAll` 的显式守卫成对拦住）。
-      fetchStatus: (credential) =>
-        fetchCheckinStatus(credential as BuddyCredential, WORKBUDDY),
       /**
-       * ⚠️ **这条守卫是载荷性的，必须有**：没有它时 `workbuddy` 会落到
-       * `credits.claimAll` 的通用分支，用**国际版**凭据去发**国内版**的签到
-       * 请求 —— 必然失败，而且是一次**真实的上游请求**。而「每日首次启动自动
-       * 签到」（`src/auto-checkin.ts`）正是靠「调 `claimAll`、按返回的信封判
-       * 跳过」来决定遍历范围的，它**不维护第二份能力名单** ⇒ 这里漏一个守卫，
-       * 它就会真去发一轮必然失败的请求。
+       * 与 buddy 同款用 `fetchBalanceDetailed`：两站共用 `credits.ts` 的同一份
+       * 原语与网关形态，401/403 的真实原因（`WWW-Authenticate` 的说明）要透出。
        */
-      claimUnavailableReason: 'WorkBuddy 国际版不支持每日签到（其后端没有签到接口）',
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchCreditBalanceDetailed(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, call?.accountId ?? ''),
+        ),
+      // 状态端点两个产品通用，与余额一样只有 baseURL 之差。
+      fetchStatus: (credential, call) =>
+        fetchCheckinStatus(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, call?.accountId ?? ''),
+        ),
+      claim: (credential, entry) =>
+        claimDailyCheckin(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, entry.id),
+        ),
+      afterClaimNote: (credential, entry, _call, outcome) =>
+        keepWorkBuddyIntlActivity(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          outcome,
+          getChannelFetcher(WORKBUDDY.id, entry?.id ?? ''),
+        ),
     },
 
     /**
@@ -1087,7 +1260,7 @@ export function createProviderCredits(
      * 而国际站条目显式传 ⇒ 两条腿不对称，后人照抄国内条目到新站就会静默打错 host。
      */
     magicrew: {
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return fail('账号未登录（缺少 JWT），请重新登录')
@@ -1096,9 +1269,10 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, call?.accountId ?? ''),
         })
       },
-      claim: async (credential) => {
+      claim: async (credential, entry) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return { kind: 'failed', code: -1, message: '账号未登录（缺少 JWT），请重新登录' }
@@ -1107,6 +1281,7 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, entry.id),
         })
       },
       /**
@@ -1131,10 +1306,9 @@ export function createProviderCredits(
      */
     magicrewintl: {
       /**
-       * ⚠️ 与国内站**逐字同构**，只差 `product`（2026-11-04 真机更正：原先是
-       * `fetchBalance`，会让国际站的 405 / WAF 拦截塌成「余额查询失败」）。
+       * ⚠️ 与国内站**逐字同构**，只差 `product` 与国际站按账号隔离出口代理。
        */
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return fail('账号未登录（缺少 JWT），请重新登录')
@@ -1143,9 +1317,10 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, call?.accountId ?? ''),
         })
       },
-      claim: async (credential) => {
+      claim: async (credential, entry) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return { kind: 'failed', code: -1, message: '账号未登录（缺少 JWT），请重新登录' }
@@ -1154,6 +1329,7 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, entry.id),
         })
       },
       precheckStatus: false,
@@ -1200,13 +1376,13 @@ export function createProviderCredits(
         fetchMonkeycodeBalanceDetailed(
           credential as MonkeycodeCredential,
           MONKEYCODE,
-          { warn: call.warn },
+          { warn: call.warn, ...(call?.accountId === undefined ? {} : { accountId: call.accountId }) },
         ),
-      claim: (credential, _entry, call) =>
+      claim: (credential, entry, call) =>
         claimMonkeycodeDailyCheckin(
           credential as MonkeycodeCredential,
           MONKEYCODE,
-          { warn: call.warn },
+          { warn: call.warn, accountId: entry.id },
         ),
       precheckStatus: false,
     },
@@ -1224,13 +1400,13 @@ export function createProviderCredits(
         fetchMonkeycodeBalanceDetailed(
           credential as MonkeycodeCredential,
           MONKEYCODE_INTL,
-          { warn: call.warn },
+          { warn: call.warn, ...(call?.accountId === undefined ? {} : { accountId: call.accountId }) },
         ),
-      claim: (credential, _entry, call) =>
+      claim: (credential, entry, call) =>
         claimMonkeycodeDailyCheckin(
           credential as MonkeycodeCredential,
           MONKEYCODE_INTL,
-          { warn: call.warn },
+          { warn: call.warn, accountId: entry.id },
         ),
       precheckStatus: false,
     },
@@ -1273,6 +1449,100 @@ export function createProviderCredits(
           { warn: call.warn },
         ),
       precheckStatus: false,
+    },
+    /**
+     * DevEco Code（华为 DevEco Studio 内置模型通道）。
+     *
+     * 第一方客户端有内部积分端点；响应 schema 尚非公开契约，失败保留为可读错误。
+     */
+    deveco: {
+      fetchBalanceDetailed: (credential, call) => fetchDevecoCreditBalance(
+        credential as DevecoCredential,
+        DEVECO,
+        call?.accountId !== undefined
+          ? deps.devecoFetchFor?.(call.accountId)
+          : undefined,
+      ),
+    },
+    /**
+     * QuWork（2026-12-08，本 fork 独有）。
+     *
+     * 余额来自账号域 `/api/user/self`（`points_entitlement`），不是模型网关；
+     * `access_token` 过期时实现内部会用 `/api/user/refresh` 换新并落盘。
+     *
+     * ⚠️ **没有 `claim`**：本次只做渠道接入，每日签到不在范围内 ——
+     * registry 里也显式登记 `dailyCheckin: false`，两处一致。
+     */
+    qurwork: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchQurworkBalanceDetailed(
+          credential as QurworkCredential,
+          call,
+        ),
+    },
+    /**
+     * AgnesCode 国内站（2026-11-19，本 fork 独有）。
+     *
+     * ⚠️ 两站**必须是两条 entry**（与 monkeycode / minimax 同纪律）：
+     *    `createProviderCredits` 是**按 provider id 显式登记**的表，
+     *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
+     *    实现完全共用，只在 `product` 上分叉。
+     *
+     * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
+     */
+    qwenwork: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORK,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+    },
+    qwenworkintl: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORKINTL,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+    },
+    agnescode: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchAgnescodeBalanceDetailed(
+          AGNESCODE,
+          credential,
+          getChannelFetcher(AGNESCODE.id, call?.accountId ?? ''),
+        ),
+    },
+    agnescodeintl: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchAgnescodeBalanceDetailed(
+          AGNESCODE_INTL,
+          credential,
+          getChannelFetcher(AGNESCODE_INTL.id, call?.accountId ?? ''),
+        ),
+    },
+    today: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchTodayBalanceDetailed(
+          TODAY,
+          credential,
+          getChannelFetcher(TODAY.id, call?.accountId ?? ''),
+        ),
+    },
+    todayintl: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchTodayBalanceDetailed(
+          TODAY_INTL,
+          credential,
+          getChannelFetcher(TODAY_INTL.id, call?.accountId ?? ''),
+        ),
     },
   }
 }

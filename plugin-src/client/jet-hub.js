@@ -1,4 +1,6 @@
 import * as React from 'react';
+import { AggregateAliases, AliasDialog, useAliasManager } from './aggregate-aliases.js';
+import { aliasSourceBadgeOf, dropNeedsPreview, hasOverrides } from './aggregate-alias-logic.js';
 
 import {
   supportsCreditBalance,
@@ -9,6 +11,7 @@ import {
   supportsBalanceTier,
   supportsAccountTest,
   supportsPermanentLock,
+  usesExpiryWindow,
   supportsSubscriptionQuota,
   permanentLockCopy,
   checkinProviders,
@@ -36,7 +39,19 @@ import {
   GeminiProxyModal,
   MinimaxIntlProxyModal,
   QoderProxyModal,
+  ChannelProxyModal,
 } from './opencode-proxy-modal.js';
+import {
+  NETWORK_OPEN_SETTINGS,
+  NETWORK_SETTINGS_CHANGED,
+  accountProxyBadge,
+  channelProxyBadge,
+  channelProxyFor,
+  channelProxyIndicator,
+  channelProxySummary,
+  redactProxyText,
+} from './network-panel-ui.js';
+import { NetworkProxySettingsSection } from './network-settings-section.js';
 import { QoderWebSessionModal } from './qoder-web-session-modal.js';
 // ⚠️ **本 fork 独有**（魔搭，2026-10-17 审计 P0 修复）：与 opencode 同属
 //    「不跳浏览器、手工粘贴 API Key」的 provider，故复用同一条自绘弹窗通路。
@@ -50,6 +65,8 @@ import { QiniuKeyModal, QiniuKeyEditModal } from './qiniu-key-modal.js';
 // `baizhi.setApiKey` 但**零客户端调用点** ⇒ 用户填错 Key 只能删卡重建。
 import { BaizhiKeyModal } from './baizhi-key-modal.js';
 import { SyncModelsSection } from './sync-models-section.js';
+// 「限流中断 → 解禁后自动继续」设置段（宿主侧引擎见 `src/rate-limit-resume.ts`）。
+import { RateLimitResumeSection } from './rate-limit-resume.js';
 import { MonkeycodeKeyModal } from './monkeycode-key-modal.js';
 // ⚠️ 2026-10-22 整页白屏事故的兜底层（见该文件头的事故说明）。
 import { normalizeProbeNotice, safeNoticeDetails } from './notice-shape.js';
@@ -71,7 +88,21 @@ import {
   disablingLeavesNoEnabledAccount,
 } from './account-model-link.js';
 import { buildCreateAccountPayload, newAccountAsksChannel } from './new-account.js';
+// ★ 「新建账号时自动打开浏览器授权页」开关（宿主侧引擎见
+//    `src/login-preferences.ts`；RPC 见 `loginPreferences.getEnabled`）。
+//    ⚠️ 状态必须与设置弹窗共用同一份（无 React 的模块级 store），
+//    否则「设置里关了、新建账号仍自动开窗」—— 那种缺陷零报错、只能靠用户发现。
+import {
+  loadLoginAutoOpen,
+  loginAutoOpenEnabled,
+  loginAutoOpenReadFailed,
+  setLoginAutoOpen,
+  subscribeLoginAutoOpen,
+} from './login-preferences-store.js';
 import { MarvisLoginModal } from './marvis-login-modal.js';
+// 豆包登录弹窗（本 fork，2026-11-26）：只支持粘贴浏览器 Cookie 导入，不再扫码。
+import { DoubaoCookieModal } from './doubao-cookie-modal.js';
+import { TodayCookieModal } from './today-cookie-modal.js';
 import {
   copyToClipboard,
   formatModelIdList,
@@ -121,8 +152,9 @@ import {
   candidateToggleAction,
   describeCandidateState,
   expiryLabel,
+  filterModelsForPanel,
   // ⚠️ `moveCandidateTo` **必须留着** —— 鼠标拖动落点用的就是它
-  //（`onDrop` 里 `moveCandidateTo(orderOf(model), from, options.index)`）。
+  //（`onDrop` 里 `moveCandidateTo(pendingOrderFromRoster(options.roster), from, options.index)`）。
   // ⚠️ 我清理「上下箭头」时曾把它连同 `moveCandidate` 一起从 import 删掉，被
   //    `credits-capabilities.spec.ts` 的「客户端源码不得有未声明变量」守卫抓住
   //   （那个守卫存在的理由正是：未声明变量会让**整个设置页**崩掉）。
@@ -134,20 +166,18 @@ import {
   rotationRosterOf,
   shouldReprobeExpiry,
   sortCandidatesByExpiry,
+  isEmptyGroup,
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
+  useCopyFeedback,
 } from './aggregate-panel-logic.js';
 import {
   buildRailSections,
-  groupProviders,
   isPinnedProvider,
-  splitPinnedProviders,
-  nextProviderOrderAfterDrop,
   nextProviderOrderAfterGroupDrop,
   providerSwitchRows,
   providerToggleSummary,
-  sortOpenProvidersByOrder,
   summarizeProviderToggle,
 } from './provider-toggle.js';
 import {
@@ -245,7 +275,771 @@ const PROVIDERS = Object.freeze(
  * 不要在别处再抄一份 `{ codearts: 'CodeArts (华为云)', … }` —— 那样改名时必然
  * 出现「徽标写着旧名字、设置页写着新名字」的分裂。查不到时**原样返回 id**：
  * 徽标宁可显示一个裸 id（可排查），也不要显示空白。
+ *//**
+ * 「分档窗口」弹窗组件（2026-11-19）。
+ *
+ * ## 需求（用户原话）
+ *
+ * 「在插件的 providers 页面增加一个按钮……点击后弹出一个弹窗，可以在弹窗上设置
+ *  两个档次的日期，默认为环境变量的默认值，如果在这个弹窗填写了，则使用这个值
+ *  代替默认值或者环境变量值，这个设置只对当前 providers 生效」
+ * +「输入数字时实时显示当前窗口覆盖多少个帐号」
+ * +「临期在上、短期在下」
+ *
+ * ## 判定逻辑全部搬进了 `credit-window-ui.js`（可单测）
+ *
+ * 本组件只负责：读初始值 → 收集输入 → 实时预览 → 调 RPC 保存。
+ *
+ * ## ⚠️ 「实时预览」是纯前端重算，零请求
+ *
+ * 数据来自 `props.accounts()`（面板已有的逐包读数），
+ * 用 `computeCoverage` 按草稿窗口重算 ⇒ 改数字即时刷新。
  */
+import { barPercent, computeCoverage, clampImminent, coverageTotal, describeWindowSource, parseWindowInput, windowRangeLabels, SUBAGENT_MODE_LABELS, defaultEffortOf, subagentHintOf, subagentPayloadOf, validateSubagentDraft, isWindowDirty, parseFloorInput, resolveFloor } from './credit-window-ui.js'
+
+export function CreditWindowModal(props) {
+  const { provider, providerLabel, rpcCall, accounts, onClose } = props
+
+  /** 服务端已生效的值（保存后回填；也是「恢复默认」的对照）。 */
+  const [saved, setSaved] = React.useState(null)
+  /** 读取中 / 首次读取失败。 */
+  const [loadError, setLoadError] = React.useState('')
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState('')
+  /** 草稿值（输入框的原始**字符串**，便于区分「空」与「0」）。 */
+  const [draftWindow, setDraftWindow] = React.useState('')
+  const [draftImminent, setDraftImminent] = React.useState('')
+  /**
+   * ★★★ **两个积分阈值的草稿**（2026-11-27 用户需求）。
+   *
+   * 临期剩余 ≤ `imminentFloor` ⇒ 不算临期（降级按短期排队）；
+   * 短期剩余 ≤ `expiringFloor` ⇒ 降级按永久排队。
+   *
+   * ⚠️ **「降级按永久排队」的前提是该号**确实有**长期积分**（§181 审计建议 a）：
+   *   降级只改**排队顺序**，不改「有没有额度」—— 若它长期也是 0，降级后就是**不可用**。
+   *
+   * ⚠️⚠️ **两种既有模式下阈值不改变选号先后**（§181 审计建议 b，既有刻意语义，非缺陷）：
+   *   - `strictManualOrder`（严格手动顺序）
+   *   - `pinnedFirst: true`（子代理固定账号）
+   *   ⇒ 这两种模式下「档位」只当**可用性**判据、不当**先后**判据。用户别以为配了阈值就会提前切号。
+   *
+   * ⚠️ 用字符串草稿（与 `draftWindow` 同款）：用户清空输入框时是 `''`
+   * 而不是 `0`，两者语义不同（`''` = 关闭 / 未填，`0` = 显式填了 0）。
+   */
+  const [draftImminentFloor, setDraftImminentFloor] = React.useState('')
+  const [draftExpiringFloor, setDraftExpiringFloor] = React.useState('')
+  /**
+   * ★ 子代理设置草稿（2026-11-23）。
+   *
+   * ⚠️ `null` = 还没加载 / 无子代理设置 ⇒ 编辑区按默认值（follow）预填。
+   *   `startMode` 用 `'follow'` 而不是 `undefined`：UI 必须有「选中态」，
+   *   而服务端把「follow + 无其它字段」等价于未配置（`subagentSettingActive`）。
+   */
+  const [subDraft, setSubDraft] = React.useState(null)
+  /** 可选模型清单（`credits.window.models` 的结果）。 */
+  const [modelList, setModelList] = React.useState(null)
+  /**
+   * 账号位次列表（"固定帐号"下拉用）。
+   *
+   * ⚠️ 单独拉 `account.getRotation`：`props.accounts` 是 `usage.badge` 的形状，
+   * 没有「位次」这个字段，而位次正是用户选「固定哪个号」的唯一稳定标识。
+   */
+  const [rotationAccounts, setRotationAccounts] = React.useState(null)
+
+  // ---- 打开时读一次当前生效值 ----
+  React.useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        /**
+         * ⚠️⚠️ **`rpcCall` 已经解包过了**（`unwrapRpcResult`，
+         * `plugin-src/management-rpc.mjs:37`）：
+         *
+         * - 成功 ⇒ 直接返回 **`value`**（这里是 `{ windowDays, imminentDays, source, clamped }`）
+         * - 失败 ⇒ **抛 `Error`**（带 `.code`），**不会**返回 `ok:false`
+         *
+         * ⇒ 原来写 `if (res?.ok !== true)` 是错的：`res` 是 value 对象、没有 `ok` 字段
+         *   ⇒ 判据恒真 ⇒ 每次打开都显示「读取失败」（真实报障 2026-11-20）。
+         *   正确判据是「`res` 里有没有我们需要的字段」。
+         */
+        const res = await rpcCall('credits.window.get', { provider })
+        if (!alive) return
+        if (typeof res?.windowDays !== 'number' || typeof res?.imminentDays !== 'number') {
+          setLoadError('返回结构异常（缺少 windowDays / imminentDays）')
+          return
+        }
+        setSaved(res)
+        // 预填「当前生效值」而不是留空：用户要看到「现在是多少」才能判断要不要改。
+        setDraftWindow(String(res.windowDays))
+        setDraftImminent(String(res.imminentDays))
+        /**
+         * ⚠️ 阈值也回填：`undefined` / `0` 一律填**空白**（用户视角都是「关闭」）。
+         * ⚠️ 不能填 `'0'` —— 那会让本来「没设」的显示成「设了 0」，用户会以为配置过。
+         */
+        setDraftImminentFloor(res.imminentFloor ? String(res.imminentFloor) : '')
+        setDraftExpiringFloor(res.expiringFloor ? String(res.expiringFloor) : '')
+        /**
+         * ★ 子代理设置（2026-11-23）。
+         *
+         * ⚠️ 没配过 ⇒ 预填 `follow`（而不是留空）：UI 必须有「选中态」，
+         * 而 `follow + 无其它字段` 在服务端等价于「未配置」。
+         */
+        if (alive) {
+          const sub = res?.subagent
+          setSubDraft({
+            startMode: typeof sub?.startMode === 'string' ? sub.startMode : 'follow',
+            fixedPosition: typeof sub?.fixedPosition === 'number' ? sub.fixedPosition : undefined,
+            model: typeof sub?.model === 'string' ? sub.model : undefined,
+            reasoningEffort: typeof sub?.reasoningEffort === 'string' ? sub.reasoningEffort : undefined,
+          })
+        }
+      } catch (caught) {
+        // `rpcCall` 失败时会抛错（含 `.code`），这里如实转成可读文案。
+        if (alive) setLoadError(caught instanceof Error ? caught.message : String(caught))
+      }
+    })()
+    /**
+     * ★ **单独拉模型清单**（2026-11-23）。
+     *
+     * ⚠️ 不放进上面那个 try：模型清单拉失败不该让整个弹窗报「读取失败」——
+     * 窗口天数与子代理起点**仍可编辑**，只是模型下拉为空。
+     */
+    void (async () => {
+      try {
+        const models = await rpcCall('credits.window.models', { provider })
+        if (alive) setModelList(Array.isArray(models?.models) ? models.models : [])
+      } catch {
+        if (alive) setModelList([])
+      }
+    })()
+    /**
+     * ★ **账号位次列表**（"固定帐号"下拉用，2026-11-23）。
+     *
+     * ⚠️ 同样单独 try：拉失败只让下拉为空，不影响窗口天数编辑。
+     */
+    void (async () => {
+      try {
+        /**
+         * ⚠️ 用 `credits.window.accounts` 而不是 `account.getRotation`：
+         * 后者的 `sessionId` 必填，而档次窗口是**跨会话**的 provider 级配置。
+         */
+        const rot = await rpcCall('credits.window.accounts', { provider })
+        if (alive) setRotationAccounts(Array.isArray(rot?.accounts) ? rot.accounts : [])
+      } catch {
+        if (alive) setRotationAccounts([])
+      }
+    })()
+    return () => { alive = false }
+  }, [provider])
+
+  // ---- 解析草稿 ----
+  const parsedWindow = parseWindowInput(draftWindow)
+  const parsedImminent = parseWindowInput(draftImminent)
+  /**
+   * ★ **两个阈值的解析结果**（2026-11-27）。
+   *
+   * ⚠️ 与窗口天数用**不同的解析器**：窗口是「天」（有下限与上限），
+   * 阈值是「积分」（允许 0、上限 36500）。混用会把「阈值 0」
+   * 当成「非法输入」而回落成已存值，用户永远关不掉已设的阈值。
+   */
+  const parsedImminentFloor = parseFloorInput(draftImminentFloor)
+  const parsedExpiringFloor = parseFloorInput(draftExpiringFloor)
+  /**
+   * 生效的草稿值：非法/为空时**回落到当前生效值**（而不是 0），
+   * 这样预览始终可算、且不会因为用户清空输入框就「闪成 0 天」。
+   */
+  const effectiveWindow = typeof parsedWindow === 'number' ? parsedWindow : (saved?.windowDays ?? 15)
+  const rawImminent = typeof parsedImminent === 'number' ? parsedImminent : (saved?.imminentDays ?? 5)
+  const { imminent: effectiveImminent, clamped } = clampImminent(rawImminent, effectiveWindow)
+
+  const windowInvalid = parsedWindow === null
+  const imminentInvalid = parsedImminent === null
+
+  // ---- 实时预览（纯前端重算） ----
+  /**
+   * ★★★ **两个阈值的生效值**（2026-11-27 用户需求）。
+   *
+   * ⚠️ 与窗口天数**同款回落**：草稿非法/为空时用**已存值**，
+   * 而不是回落 0 —— 否则用户删到一半（清空输入框）预览会突然把该档
+   * 全算进来，看起来像「改动没生效」。
+   *
+   * ⚠️ 用同一个 `parseFloorInput`（纯函数、可单测），不要在这里内联正则：
+   * 两处同义判据必然漂移，且内联的跑不进单测。
+   */
+  const effectiveImminentFloor = resolveFloor(parsedImminentFloor, saved?.imminentFloor)
+  const effectiveExpiringFloor = resolveFloor(parsedExpiringFloor, saved?.expiringFloor)
+  /**
+   * ★ **覆盖数必须接阈值**（用户明确要求「改阈值立刻看到覆盖数变化」）。
+   * ⚠️ 后端也是 `> floor` 判档 —— 两边不同源的话覆盖数会**骗人**。
+   */
+  const coverage = computeCoverage(
+    accounts(),
+    effectiveWindow,
+    effectiveImminent,
+    Date.now(),
+    effectiveImminentFloor,
+    effectiveExpiringFloor,
+  )
+  const ranges = windowRangeLabels(effectiveWindow, effectiveImminent)
+  /**
+   * 三档总额（进度条分母）与每档宽度百分比。
+   *
+   * ⚠️ 算法抽在 `credit-window-ui.js` 的 `coverageTotal` / `barPercent`（纯函数）：
+   *    那里的注释解释了「最小可见宽度 3%」与「不除零」的理由。
+   *    **不要在这里内联一份** —— 两处同义判据必然漂移，且这里跑不进单测。
+   */
+  const previewTotal = coverageTotal(coverage)
+
+  /**
+   * 是否有未保存的改动。
+   *
+   * ⚠️⚠️ **必须把「子代理设置」也算进来**（2026-11-24 用户报障）。
+   *
+   * ## 缺陷
+   *
+   * 上一版只比了窗口天数：
+   *
+   * ```ts
+   * const dirty = String(saved.windowDays) !== draftWindow.trim()
+   *   || String(saved.imminentDays) !== draftImminent.trim()
+   * ```
+   *
+   * ⇒ 用户只改「子代理设置」（起点策略 / 模型 / 思考强度）时，
+   * `dirty` 恒 `false` ⇒ **保存按钮一直是灰的、点不动**。
+   *
+   * 症状：用户在档次窗口里选了「顺序分布」、选了模型，却发现没法保存 ——
+   * 他只会以为「功能坏了」。
+   *
+   * ## 判据
+   *
+   * 子代理草稿与服务端已存值的**四个字段**逐个比：
+   * `startMode` / `fixedPosition` / `model` / `reasoningEffort`。
+   *
+   * ⚠️ 用 `?? ''` 归一化 `undefined` 与「缺省」：
+   * `saved.subagent?.startMode` 可能是 `undefined`，而草稿预填成了 `'follow'`
+   * ⇒ 不归一化会让「刚打开就算 dirty」（假脏）。
+   */
+  /**
+   * ⚠️ 判据抽到 `credit-window-ui.js` 的 `isWindowDirty()` 里 ——
+   * 内联在组件里就**测不到**（本仓教训：判据埋在装配层 = 没测试）。
+   */
+  const dirty = isWindowDirty({
+    saved,
+    draftWindow,
+    draftImminent,
+    subDraft,
+    /**
+     * ★ 两个阈值也要参与（2026-11-27）。
+     * ⚠️ 漏了它们的症状：用户只改阈值 ⇒ 保存按钮不亮 ⇒ **阈值静默改不掉**。
+     */
+    draftImminentFloor,
+    draftExpiringFloor,
+  })
+
+  const onSave = async () => {
+    if (windowInvalid || imminentInvalid) return
+    setBusy(true)
+    setSaveError('')
+    try {
+      const payload = { provider }
+      /**
+       * ⚠️⚠️ **只传用户真正改过的字段**（2026-11-21 对抗审计 P2-1，真缺陷）。
+       *
+       * ## 缺陷本体：不改任何东西、直接点保存 ⇒ 把 env/默认值**固化**成渠道设置
+       *
+       * 弹窗的草稿是拿 `credits.window.get` 返回的**生效值**预填的（那是
+       * `resolveCreditWindow` 的结果，可能是「环境变量」或「内置默认」给的）。
+       * 早先这里无条件把两个草稿都放进 payload ⇒ 用户明明什么都没改，
+       * 一点保存就把生效值写成了**渠道设置**：
+       *
+       * ```
+       * DSH_BUDDY_EXPIRING_WINDOW_DAYS=31，无渠道设置
+       * ⇒ 打开弹窗（预填 31 / 5）⇒ 直接点保存
+       * ⇒ 落盘 { windowDays: 31, imminentDays: 5 }
+       * ⇒ 来源徽标从「环境变量」变成「本渠道设置」
+       * ⇒ 此后**删掉环境变量也不再回落**（三级优先级被静默粘住）
+       * ```
+       *
+       * ⇒ 判据：只有与 `saved`（上次生效值）**不同**的字段才进 payload。
+       *    后端语义是「没传的字段保持原值」⇒ 没改动的那一格继续走 env/默认。
+       *
+       * ⚠️ 两个字段都没改动时**一个请求都不发**（下面早退）：因为后端
+       *    「两个都不传 ⇒ 整条删键（恢复默认）」—— 那会把用户原有的设置**删掉**，
+       *    比固化更糟。这条早退与保存按钮的 `!dirty` 禁用是**双保险**。
+       *
+       * ⚠️ 空输入 = 该字段不传（后端「保持原值」）；这比传 0 安全 ——
+       *    `0` 是「关掉该档」，与「没填」是两件事。
+       */
+      const windowChanged = typeof parsedWindow === 'number' && parsedWindow !== saved?.windowDays
+      const imminentChanged = typeof parsedImminent === 'number' && parsedImminent !== saved?.imminentDays
+      if (windowChanged) payload.windowDays = parsedWindow
+      if (imminentChanged) payload.imminentDays = parsedImminent
+      /**
+       * ★★★ **两个积分阈值**（2026-11-27 用户需求）。
+       *
+       * ## 与窗口天数**不同的两处语义**
+       *
+       * | 项 | 窗口天数 | 阈值 |
+       * |---|---|---|
+       * | `0` | 合法（关掉该档）| 合法（= 关闭阈值）|
+       * | 清空输入框 | **不传**（保持原值）| **传 `0`**（= 关掉阈值）|
+       *
+       * ⚠️⚠️ **清空必须传 `0`，不能「不传」**：用户把已设的阈值删掉，
+       *   意图是**关掉它**。若「不传 ⇒ 后端保持原值」，那个阈值会**永远关不掉**
+       *   —— 面板上明明空着，实际还在降级。这正是「保存了但没生效」的形态。
+       *
+       * ⚠️ 而窗口天数的清空是「不传」：因为 0 天窗口无意义，
+       *   用户清空更可能是「我想用默认」。**两者刻意不同，别为「一致性」合并。**
+       *
+       * ⚠️ 非法输入（`parsed === null`）⇒ **不传**（保留原值），
+       *   且 `saveDisabled` 会拦住保存（用户看得到「请输入 0-36500 的整数」）。
+       */
+      const normFloorForCompare = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
+      if (parsedImminentFloor !== null
+        && normFloorForCompare(parsedImminentFloor) !== normFloorForCompare(saved?.imminentFloor)) {
+        payload.imminentFloor = normFloorForCompare(parsedImminentFloor)
+      }
+      if (parsedExpiringFloor !== null
+        && normFloorForCompare(parsedExpiringFloor) !== normFloorForCompare(saved?.expiringFloor)) {
+        payload.expiringFloor = normFloorForCompare(parsedExpiringFloor)
+      }
+      /**
+       * ★ **子代理设置**（2026-11-23）。
+       *
+       * ⚠️ 只在校验通过时带上；校验失败**不阻断**窗口天数的保存 ——
+       * 这是刻意的：用户可能只想改窗口天数，而子代理那块填了一半。
+       * ⇒ 校验失败时**保留旧设置**（不传该键 = 合并语义里的「不动」）。
+       */
+      const subInvalid = validateSubagentDraft(subDraft)
+      const subPayload = subInvalid.ok ? subagentPayloadOf(subDraft) : undefined
+      if (subPayload !== undefined) payload.subagent = subPayload
+      if (payload.windowDays === undefined && payload.imminentDays === undefined
+        && payload.subagent === undefined
+        && payload.imminentFloor === undefined && payload.expiringFloor === undefined) {
+        // 没有任何真正的改动 ⇒ 不发请求（发出去会命中「两个都不传 ⇒ 删键」）。
+        onClose()
+        return
+      }
+      // ⚠️ `rpcCall` 成功即返回 value、失败即抛错（见 load effect 的注释）。
+      const res = await rpcCall('credits.window.set', payload)
+      if (typeof res?.windowDays !== 'number' || typeof res?.imminentDays !== 'number') {
+        throw new Error('保存返回结构异常（缺少 windowDays / imminentDays）')
+      }
+      setSaved(res)
+      // 回填**服务端生效值**（可能被钳制过）—— 让用户看见实际结果
+      setDraftWindow(String(res.windowDays))
+      setDraftImminent(String(res.imminentDays))
+      setDraftImminentFloor(res.imminentFloor ? String(res.imminentFloor) : '')
+      setDraftExpiringFloor(res.expiringFloor ? String(res.expiringFloor) : '')
+      /**
+       * ★ **保存成功 ⇒ 自动关闭弹窗**（用户 2026-11-20 要求）。
+       *
+       * ⚠️ 关闭放在 `setSaved`/回填**之后**：若先关再回填，`saved` 会在卸载后
+       *    才更新（React 18 下不报错但语义混乱，且若将来加了「关闭不卸载」会出错）。
+       * ⚠️ 不弹「保存成功」提示：用户点保存的意图就是「改完关掉」，
+       *    成功时的最好反馈是**窗口消失**（多一次点击反而不顺手）。
+       */
+      onClose()
+    } catch (caught) {
+      /**
+       * ★ **保存失败 ⇒ alert 警告**（用户 2026-11-20 要求）。
+       *
+       * ⚠️ 同时**保留**弹窗内的 `saveError` 文案（双写）：
+       *    `alert` 点掉就没了，而「哪里错了」需要留在界面上让用户对照着改。
+       * ⚠️ `alert` 可能被宿主环境禁用（无头/沙箱）⇒ 包 try，不能因为弹窗失败
+       *    就让保存流程崩掉（`setSaveError` 已经在下面兜住了信息）。
+       */
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setSaveError(message)
+      try {
+        window.alert(`保存分档窗口失败：\n${message}`)
+      } catch {
+        // alert 不可用（宿主禁用 / 非浏览器环境）—— 界面上已有红字，不重复报错
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onReset = async () => {
+    setBusy(true)
+    setSaveError('')
+    try {
+      // 两个字段都不传 ⇒ 后端删键（回落环境变量/默认）
+      const res = await rpcCall('credits.window.set', { provider })
+      if (typeof res?.windowDays !== 'number' || typeof res?.imminentDays !== 'number') {
+        setSaveError('恢复返回结构异常')
+        return
+      }
+      setSaved(res)
+      setDraftWindow(String(res.windowDays))
+      setDraftImminent(String(res.imminentDays))
+      setDraftImminentFloor(res.imminentFloor ? String(res.imminentFloor) : '')
+      setDraftExpiringFloor(res.expiringFloor ? String(res.expiringFloor) : '')
+    } catch (caught) {
+      setSaveError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 单个字段行（含覆盖账号数徽标）。 */
+  const field = (options) => React.createElement('div', { className: 'dim-jh-windowField' },
+    React.createElement('div', { className: 'dim-jh-windowLabel' },
+      React.createElement('span', {
+        className: 'dim-jh-windowDot',
+        'data-tone': options.tone,
+      }),
+      React.createElement('span', null, options.label),
+      React.createElement('input', {
+        type: 'number',
+        className: 'dim-jh-windowInput',
+        min: 0,
+        step: 1,
+        value: options.value,
+        // ⚠️ 允许空串（= 用默认）；`type=number` 的原生上下箭头仍可用
+        onChange: (event) => options.onChange(event.target.value),
+        'aria-label': options.ariaLabel,
+        'aria-invalid': options.invalid ? 'true' : undefined,
+      }),
+      React.createElement('span', { className: 'dim-jh-windowUnit' }, '天'),
+      /**
+       * ★★★ **积分阈值输入**（2026-11-27 用户需求）。
+       *
+       * ## 用户原话
+       *
+       * > 「临期和短期窗口右侧，加上低于指定积分就算另一档位」
+       *
+       * ## 三条定稿排版（用户逐条确认过，别改）
+       *
+       * 1. **与窗口期同一行** —— `.dim-jh-windowLabel` 是 flex，本 span 直接跟在「天」后面；
+       * 2. **两个输入框都 52px** —— 共用 `.dim-jh-windowInput` 类（`text-align: center`）；
+       * 3. **覆盖徽标紧跟阈值** —— 下面的 `.dim-jh-windowCover` 是 `margin-left: 4px`
+       *   （**不是** `auto`，否则会被推到最右）。
+       *
+       * ## ⚠️ 关闭态用 `placeholder="0"` + 虚线框
+       *
+       * 空串 = 关闭（不降级）。虚线边框让用户一眼看出「这个没启用」——
+       * 实线 + 空白会被读成「正在加载」或「读取失败」。
+       *
+       * ⚠️ `maxLength=5`：上限 36500 是 5 位数，多一位必然是手误。
+       */
+      React.createElement('span', { className: 'dim-jh-windowUnit' }, '剩余<'),
+      React.createElement('input', {
+        type: 'number',
+        className: options.floorValue === ''
+          ? 'dim-jh-windowInput dim-jh-windowInputOff'
+          : 'dim-jh-windowInput',
+        min: 0,
+        step: 1,
+        maxLength: 5,
+        value: options.floorValue,
+        placeholder: '0',
+        onChange: (event) => options.onFloorChange(event.target.value),
+        'aria-label': options.floorAriaLabel,
+        'aria-invalid': options.floorInvalid ? 'true' : undefined,
+        title: '低于该积分就不算这一档（提前切换到下一档）。留空 = 不启用',
+      }),
+      React.createElement('span', { className: 'dim-jh-windowUnit' }, '积分'),
+      React.createElement('span', {
+        className: 'dim-jh-windowCover',
+        'data-tone': options.tone,
+        title: `当前窗口下，本渠道有 ${options.count} 个账号的「${options.label.replace('窗口', '')}」积分`,
+      },
+        '覆盖 ',
+        React.createElement('b', null, options.count),
+        ' 个账号',
+      ),
+    ),
+    React.createElement('div', { className: 'dim-jh-windowHint' }, options.hint),
+    options.warn === undefined ? null : React.createElement('div', { className: 'dim-jh-windowWarn' }, options.warn),
+  )
+
+  return React.createElement('div', {
+    className: 'dim-jh-modalOverlay',
+    onClick: (event) => { if (event.target === event.currentTarget) onClose() },
+  },
+    React.createElement('div', {
+      className: 'dim-jh-modal dim-jh-windowModal',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': `${providerLabel} 分档窗口`,
+    },
+      React.createElement('div', { className: 'dim-jh-modalHead' },
+        React.createElement('div', { className: 'dim-jh-modalTitle' },
+          React.createElement('strong', null, '积分分档窗口'),
+          React.createElement('span', { className: 'dim-jh-modalSubtitle' }, providerLabel)),
+        React.createElement('button', {
+          className: 'dim-jh-btn',
+          onClick: onClose,
+          title: '关闭',
+        }, '×'),
+      ),
+
+      loadError !== ''
+        ? React.createElement('div', { className: 'dim-jh-modalBody' },
+          React.createElement('p', { className: 'dim-jh-modalHint' }, `读取当前设置失败：${loadError}`))
+        : React.createElement('div', { className: 'dim-jh-modalBody' },
+          // ★ 临期在上、短期在下（与预览的三档顺序一致）
+          field({
+            tone: 'imminent',
+            label: '临期窗口',
+            ariaLabel: '临期窗口天数',
+            value: draftImminent,
+            invalid: imminentInvalid,
+            onChange: setDraftImminent,
+            /**
+             * ★ **`floorValue` 必须传**（2026-11-27 上游审计 D2）。
+             * 漏了它 ⇒ `field()` 里 `options.floorValue` 恒 `undefined` ⇒
+             * 输入框**不受控、恒空白、永不进虚线态**（看起来像「没这个功能」）。
+             */
+            floorValue: draftImminentFloor,
+            floorInvalid: parsedImminentFloor === null,
+            onFloorChange: setDraftImminentFloor,
+            floorAriaLabel: '临期积分下限',
+            count: coverage.imminentAccounts,
+            hint: `距过期 < ${effectiveImminent} 天`
+              + (effectiveImminentFloor > 0 ? ` 且 剩余 ≥ ${effectiveImminentFloor} 积分` : '')
+              + ` → 算「临期」。来源：${describeWindowSource(saved?.source, saved?.windowDays, saved?.imminentDays)}`,
+          }),
+          field({
+            tone: 'short',
+            label: '短期窗口',
+            ariaLabel: '短期窗口天数',
+            value: draftWindow,
+            invalid: windowInvalid,
+            onChange: setDraftWindow,
+            /** ★ 短期档的积分下限（2026-11-27）。 */
+            floorValue: draftExpiringFloor,
+            floorInvalid: parsedExpiringFloor === null,
+            onFloorChange: setDraftExpiringFloor,
+            floorAriaLabel: '短期积分下限',
+            count: coverage.shortTermAccounts,
+            hint: `距过期 ≤ ${effectiveWindow} 天`
+              + (effectiveExpiringFloor > 0 ? ` 且 剩余 ≥ ${effectiveExpiringFloor} 积分` : '')
+              + ` → 算「短期」（含上面的临期）。来源：${describeWindowSource(saved?.source, saved?.windowDays, saved?.imminentDays)}`,
+            warn: clamped
+              ? `⚠️ 临期窗口不能大于短期窗口，已按 ${effectiveWindow} 天计算`
+              : '⚠️ 临期窗口必须 ≤ 短期窗口',
+          }),
+          (windowInvalid || imminentInvalid || parsedImminentFloor === null || parsedExpiringFloor === null)
+            ? React.createElement('p', { className: 'dim-jh-modalHint dim-jh-windowInvalid' },
+              windowInvalid ? '短期窗口' : '', windowInvalid && imminentInvalid ? ' 与 ' : '', imminentInvalid ? '临期窗口' : '',
+              windowInvalid || imminentInvalid ? ' 必须是 0 ~ 36500 之间的整数' : '',
+              (parsedImminentFloor === null || parsedExpiringFloor === null)
+                ? `${windowInvalid || imminentInvalid ? '；' : ''}积分下限必须是 0 ~ 36500 之间的整数`
+                : '')
+            : null,
+
+          // ---- 实时预览 ----
+          React.createElement('div', { className: 'dim-jh-windowPreview' },
+            React.createElement('div', { className: 'dim-jh-windowPreviewTitle' }, '改动后预览（本渠道当前余额，按新窗口重新分档）'),
+            ...[
+              ['imminent', ranges.imminent, coverage.imminentAmount],
+              ['short', ranges.shortTerm, coverage.shortTermAmount],
+              ['permanent', ranges.permanent, coverage.permanentAmount],
+            ].map(([tone, text, amount]) => React.createElement('div', { key: tone, className: 'dim-jh-windowPreviewRow' },
+              /**
+               * ★ 第一行：色点 + 区间 + 金额（同行）。
+               * ★ 第二行：进度条**独占整行**。
+               *
+               * ⚠️ 为什么必须分两行（实测决定）：一行四格时，弹窗内容区只有
+               *    约 340px，减去区间 128px + 金额 76px 后条只剩 **38px**
+               *    ⇒ 「临期占 1.4%」这种真实数据算出来的条宽只有 **0.5px**，
+               *    肉眼完全看不见（用户会以为「进度条又没渲染」）。
+               *    分两行后条宽 ≈ 245px，同一比例下是 **5px**，可见。
+               */
+              React.createElement('div', { className: 'dim-jh-windowPreviewHead' },
+                React.createElement('span', { className: 'dim-jh-windowDot', 'data-tone': tone }),
+                React.createElement('span', { className: 'dim-jh-windowPreviewRange' }, text),
+                React.createElement('span', { className: 'dim-jh-windowPreviewAmount' }, formatAmount(amount)),
+              ),
+              /**
+               * 进度条（色柱条）：宽度 = 该档金额 / 三档总额。
+               * 见 `barPercent` 的注释（含「最小可见宽度 2%」的理由）。
+               */
+              React.createElement('span', { className: 'dim-jh-windowPreviewBar' },
+                React.createElement('span', {
+                  className: 'dim-jh-windowPreviewFill',
+                  'data-tone': tone,
+                  style: { width: `${barPercent(amount, previewTotal)}%` },
+                })),
+            )),
+          ),
+          /*
+           * ★★★ **子代理专属设置**（2026-11-23）。
+           *
+           * ## 布局（用户 2026-11-23 选定的「方案 A」）
+           *
+           * ```
+           * ── 子代理设置 [新] ─────────────
+           * 轮换起点
+           * [跟随主代理][顺序分布][倒序分布][哈希分布][固定帐号]
+           * 提示一行（随选中项变化，≤ 30 字）
+           * 模型
+           * [跟随主代理 ▾]  [思考强度 ▾]      ← 选了具体模型才出现右侧
+           * ```
+           *
+           * ⚠️ 只在「选了固定帐号」时多一行账号下拉 —— 其余模式不需要额外输入。
+           */
+          React.createElement('div', { className: 'dim-jh-subagentSection' },
+            React.createElement('div', { className: 'dim-jh-subagentTitle' },
+              React.createElement('span', null, '子代理设置'),
+              React.createElement('span', { className: 'dim-jh-subagentNew' }, '新')),
+            React.createElement('div', { className: 'dim-jh-subagentLabel' }, '轮换起点'),
+            React.createElement('div', { className: 'dim-jh-subagentSeg' },
+              SUBAGENT_MODE_LABELS.map(([id, label]) => React.createElement('button', {
+                key: id,
+                type: 'button',
+                className: 'dim-jh-subagentSegBtn',
+                'data-on': (subDraft?.startMode ?? 'follow') === id ? 'true' : 'false',
+                disabled: busy,
+                onClick: () => setSubDraft((prev) => ({
+                  startMode: id,
+                  // ⚠️ 切到非 fixed 时**清掉位次**：留着会让用户困惑「怎么自己选了」
+                  ...(id === 'fixed' ? { fixedPosition: prev?.fixedPosition ?? 1 } : {}),
+                  ...(prev?.model === undefined ? {} : { model: prev.model }),
+                  ...(prev?.reasoningEffort === undefined ? {} : { reasoningEffort: prev.reasoningEffort }),
+                })),
+              }, label))),
+            React.createElement('div', { className: 'dim-jh-subagentHint' },
+              subagentHintOf(subDraft?.startMode ?? 'follow')),
+            /*
+             * 「固定帐号」时的账号下拉。
+             *
+             * ⚠️ 选项来自 `account.getRotation` 的 `accounts`（位次 + 昵称），
+             *   与「主代理起点」那个下拉**同一个数据源**（用户看到的位次一致）。
+             */
+            (subDraft?.startMode ?? 'follow') === 'fixed'
+              ? React.createElement('div', { className: 'dim-jh-subagentFixed' },
+                React.createElement('span', { className: 'dim-jh-subagentFixedLabel' }, '固定使用'),
+                React.createElement('select', {
+                  className: 'dim-jh-subagentSelect',
+                  disabled: busy,
+                  value: String(subDraft?.fixedPosition ?? 1),
+                  onChange: (event) => {
+                    const pos = Number(event.target.value)
+                    setSubDraft((prev) => ({ ...prev, fixedPosition: Number.isInteger(pos) ? pos : 1 }))
+                  },
+                }, (Array.isArray(rotationAccounts) ? rotationAccounts : []).map((acct) => React.createElement('option', {
+                  key: acct.position,
+                  value: String(acct.position),
+                }, `位次 ${acct.position} · ${acct.nickname ?? '（无名）'}`))),
+              )
+              : null,
+            /* ---- 模型 + 思考强度 ---- */
+            React.createElement('div', { className: 'dim-jh-subagentLabel' }, '模型'),
+            React.createElement('div', { className: 'dim-jh-subagentModelRow' },
+              React.createElement('select', {
+                className: 'dim-jh-subagentSelect dim-jh-subagentSelectWide',
+                disabled: busy,
+                value: subDraft?.model ?? '',
+                onChange: (event) => {
+                  const model = event.target.value
+                  /*
+                   * ⚠️ 换模型时**重算默认强度**：不同模型的档位集合不同，
+                   * 沿用旧强度会让 DSH 抛 `UNSUPPORTED_REASONING_EFFORT`。
+                   */
+                  const entry = (Array.isArray(modelList) ? modelList : []).find((m) => m.id === model)
+                  setSubDraft((prev) => ({
+                    ...prev,
+                    model: model.length === 0 ? undefined : model,
+                    reasoningEffort: model.length === 0 ? undefined : defaultEffortOf(entry),
+                  }))
+                },
+              },
+              React.createElement('option', { value: '' }, '跟随主代理'),
+              (Array.isArray(modelList) ? modelList : []).map((m) => React.createElement('option', {
+                key: m.id,
+                value: m.id,
+              }, m.name))),
+              /* 思考强度：**只在选了具体模型、且该模型支持思考时**出现。 */
+              (() => {
+                const entry = (Array.isArray(modelList) ? modelList : []).find((m) => m.id === subDraft?.model)
+                const efforts = Array.isArray(entry?.efforts) ? entry.efforts : []
+                /**
+                 * ⚠️⚠️ **选了模型但没有思考档位时必须给出说明**（2026-11-24 用户报障）。
+                 *
+                 * ## 缺陷
+                 *
+                 * 上一版直接 `return null` —— 强度下拉**静默消失**。
+                 * 用户看到「我选了模型，怎么没有强度可选」，会以为功能坏了。
+                 *
+                 * ## 为什么该模型可能没有档位
+                 *
+                 * 各家的 `efforts` 来自**远端目录**（如 `trae` 的 `reasoningConfig`）。
+                 * 上游没下发 / `support_thinking === false` ⇒ 适配器**不声明** ——
+                 * 这是刻意的（编造档位会让用户选一个服务端不认的值，
+                 * 请求时抛 `UNSUPPORTED_REASONING_EFFORT`）。
+                 *
+                 * ⇒ 这里用一句小字**如实告知**，而不是让控件凭空消失。
+                 */
+                if (efforts.length === 0) {
+                  /** 没选模型（跟随主代理）时不提示 —— 那时本就不该有强度概念。 */
+                  if (subDraft?.model === undefined || subDraft.model.length === 0) return null
+                  return React.createElement('span', {
+                    className: 'dim-jh-subagentNoEffort',
+                    title: '该模型未提供思考档位（上游目录没有下发），选它时无法指定强度',
+                  }, '该模型无思考档位')
+                }
+                return React.createElement('select', {
+                  className: 'dim-jh-subagentSelect dim-jh-subagentEffort',
+                  disabled: busy,
+                  title: '思考强度（默认取最强档）',
+                  value: subDraft?.reasoningEffort ?? defaultEffortOf(entry) ?? '',
+                  onChange: (event) => setSubDraft((prev) => ({
+                    ...prev,
+                    reasoningEffort: event.target.value.length === 0 ? undefined : event.target.value,
+                  })),
+                }, efforts.map((e) => React.createElement('option', { key: e.id, value: e.id }, e.name)))
+              })(),
+            ),
+          ),
+          saveError === ''
+            ? null
+            : React.createElement('p', { className: 'dim-jh-modalHint dim-jh-windowInvalid' }, saveError),
+        ),
+
+      React.createElement('div', { className: 'dim-jh-modalActions' },
+        React.createElement('button', {
+          className: 'dim-jh-btn',
+          disabled: busy,
+          title: '清除本渠道设置，回落环境变量或内置默认',
+          onClick: () => void onReset(),
+        }, '恢复默认'),
+        React.createElement('span', { className: 'dim-jh-windowSpacer' }),
+        React.createElement('button', { className: 'dim-jh-btn', disabled: busy, onClick: onClose }, '取消'),
+        React.createElement('button', {
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
+          /**
+           * ⚠️ **`!dirty` 必须在**（2026-11-21 对抗审计 P2-1）。
+           * `dirty` 这个变量原先**全文件只有定义、没有消费方**（死变量），
+           * 于是「没改动也能点保存」⇒ 见 `onSave` 里那段缺陷说明。
+           */
+          /**
+           * ★ **两个阈值非法也要禁用保存**（2026-11-27 上游审计 D2）。
+           * 漏了它们 ⇒ 用户输 `abc` 仍能点保存 ⇒ 后端拒绝（bad-request）⇒
+           * 用户看到一条「保存失败」却不知道是哪个框的问题。
+           */
+          disabled: busy || windowInvalid || imminentInvalid
+            || parsedImminentFloor === null || parsedExpiringFloor === null
+            || !dirty,
+          onClick: () => void onSave(),
+        }, busy ? '保存中…' : '保存'),
+      ),
+    ),
+  )
+}
+
+/** 金额格式化（预览用）。整数不带小数，其余保留两位。 */
+function formatAmount(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  if (Math.abs(value - Math.round(value)) < 1e-9) return String(Math.round(value))
+  return value.toFixed(2)
+}
+
+
 export function providerLabel(id) {
   return PROVIDERS.find(p => p.id === id)?.label ?? id;
 }
@@ -264,7 +1058,7 @@ export function providerLabel(id) {
  * - **lobsterai（有道龙虾）**：签到接口是 `client-activities` 三步流程
  *   （实现见 `src/lobsterai-credits.ts`），经 `sigin.py` 实测确认。
  *
- * **workbuddy 无签到**：国际版（www.workbuddy.ai）后端没有签到接口
+ * **workbuddy 有签到**（2026-11-15 更正）：国际版（www.workbuddy.ai）与国内版端点同形
  * （内核中只有 `/v2/billing/meter/get-dosage-notify` 用量通知）。
  * CodeArts 是华为云账号体系，同样不参与。
  */
@@ -401,6 +1195,78 @@ const ACCIO_DAILY_BUCKET = '每日积分';
  * 用户可能看到「失败」提示后状态又自己变对了，但比「面板关不掉」轻得多。
  */
 const CHECKIN_SAVE_TIMEOUT_MS = 15_000;
+
+/**
+ * 签到后补读余额的**单次上限**（毫秒，2026-12-12 独立对抗审计 P1-2）。
+ *
+ * ## 为什么补读必须有上限
+ *
+ * `rpcCall` 直通宿主 `connection.rpc.call`，**这一层没有任何超时**（与
+ * `CHECKIN_SAVE_TIMEOUT_MS` 那条兜底同因）。补读原先在 `setCheckinBusy(false)`
+ * **之前**执行 ⇒ 某个渠道的余额端点卡住时：签到按钮**全程 disabled**、
+ * 后续渠道的补读被串行累加、用户既不能取消也不能重试。
+ *
+ * ⇒ 现在两件事必须同时成立（缺一条都不够）：
+ * 1. 补读排在 `setCheckinBusy(false)` **之后**（按钮不被余额拖住）；
+ * 2. 每次补读都有自己的 15 秒上限（见 `rpcCallWithTimeout`），
+ *    过期即按「本次余额刷新失败」收尾，不会让面板一直等。
+ *
+ * 15 秒与保存时刻那条兜底取同一个值：一次余额往返（逐账号串行）的宽松上界。
+ */
+const CHECKIN_BALANCE_REFRESH_TIMEOUT_MS = 15_000;
+
+/**
+ * 同一渠道两次「签到触发」的强制回源之间的**最小间隔**（毫秒）。
+ *
+ * ## 为什么要它（同一次审计 P1-1 的第二半）
+ *
+ * 「只在本次真领到时强刷」已经挡掉了「今日已领 / 反复点」这条主路径；
+ * 但用户仍可能在一分钟内多次点到**真的又领了一次**（多账号分次到账、
+ * 上游额度刷新后补领）。60 秒的最小间隔把这种情况压成一次回源 ——
+ * 与页头徽标既有的 60 秒轮询同一节奏，避免「连点放大成 N 路并发上游请求」。
+ *
+ * ⚠️ 只管**签到触发**的强刷：面板/徽标自己的「刷新积分」按钮**不受它约束**
+ *    （那是用户的显式操作，任何限流都不该让它变成假按钮）。
+ */
+const CHECKIN_FORCE_MIN_INTERVAL_MS = 60_000;
+
+/**
+ * 带**超时**的 `rpcCall`（2026-12-12 独立对抗审计 P1-2）。
+ *
+ * ## 三条约束
+ *
+ * 1. **同时**发 `AbortSignal` 与 `Promise.race` 兜底：前者请求宿主取消在飞请求，
+ *    后者保证**即使传输层不认这个 signal**，调用方也能按期收尾。
+ * 2. **定时器必须在 `finally` 里 `clearTimeout`**：`Promise.race` 只负责「谁先
+ *    settle」，不会清另一侧。`AbortSignal.timeout()` 也给不了句柄 ⇒ 每点一次
+ *    就留一个 15 秒的孤儿定时器（`CHECKIN_SAVE_TIMEOUT_MS` 那条兜底踩过同款）。
+ *    故这里用 `AbortController` + `setTimeout` 自己持有句柄：语义等价于
+ *    `AbortSignal.timeout`，但可回收。
+ * 3. 超时文案与「上游报错」区分开：面板上要能看出是**卡住**而不是查询失败。
+ *
+ * @returns `rpcCall` 的结果；超时/失败时 reject。
+ */
+async function rpcCallWithTimeout(rpcCall, method, payload, timeoutMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`补读超时（${Math.round(timeoutMs / 1000)} 秒未响应）`);
+      error.name = 'TimeoutError';
+      try { controller?.abort(error); } catch { /* 中止失败不影响收尾 */ }
+      reject(error);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      rpcCall(method, payload, controller?.signal),
+      timeout,
+    ]);
+  } finally {
+    // ⚠️ 正常路径（几十~几百毫秒）下必须清掉，否则每次签到留一个 15 秒孤儿定时器。
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Accio 每日额度的**诚实说明**（本面板唯一的说明文案来源）。
@@ -575,7 +1441,7 @@ function summarizeTest(res) {
  * @param windowDays - 后端回传的窗口天数（决定这一行标成「N 天内到期」还是「还有 N 天」）。
  * @param now - **渲染时**的当前时刻（分类是时间的函数，不能传缓存值）。
  */
-function formatPackageLine(pkg, windowDays, now) {
+function formatPackageLine(pkg, windowDays, now, imminentDays) {
   const remaining = formatUnits(pkg.remaining, pkg.unit) ?? '?';
   const total = formatUnits(pkg.total, pkg.unit) ?? '?';
   const amount = pkg.totalKnown === false ? remaining : `${remaining} / ${total}`;
@@ -590,7 +1456,7 @@ function formatPackageLine(pkg, windowDays, now) {
      * —— 修了一半。改成复用同一个函数：文案逐字节不变（已核对：`days` 同为
      * `Math.ceil(left)`、label 为空时同样省略括号），且自动继承那边的修复。
      */
-    parts.push(formatExpiryHint(pkg, windowDays, now));
+    parts.push(formatExpiryHint(pkg, windowDays, now, imminentDays));
   } else if (pkg.cycleEndTime) parts.push(`本周期至 ${pkg.cycleEndTime}`);
   else if (typeof pkg.expiryNote === 'string' && pkg.expiryNote !== '') parts.push(pkg.expiryNote);
   return parts.join(' · ');
@@ -617,7 +1483,7 @@ function formatPackageLine(pkg, windowDays, now) {
  * @param windowDays - 后端 `credits.balances` 回传的「临时积分」窗口（天）。
  *   有它才显示**临时 / 长期**两桶（CodeBuddy / WorkBuddy / TRAE / LobsterAI 带）。
  */
-function CreditBalanceRow({ balance, error, loading, windowDays, provider, actions }) {
+function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, provider, actions, zcodeQuotaNote }) {
   /**
    * 有 `actions`（重测 / 重置 / 停用 / 删除）时，这一行是**三列**网格：
    * `标签 | 余额 | 按钮`，按钮贴最右 —— 用户报障「底部那排按钮别单独占一行」。
@@ -631,12 +1497,18 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
   const all = balance?.packages || [];
   // ⚠ 单位从**包**上取（ZCode 是 token，其余是积分），标签与格式化都按它走。
   const unit = all.find(p => p && p.unit)?.unit;
-  const label = unitLabel(unit);
+  const label = provider === 'modelscope' ? '魔粒' : provider === 'zcode' && !unit ? '额度' : unitLabel(unit);
   if (loading) {
     return React.createElement('div', rowProps,
       React.createElement('dt', null, label),
       React.createElement('dd', { 'data-tone': 'muted' }, '读取中…'),
       // 读取中也要挂按钮：否则按钮会在读数到达的那一瞬从右侧跳出来。
+      actions === undefined ? null : actions);
+  }
+  if (provider === 'zcode' && !balance && !error && zcodeQuotaNote) {
+    return React.createElement('div', rowProps,
+      React.createElement('dt', null, label),
+      React.createElement('dd', { 'data-tone': 'muted' }, zcodeQuotaNote),
       actions === undefined ? null : actions);
   }
   if (error || !balance) {
@@ -725,7 +1597,21 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
    * 数字本身也正是这些时刻才重拉，无需额外的常驻定时器。
    */
   const now = Date.now();
-  const split = splitCreditsByExpiry(all, windowDays, now);
+  const split = splitCreditsByExpiry(all, windowDays, now, imminentDays);
+  /**
+   * 「临期 / 短期」是否真的分了档。
+   *
+   * ⚠️ 三种情况都为 `false`（都退化成引入三档前的形态）：
+   * 1. 旧后端不产出 `imminent` / `shortTerm`；
+   * 2. 用户把 `DSH_BUDDY_IMMINENT_WINDOW_DAYS` 设成 0；
+   * 3. 该渠道本来就没有 5 天内到期的额度。
+   *
+   * 第 3 种下 hover 解释里那行「短期 = N~M 天」仍应显示（它是**词条定义**，
+   * 与当前是否有该档额度无关）—— 故这里额外看 `imminentDays` 是否有值。
+   */
+  const hasTierSplit = imminentDays !== null && imminentDays !== undefined
+    && windowDays !== null && windowDays !== undefined
+    && Number(imminentDays) < Number(windowDays);
   // ⚠ 数字按**单位**格式化（remote 引入的单位支持）：ZCode 的包是 token，
   // 用 `formatCredits` 会把 94539275 显示成「9453.93万」而非「94.54M」。
   const formatForUnit = (value) => formatUnits(value, unit);
@@ -736,7 +1622,7 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
    * ⚠️ 与 `expiryText` 同源（都走 `credit-expiry.js`），这里额外要结构化分段
    * 是为了让 React 逐段设 `data-tone` —— 单个字符串只能整体一个颜色。
    */
-  const expiryParts = expirySplitParts(split, formatForUnit, now, expiryDateHints(all, windowDays, now));
+  const expiryParts = expirySplitParts(split, formatForUnit, now, expiryDateHints(all, windowDays, now, imminentDays));
   /**
    * **独立池**（如 AStudio 的星火积分）：服务端给的是两个互不相通的池，
    * 那笔钱**不能**当通用积分用。分桶按金额聚合、天然丢池名 ⇒ 单独摘出来标注，
@@ -756,7 +1642,7 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
   // 明细放进 title，不占版面；账号卡片本身已经信息密集了
   const detail = [
     all.length > 1 ? `共 ${all.length} 个资源包，${activeCount} 个有效` : null,
-    ...all.map(pkg => formatPackageLine(pkg, windowDays, now)),
+    ...all.map(pkg => formatPackageLine(pkg, windowDays, now, imminentDays)),
   ].filter(Boolean).join('\n');
   /**
    * 配额窗口的明细与主行**都换成百分比口径**。
@@ -856,8 +1742,15 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
    * 结构：第一段 = 行内那一整行（保证「被截掉的内容一定能看到」），
    *       之后是名词解释，最后才是资源包逐项明细。
    */
+  const dailyGrantExpiry = provider === 'modelscope' && balance.dailyGrantExpiresAt > Date.now()
+    ? '日奖励批次 ' + new Intl.DateTimeFormat('zh-CN', {
+        timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      }).format(balance.dailyGrantExpiresAt) + ' 到期'
+    : null;
   const lineText = [
     mainText,
+    dailyGrantExpiry,
     crossUnitText,
     poolSplitText,
     namedPoolText,
@@ -903,15 +1796,21 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
    *    不是教程，补充说明越短越好；真要展开解释，正文里已有完整版。
    */
   const hoverGlossary = [
-    // 三档分桶：**逐条一行**，一行只说一个词条的定义。
+    // 分桶：**逐条一行**，一行只说一个词条的定义。
+    // ⚠️ 2026-11-17 起是**四档**（永久 / 长期 / 短期 / 临期）。`imminentDays`
+    //    缺席（旧后端）时「短期」那行说成「N~N 天」没有意义，故整条不渲染
+    //    —— 与 `expiryParts` 退化成三段保持自洽。
     !poolSplitText && expiryParts.length > 0
       ? '永久 = 服务端未给到期时间，不会作废'
       : null,
     !poolSplitText && expiryParts.length > 0
       ? `长期 = 有到期时间，距扣费截止还有 ${windowDays} 天以上`
       : null,
+    !poolSplitText && expiryParts.length > 0 && hasTierSplit && imminentDays !== null
+      ? `短期 = 距扣费截止 ${imminentDays}~${windowDays} 天`
+      : null,
     !poolSplitText && expiryParts.length > 0
-      ? `临期 = 距扣费截止不足 ${windowDays} 天，优先消耗`
+      ? `临期 = 距扣费截止不足 ${hasTierSplit && imminentDays !== null ? imminentDays : windowDays} 天，优先消耗`
       : null,
     exclusiveRemaining > 0
       // ⚠️ 池名本身常已含「独立池」字样（如「星火积分（独立池）」），
@@ -935,6 +1834,9 @@ function CreditBalanceRow({ balance, error, loading, windowDays, provider, actio
     // ⚠️ 配额窗口显示**逐窗口百分比**而不是均值：均值（94.5）既不是上游给的数，
     // 在「额度」这个标签下更会被读成 94.5 个积分。见 quotaText 的注释。
     React.createElement('strong', { className: 'dim-jh-creditTotal' }, mainText),
+    dailyGrantExpiry
+      ? React.createElement('span', { className: 'dim-jh-creditPools' }, dailyGrantExpiry)
+      : null,
     // 跨量纲附注（MonkeyCode 的每日额度）：与 loomy 的 `每日 5000` 同位置、同样式，
     // 只是**不参与**上面的合计 —— 单位不同，不能相加（用户 2026-11-02 定调）。
     crossUnitText === null
@@ -1072,16 +1974,15 @@ function isAnonymousAccountId(accountId) {
 function proxyModalComponent(provider) {
   if (provider === 'gemini') return GeminiProxyModal;
   if (provider === 'minimaxintl') return MinimaxIntlProxyModal;
-  // ⚠️ 两站同一组件：组件内 `const isCn = provider === 'qodercn'` 分站。
+  // 仅海外版 Qoder 支持账号出口代理，中国版 qodercn 保持直连。
   if (provider === 'qoder') return QoderProxyModal;
-  if (provider === 'qodercn') return QoderProxyModal;
   // ⚠⚠ **末支必须是白名单**（六审收口）：原写 `return OpencodeProxyModal` 是开放式的
   // —— 任何新 provider 只要忘了在这里登记，就会默默弹出「OpenCode 代理」弹窗。
   // 白名单内的忽略行为是 `null`（渲染侧已判空）。
   return provider === 'opencode' ? OpencodeProxyModal : null;
 }
 
-function AccountCard({ account, index, order, provider, onToggle, onDelete, onRetest, onReset, onTest, onClaimOnboarding, onboardingBusy, busy, credits, creditsLoading, showCredits, showPackageList, windowDays, showRateLimitActions, drag,
+function AccountCard({ account, index, order, provider, onToggle, onDelete, onRetest, onReset, onTest, onClaimOnboarding, onboardingBusy, busy, credits, creditsLoading, showCredits, showPackageList, windowDays, imminentDays, showRateLimitActions, drag,
   // ⚠️ opencode 专属：传了才渲染「代理」「指纹」两个按钮（见按钮区注释）。
   // 前者额外需要 current 代理串，故签名与 onRetest 略有不同。
   // ⚠️ **本 fork 独有**：modelscope 的「令牌」按钮同理（传了才渲染），
@@ -1091,7 +1992,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
   onOpenWebSession,
   // ⚠️ **本 fork 独有**（MonkeyCode 两站 / 百智云）：两个「改 Key」+ 一个「登录」。
   // 同为 props 存在性开关（而非 provider 硬判断），见各自按钮处注释。
-  onEditMonkeycodeKey, onEditBaizhiKey, onReadSession }) {
+  onEditMonkeycodeKey, onEditBaizhiKey, onReadSession, onEditTodayCookie, networkState }) {
   /**
    * 「这个号还能不能用」的判据全部收在 `account-status.js`（纯函数，有单测）：
    * 那里区分了**逐模型限流**（会自己好）与**账号级封禁**（只能重新登录），
@@ -1144,6 +2045,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
   // 那种情况说明"这个号确实没有可用资源包了"，浮层里没什么可说的。
   const accountTitle = packageTooltip
     ?? (showPackageList && creditsLoading ? '资源包加载中…' : undefined);
+  const accountProxyMark = accountProxyBadge(account, provider, networkState);
 
   const actionsNode = React.createElement('div', { className: 'dim-jh-accountActions' },
       // 新手任务：全仓库**所有** `credits.onboardingTasks: true` 的渠道共用这一个按钮
@@ -1254,19 +2156,14 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
             // 必须用 `!== undefined`（「未设置 = undefined、已清除 = 空串」两种
             // 状态在 UI 上必须区分，见 `src/types.ts` 各字段的注释）。
             title: account.opencodeProxy
-              ? '出口代理：' + account.opencodeProxy + '（点击修改）'
+              ? '出口代理：' + (account.opencodeProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.opencodeProxy)) + '（点击修改）'
               : account.minimaxIntlProxy !== undefined
-                ? '出口代理：' + (account.minimaxIntlProxy || '直连') + '（点击修改）'
+                ? '出口代理：' + (account.minimaxIntlProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.minimaxIntlProxy) || '留空（点击查看继承来源）')
                 : account.geminiProxy !== undefined
-                  ? '出口代理：' + (account.geminiProxy || '直连') + '（点击修改）'
+                  ? '出口代理：' + (account.geminiProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.geminiProxy) || '留空（点击查看继承来源）')
                   : account.qoderProxy !== undefined
-                    ? '出口代理：' + (account.qoderProxy || '直连') + '（点击修改）'
-                    : '设置该账号的出口代理；'
-                      // ⚠️ 走到这一格时四个字段**全部** `undefined`（上面每一级
-                      // 都已按 `!== undefined` 分流过）⇒ 这里只需给一句对四家都
-                      // 成立的实话，不必再按 provider 分枝（那样写出来的分支恒不执行，
-                      // 正是 AGENTS.md 点名的「源码文本断言对恒真/恒假分支无感」陷阱）。
-                      + '不设置则直连本机（等于与其它未设代理的账号共享本机出口 IP）',
+                    ? '出口代理：' + (account.qoderProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.qoderProxy) || '留空（点击查看继承来源）')
+                    : '设置该账号的出口代理（留空会按配置继承；都未配置则共享本机出口 IP）',
             onClick: () => onOpenProxy(
               account.id,
               account.opencodeProxy
@@ -1369,6 +2266,12 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         disabled: busy,
         onClick: () => onReadSession(account.id),
       }, account.baizhiHasSession ? '重新登录' : '登录') : null,
+      onEditTodayCookie ? React.createElement('button', {
+        className: 'dim-jh-btn',
+        title: '更新该 Today 账号的浏览器 Cookie',
+        disabled: busy,
+        onClick: () => onEditTodayCookie(account.id),
+      }, '更新 Cookie') : null,
       // ⚠️ **只显示垃圾桶图标**（用户 2026-10-26 要求「删除按钮改为图标」）。
       //    ⚠️ 换成图标后有两处**必须**补上，否则是净损失：
       //    ① `title` —— 原按钮文案「删除」自带动作语义，图标不自解释；
@@ -1445,6 +2348,13 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         title: accountTitle,
       },
         account.nickname || account.id),
+      accountProxyMark
+        ? React.createElement('span', {
+            className: 'dim-jh-accountTag dim-jh-accountProxyTag',
+            'data-proxy-tier': accountProxyMark.tier,
+            title: accountProxyMark.title,
+          }, accountProxyMark.label)
+        : null,
 /**
        * 状态徽章 = **唯一的启停入口**（用户 2026-10-26：「将停用按钮功能
        * 合并到右上角的已启用，点击后账号已启用/停用切换」）。
@@ -1499,12 +2409,12 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
               + '额度按出口 IP 计算 —— 给它单独配置代理，才会获得独立额度。',
           }, '匿名')
         : null),
-    React.createElement('dl', { className: 'dim-jh-accountMeta' },
+    React.createElement('dl', { className: provider === 'modelscope' ? 'dim-jh-accountMeta dim-jh-accountMeta--modelscope' : 'dim-jh-accountMeta' },
       React.createElement('div', { className: 'dim-jh-metaRow' },
         React.createElement('dt', null, '凭据'),
         React.createElement('dd', null, React.createElement('code', null, account.credentialRef))),
       React.createElement('div', { className: 'dim-jh-metaRow' },
-        React.createElement('dt', null, '有效期'),
+        React.createElement('dt', null, provider === 'modelscope' ? '令牌有效期' : '有效期'),
         React.createElement('dd', { 'data-tone': expired ? 'warn' : undefined },
           account.expiresAt
             ? `${formatTime(account.expiresAt) || '未知'}${account.refreshable ? ' · 自动续期' : ''}`
@@ -1528,9 +2438,12 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         ? React.createElement(CreditBalanceRow, {
             balance: credits?.balance ?? null,
             error: credits?.error,
+            zcodeQuotaNote: credits?.extra?.zcodeQuotaNote,
             loading: creditsLoading,
             // 「临时 / 长期」分桶的窗口天数（buddy 系 + TRAE + LobsterAI 有值）。
             windowDays,
+            // 「临期」子窗口天数 —— 与 `windowDays` 成对到达；缺席则面板退化成三段。
+            imminentDays,
             // 池名分桶（loomy / raccoon）要按 provider 决定另一个池的标签。
             provider,
             // 操作按钮（重测 / 重置 / 停用 / 删除）挂在积分这一行的最右侧，
@@ -1541,7 +2454,8 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
     // ★ 封禁（账号级）必须排在限流（模型级）**前面**、且用红色：它才是「这个号废了」。
     policyBlocked
       ? React.createElement('div', { className: 'dim-jh-policyBlocked', role: 'alert' },
-          React.createElement('span', { className: 'dim-jh-policyBlockedLabel' }, '已限制 · 需重新登录'),
+          React.createElement('span', { className: 'dim-jh-policyBlockedLabel' },
+            provider === 'lobsterai' ? '已限制 · 已暂停访问' : '已限制 · 需重新登录'),
           policyBlockedMessage === ''
             ? null
             : React.createElement('span', {
@@ -1554,7 +2468,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
           //   等于指一个不存在的入口，比不写更糟。
           //   `onTest` 就是那个能力位在客户端的落点（`undefined` = 没登记）。
           React.createElement('span', { className: 'dim-jh-policyBlockedHint' },
-            policyBlockedHint(onTest !== undefined)))
+            policyBlockedHint(onTest !== undefined, provider)))
       : null,
     rateLimits.length > 0
       ? React.createElement('div', { className: 'dim-jh-rateLimits' },
@@ -1596,13 +2510,21 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
  *
  * @param {{ provider: string,
  *           model: {id: string, name?: string, disabled?: boolean, dead?: boolean,
- *                   benefitOnly?: boolean},
+ *                   benefitOnly?: boolean, description?: string},
  *           busy: boolean, onToggle: Function, onRestore: Function }} props
  *
  * ⚠️ `provider` 是 2026-10-26 新增的入参（`ProviderLogo` 接线要用它取图标），
  *    但当时**漏更新上面这行 JSDoc** —— `tsconfig.client-check.json` 因此多出
  *    恰好 1 个 `TS2339: Property 'provider' does not exist on type ...`
  *    （77 → 78 个错误，实测用前后错误集差集确认）。已补。
+ *
+ * ⚠️ 同理，`description`（模型介绍，2026-11-17 GitHub PR #115）也必须写进这行
+ *    typedef —— 漏了会多出 **3 个** `TS2339: Property 'description' does not exist`
+ *    （`jet-hub.js(1658,36)` / `(1659,14)` / `(1660,13)`，实测）。而
+ *    `tsconfig.client-check.json` **本来就有 90+ 个既有错误**（`aggregate-panel-logic`
+ *    / `badge-model` 等），闸门只筛 `TS2304|TS2552`（未定义标识符）⇒
+ *    **这类新增 TS2339 永远不红**。所以「tsc 全绿」在这里等于「没人看」，
+ *    只能靠人工补 typedef。
  */
 function ModelToggle({ provider, model, busy, onToggle, onRestore }) {
   const dead = model.dead === true;
@@ -1625,11 +2547,37 @@ function ModelToggle({ provider, model, busy, onToggle, onRestore }) {
    * 标记只负责讲清因果，可操作性一律保留。
    */
   const benefitOnly = model.benefitOnly === true;
+  /**
+   * 模型介绍（服务端从远端原样带出，见 `RpcModelListEntry.description`）。
+   *
+   * ⚠️ 判据是「非空字符串」而不是 `!== undefined`：服务端已保证不写空串，
+   * 但客户端是**公开契约的另一端**（备份导入/第三方调用/将来换实现），
+   * 一条 `description: ''` 就会在这一行画出 0 高度的空白块 ⇒ 行距莫名变松。
+   *
+   * ⚠️ 零宽字符必须一并剥掉再判：`trim()` **不认** `\u200b`（`Cf`，不是空白），
+   * 于是 `'\u200b'.trim().length` 是 **1** ⇒ 上游只发一个零宽字符时会画出
+   * 一格**看不见的第二行**（行高 +24px）。与服务端 `hasVisibleText` 同一口径；
+   * 客户端**不信任**服务端（见上一条理由），两边都判。
+   *
+   * ⚠️⚠️ **按 Unicode 类别剥，不许枚举码点**（2026-11-18 实测）：初版是
+   * `/[\u200b-\u200f\u2060\ufeff]/g`，我在它上面跑 18 格矩阵**逃逸 5 个**
+   * （`\u180e` MVS、`\u2066`/`\u2067`/`\u2069` LRI/RLI/PDI、`\u061c` ALM、`\ufff9`
+   * 行间注解），每一个都能画出隐形的一行。`Cf` 一族有 160+ 码点，枚举必漏
+   * （同一教训在 `docs/agent-notes/protocol-wire.md` 的网关地址闸上已经记过两次）。
+   * ⚠️ 这份正则必须与 `src/models.ts` 的 `hasVisibleText` **逐字同构**
+   * （客户端不能 import 服务端源码，故两处各存一份，靠共同用例锁住）。
+   */
+  const description = typeof model.description === 'string'
+    && model.description.replace(/[\p{Cf}\p{Cc}\p{Cs}\p{Mn}\p{Me}\u115F\u1160\u2800\u3164\uFFA0\uFFFC]/gu, '').trim().length > 0
+    ? model.description
+    : undefined;
   return React.createElement('label', {
     className: 'dim-jh-modelRow',
     'data-disabled': model.disabled ? 'true' : 'false',
     'data-dead': dead ? 'true' : 'false',
-    title: dead ? `${model.id}（上游已下架，点击「重新显示」可恢复）` : model.id,
+    // 有介绍时 title 让给**介绍全文**（行内会 ellipsis，悬停是唯一能看全的地方）；
+    // 没有介绍时保持旧行为（显示 id）。已下架的提示优先，不能被子介绍顶掉。
+    title: dead ? `${model.id}（上游已下架，点击「重新显示」可恢复）` : (description ?? model.id),
   },
     // ⚠️ 供应商图标放在**行首**（与左栏供应商列表同一视觉语言，用户 2026-10-26
     //    要求：「给所有页面供应商和模型左侧 + 供应商图标」）。
@@ -1638,7 +2586,18 @@ function ModelToggle({ provider, model, busy, onToggle, onRestore }) {
     // ⚠️ 它在 `<label>` 内、但**不是可标记控件**，故不影响「点整行切开关」
     //    那条既有交互。真正的坑是插入第二个 checkbox，见上面的类注释。
     React.createElement(ProviderLogo, { provider }),
-    React.createElement('span', { className: 'dim-jh-modelInfo' },
+    React.createElement('span', {
+      className: 'dim-jh-modelInfo',
+      /**
+       * ⚠️ 换行**只在这一行**开启（CSS 选择器是 `.dim-jh-modelInfo[data-desc="true"]`）。
+       *
+       * `.dim-jh-modelInfo` 是**共享类名**：网关弹窗（「启用本机网关」/「允许局域网访问」）
+       * 与供应商开关弹窗的每一行都用它，而它们**没有**第二行子元素。
+       * 若把 `flex-wrap: wrap` 写在无条件规则上，那些行就多了「某天某个子元素变宽
+       * ⇒ 整行折成两行」的可能 —— 一次纯本家需求的改动不该有这种远场风险。
+       */
+      'data-desc': description !== undefined ? 'true' : 'false',
+    },
       React.createElement('strong', { className: 'dim-jh-modelName' }, model.name || model.id),
       dead ? React.createElement('span', { className: 'dim-jh-modelDead' }, '已下架') : null,
       // ⚠️ 角标放在 id **之前**：`dim-jh-modelId` 有 `max-width: 46%` 与 ellipsis，
@@ -1654,7 +2613,37 @@ function ModelToggle({ provider, model, busy, onToggle, onRestore }) {
             + '纯积分制账号通常属于这种情况；换一个有福利包的账号即可。',
         }, '需福利包')
         : null,
-      React.createElement('code', { className: 'dim-jh-modelId' }, model.id)),
+      React.createElement('code', { className: 'dim-jh-modelId' }, model.id),
+      /**
+       * 模型介绍（**第二行**，2026-11-17）。
+       *
+       * ## 为什么落在插件面板而不是宿主选择器
+       *
+       * 宿主 `dsh-client-ui-model-selection` 把 `description` 塞进 `/model` 弹层的
+       * `detail`，而那个 `detail` 是**同一行行尾的 12px 灰字**（`PopupSelectView`：
+       * `.detail{white-space:nowrap;text-overflow:ellipsis}` + 弹层最窄 220px）
+       * ⇒ 一句 20～60 字的介绍在那行里会被截成几个字，还会把模型名挤短。
+       * 这里宽度足够，且用户正是**在这一页**决定开不开某个模型。
+       *
+       * ## 布局：`flex-basis:100%` 强制换行
+       *
+       * ⚠️ 刻意**不**给 `.dim-jh-modelInfo` 加列方向/包裹层：那会把
+       * `.dim-jh-modelName` / `.dim-jh-modelId` 从直接子元素变成孙元素，
+       * 而既有守卫（`model-benefit-hint.spec.ts` 的「角标在 id 之前」）读的是
+       * **直接子元素顺序** ⇒ 会变成假红。`flex:0 0 100%` 让本元素独占一行，
+       * 父容器一 `flex-wrap` 就落到第二行，DOM 结构逐字节不变。
+       *
+       * ⚠️ 缺失即**不渲染**（不画空的第二行）：`description` 为 `undefined`
+       * 表示该家没下发介绍（多数供应商如此），行高必须与旧版完全一致。
+       */
+      description !== undefined
+        ? React.createElement('span', {
+          className: 'dim-jh-modelDesc',
+          // 完整描述进 title：行内 still 会 ellipsis（半角 60 字在窄面板放不下），
+          // 悬停是唯一能看到全文的地方。
+          title: description,
+        }, description)
+        : null),
     dead
       // ⚠️ 失效模型**不渲染可见性开关**：它已被剔除出目录，开关没有意义；
       //    只给一个「重新显示」按钮（= 清掉失效记录）。
@@ -2861,14 +3850,65 @@ const LEDGER_ENTRY_COLUMNS = Object.freeze([
     label: '账号',
     title: '服务本笔请求的账号：优先显示备注名（nickname），其次上游用户名（accountName）；'
       + '两者都取不到时显示内部 id（悬停可看完整 id）。账本不存名字，名字由各账号的凭据现读。',
-    width: '172px',
+    /**
+     * ⚠️⚠️ **账号列 = 纯百分比 12.68%**（用户 2026-11-16 两次报障后的定案）。
+     *
+     * ## 为什么不能用 clamp / calc（实测推翻了我的前两版）
+     *
+     * ⚠️⚠️ **`<col>` 的 width 只接受「单一长度或百分比」，clamp() 与 calc() 都失效。**
+     * 真机实测（Chromium，同一张表、同一宽度 690px）：
+     *
+     *   `clamp(88px, 12.68%, 172px)` → 账号列 **162px**
+     *   `clamp(88px, 22%,    172px)` → 账号列 **162px**   ← 两个不同值结果完全相同
+     *   `calc(88px + (100% - 694px) * 0.35)` → **162px**  ← 同上
+     *   `12.68%`（纯百分比）        → 账号列 **87px**    ✅ 生效
+     *   `22%`（纯百分比）           → 账号列 **152px**   ✅ 生效
+     *
+     * 两个不同的 clamp 值给出**逐字节相同**的结果 ⇒ 浏览器把整个声明当无效值丢弃，
+     * 该列退回 `auto`，而 `table-layout: fixed` 下 `auto` 列**平分剩余宽度**
+     * （162 = 剩余宽度的一半）—— 这正好解释了用户看到的
+     * 「账号列 265px、模型列被挤到省略」。
+     *
+     * ⚠️ 这个坑极难发现：clamp 语法完全合法、esbuild 不报错、tsc 不报错、
+     * 单测里的字符串断言照样绿（源码里确实有那串字符）—— **只有真机量宽度才露馅**。
+     * 这与本仓库反复记录的「判据看着在做实事」同型。
+     *
+     * ## 12.68% 怎么来的
+     *
+     * 用户实际面板宽约 **690px**，要求账号列在此时 ≈ **88px**（账号名可读下限）：
+     *   690 × 12.68% ≈ 87.5px ✓
+     * 此时模型列 = 690 − 474（其余 7 列实况：62+46+104+58+86+58+60）− 87.5 = **128.5px**
+     *
+     * ⚠️⚠️ **这里原来写的是「690 − 366 − 88 = 236px（充足）」，算错了 108px**
+     * （366 既不是 7 列也不是 8 列的实况和；真值 474）⇒ 在 690px 面板下模型列
+     * 只有 **128.5px < 实测所需 199.3px**，长模型名**仍然会被截断** ——
+     * 也就是说本 PR 的核心卖点（「模型名不再无谓截断」）在 690px 这个
+     * 最常出现的面板宽度上**不成立**。已知未修：要么继续缩右侧数字列
+     * （属产品取舍，会牵动弹窗 9 列排布），要么接受该宽度下截断（有 title 悬停）。
+     *
+     * ## 上下限怎么保证（百分比本身没有 clamp）
+     *
+     * 用 `@container` 分段覆盖，见 `jet-hub-styles.js` 的
+     * `.dim-jh-ledgerPaneBody` 区块：
+     *   - 容器 < 560px：账号列锁 88px（百分比在窄容器会掉到 50px，不可读）
+     *   - 容器 > 780px：账号列锁 172px（宽屏下与改前的固定值一致）
+     *
+     * ⚠️ **只给账号列设上下限；模型列刻意不设**（用户 2026-11-16 明确要求：
+     * 「要给帐号增加最大宽度限制呀，模型列就不需要了」）—— 模型列必须能吃掉
+     * 全部剩余宽度，否则长模型名会被无谓截断。
+     */
+    width: '12.68%',
   }),
   Object.freeze({
     key: 'model',
     label: '模型',
     title: 'provider/模型（与上游其它处的写法一致）。完整 id 一行显示；窄屏可横向滚动。',
     /**
-     * ⚠️ 模型列**吃掉剩余宽度**（`auto`），不给固定像素。
+     * ⚠️⚠️ **弹性宽度 `clamp(132px, auto, 1fr)` 的等价写法：`auto`**（用户 2026-11-16 报障）。
+     *
+     * 模型列**吃掉剩余宽度**。配合上面账号列改成弹性后，窄面板下两列**一起收缩**：
+     * 账号列从 172px 收到 88px（让出 84px），剩下的才由模型列承担
+     * —— 这正是原缺陷缺的那一半（原先只有模型列在让步）。
      *
      * 实测（960px 弹窗、11.5px 字体）：最长组合
      *   workbuddy/deepseek-v4.1-flash-free = 187.3px（+12 内边距 = 199.3px）
@@ -3496,7 +4536,26 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
       //（8 列时勉强够，加一列就崩）。列宽与表头同源（`LEDGER_ENTRY_COLUMNS`）。
       React.createElement('colgroup', null,
         LEDGER_ENTRY_COLUMNS.map((column) =>
-          React.createElement('col', { key: column.key, style: { width: column.width } }))),
+          /**
+           * ⚠️ 账号列额外挂一个类名 `dim-jh-ledgerColAccount`：
+           * 它的宽度是纯百分比（12.68%，见 `LEDGER_ENTRY_COLUMNS` 里的长注释），
+           * 而百分比在窄容器里会掉到不可读的宽度 ⇒ 由 `jet-hub-styles.js` 的
+           * `@container` 块按容器宽度给它锁上下限（88px / 172px）。
+           * ⚠️ 只给账号列加；模型列**刻意不加**（它必须吃掉全部剩余宽度）。
+           */
+          React.createElement('col', {
+            key: column.key,
+            className: column.key === 'account' ? 'dim-jh-ledgerColAccount' : undefined,
+            /**
+             * ⚠️⚠️ 账号列**不许**走内联 `style`（PR #94 正向审计 P1-1）：
+             * 内联 style 的层叠权重恒压过样式表里 `@container` / `@media` 的
+             * 上下限规则（那 4 条没有 `!important`）⇒「窄锁 88px / 宽锁 172px」
+             * **全是死代码**，账号列在所有宽度下都恰好等于 12.68%
+             * （300px 面板里只有 ~35px，比改前的 172px 更不可读）。
+             * ⇒ 账号列的宽度整条交给 `jet-hub-styles.js`（基础 12.68% + 分段覆盖）。
+             */
+            style: column.key === 'account' ? undefined : { width: column.width },
+          }))),
       React.createElement('thead', null,
         React.createElement('tr', null,
           // ⚠️ 列头与下面的 `<td>` 由同一个列定义表驱动（`LEDGER_ENTRY_COLUMNS`）：
@@ -3739,7 +4798,7 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           }, phase === 'loading' ? '读取中…' : '刷新'))),
       React.createElement('p', {
         className: 'dim-jh-modalHint',
-        title: '总处理量 = 输入 + 输出；缓存写入不重复计入。输出速率的均值对离群样本敏感；P50/P90 是完整分布估算。速率要求解码时长至少 100ms。明细最多保留最近 500 笔，重启清空；按日累计写入 token-ledger.json。',
+        title: '总处理量 = 输入 + 输出；缓存写入不重复计入。输出速率的均值对离群样本敏感；P50/P90 是完整分布估算。速率要求解码时长至少 100ms。统计（上方汇总）累计进程启动至今的全部请求、无上限，重启清空；下方明细列表只保留最近 500 笔；按日累计写入 token-ledger.json。',
       },
         '按渠道、供应商、账号和模型统计用量。悬停数字查看 Token 拆分与性能口径；逐笔明细重启后清空，按日历史会保留。'),
       React.createElement('div', { className: 'dim-jh-ledgerPaneBody' },
@@ -3776,7 +4835,7 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           }, '完成'))),
       React.createElement('p', {
         className: 'dim-jh-modalHint',
-        title: '总处理量 = 输入 + 输出；缓存写入不重复计入。输出速率的均值对离群样本敏感；P50/P90 是完整分布估算。速率要求解码时长至少 100ms。明细最多保留最近 500 笔，重启清空；按日累计写入 token-ledger.json。',
+        title: '总处理量 = 输入 + 输出；缓存写入不重复计入。输出速率的均值对离群样本敏感；P50/P90 是完整分布估算。速率要求解码时长至少 100ms。统计（上方汇总）累计进程启动至今的全部请求、无上限，重启清空；下方明细列表只保留最近 500 笔；按日累计写入 token-ledger.json。',
       },
         '按渠道、供应商、账号和模型统计用量。悬停数字查看 Token 拆分与性能口径；逐笔明细重启后清空，按日历史会保留。'),
       React.createElement('div', { className: 'dim-jh-modalBody' },
@@ -3857,12 +4916,403 @@ function accioResetSeconds(packages, now) {
  * 的开关 —— 那正是「源码文本断言 + 循环指认」漏掉「点开关什么都不发生」的形态。
  * 生产代码里没有第二处引用它。
  */
+function QoderTrafficGuardToggle({ provider, rpcCall }) {
+  const [enabled, setEnabled] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [loadAttempt, setLoadAttempt] = React.useState(0);
+  const saving = React.useRef(false);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setError('');
+    (async () => {
+      try {
+        const value = await rpcCall('qoderTrafficGuard.getEnabled', { provider });
+        if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回设置状态');
+        if (!cancelled) setEnabled(value.enabled);
+      } catch (caught) {
+        if (!cancelled) setError('读取单账号限流失败：' + (caught?.message || '未知错误'));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [provider, rpcCall, loadAttempt]);
+
+  const update = async (nextEnabled) => {
+    if (enabled === null || saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await rpcCall('qoderTrafficGuard.setEnabled', { provider, enabled: nextEnabled });
+      if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回设置状态');
+      setEnabled(value.enabled);
+    } catch (caught) {
+      setError('保存单账号限流失败：' + (caught?.message || '未知错误'));
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
+  };
+
+  return React.createElement(React.Fragment, null,
+    React.createElement('label', {
+      className: 'dim-jh-nativeSearch',
+      title: '每个账号同时处理 1 条聊天请求，发出请求的间隔至少 400 毫秒。',
+    },
+    React.createElement('input', {
+      className: 'dim-jh-switch',
+      type: 'checkbox',
+      role: 'switch',
+      checked: enabled === true,
+      disabled: busy || enabled === null,
+      onChange: (event) => void update(event.target.checked),
+    }),
+    React.createElement('span', null, '单账号限流')),
+    error ? React.createElement('span', { className: 'dim-jh-settingsInlineFail', role: 'alert' }, error) : null,
+    enabled === null && error
+      ? React.createElement('button', {
+          type: 'button',
+          className: 'dim-jh-btn',
+          onClick: () => setLoadAttempt((attempt) => attempt + 1),
+        }, '重试读取')
+      : null);
+}
+
+/**
+ * 「请求间隔」：渠道级 / 模型级**主动最小请求间隔**（GitHub issue #230）。
+ *
+ * 入口位置与 Qoder 的「单账号限流」开关相同（渠道页工具栏）。两者的区别：
+ * - Qoder 的「单账号限流」键是 **per-credentialRef** ⇒ 换号可绕过；
+ * - 本开关按 **providerId** 计时（渠道级）/ `providerId + model`（模型级）
+ *   ⇒ 换号**绕不过**。两者可以同时存在，互不改写。
+ *
+ * ⚠️ 默认关闭（`channelMs = 0` + 空 `models`），不预置任何渠道默认值。
+ * ⚠️ 只把**配置**持久化到 state.json；运行时 lastSentAt 只在宿主进程内存里。
+ */
+function RequestIntervalSetting({ provider, rpcCall }) {
+  const [opened, setOpened] = React.useState(false)
+  const [phase, setPhase] = React.useState('idle')
+  const [channelMs, setChannelMs] = React.useState('0')
+  const [rows, setRows] = React.useState([])
+  const [error, setError] = React.useState('')
+  const [saved, setSaved] = React.useState('')
+
+  const load = React.useCallback(async () => {
+    setPhase('loading')
+    setError('')
+    setSaved('')
+    try {
+      const value = await rpcCall('requestInterval.get', { provider })
+      if (typeof value?.channelMs !== 'number') throw new Error('服务端未返回请求间隔配置')
+      const models = value.models && typeof value.models === 'object' ? value.models : {}
+      setChannelMs(String(value.channelMs))
+      setRows(Object.entries(models).map(([model, ms]) => ({ model, ms: String(ms) })))
+      setPhase('ready')
+    } catch (caught) {
+      setError('读取请求间隔失败：' + (caught?.message || '未知错误'))
+      setPhase('failed')
+    }
+  }, [provider, rpcCall])
+
+  React.useEffect(() => {
+    if (!opened) return
+    void load()
+  }, [opened, load])
+
+  const markDirty = () => { setSaved('') }
+
+  const updateRow = (index, patch) => {
+    markDirty()
+    setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)))
+  }
+
+  const save = async () => {
+    setError('')
+    setSaved('')
+    const channel = String(channelMs).trim()
+    const parsedChannel = channel === '' ? 0 : Number(channel)
+    if (!Number.isFinite(parsedChannel) || parsedChannel < 0) {
+      setError('渠道级间隔必须是 ≥ 0 的数字（0 = 关闭）')
+      return
+    }
+    const models = {}
+    for (const row of rows) {
+      const model = String(row.model ?? '').trim()
+      const raw = String(row.ms ?? '').trim()
+      // 完全空行直接忽略（用户点了「添加」又没填）
+      if (model === '' && raw === '') continue
+      if (model === '') {
+        setError('模型级间隔的模型 id 不能为空')
+        return
+      }
+      if (model === '__proto__' || model === 'constructor' || model === 'prototype') {
+        setError(`非法模型 id：${model}`)
+        return
+      }
+      const ms = raw === '' ? 0 : Number(raw)
+      if (!Number.isFinite(ms) || ms < 0) {
+        setError(`模型 ${model} 的间隔必须是 ≥ 0 的数字（0 = 不额外等待）`)
+        return
+      }
+      if (ms > 0) models[model] = Math.round(ms)
+    }
+    setPhase('saving')
+    try {
+      const value = await rpcCall('requestInterval.set', {
+        provider,
+        channelMs: Math.round(parsedChannel),
+        models,
+      })
+      if (typeof value?.channelMs !== 'number') throw new Error('服务端未返回保存后的配置')
+      setChannelMs(String(value.channelMs))
+      const nextModels = value.models && typeof value.models === 'object' ? value.models : {}
+      setRows(Object.entries(nextModels).map(([model, ms]) => ({ model, ms: String(ms) })))
+      setSaved('已保存')
+      setPhase('ready')
+    } catch (caught) {
+      setError('保存请求间隔失败：' + (caught?.message || '未知错误'))
+      setPhase('failed')
+    }
+  }
+
+  const trigger = React.createElement('button', {
+    className: 'dim-jh-btn',
+    title: '设置本渠道「主动最小请求间隔」：按渠道计时，换账号也绕不过；'
+      + '可再叠加模型级间隔（两者同时配置时取较大值）。默认关闭。',
+    onClick: () => setOpened(true),
+  }, '请求间隔')
+
+  if (!opened) return trigger
+
+  return React.createElement(React.Fragment, null,
+    trigger,
+    React.createElement('div', {
+      className: 'dim-jh-modalOverlay',
+      onClick: (event) => { if (event.target === event.currentTarget) setOpened(false) },
+    },
+      React.createElement('div', {
+        className: 'dim-jh-modal',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': `${provider} 请求间隔`,
+      },
+        React.createElement('div', { className: 'dim-jh-modalHead' },
+          React.createElement('div', { className: 'dim-jh-modalTitle' },
+            React.createElement('strong', null, '请求间隔'),
+            React.createElement('span', { className: 'dim-jh-modalSubtitle' }, provider)),
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            title: '关闭',
+            onClick: () => setOpened(false),
+          }, '×')),
+        React.createElement('p', { className: 'dim-jh-modalHint' },
+          '发出请求的最小间隔（不是并发上限）。请求一旦发出（成功、4xx、5xx 都算）就开始计时；'
+          + '「正在等待」绝不会被记成账号被限流，也不会改写既有的 modelRateLimits 冷却。'
+          + '默认关闭；渠道级与模型级同时配置时，等待取两者的较大值。'),
+        React.createElement('div', { className: 'dim-jh-modalBody' },
+          phase === 'loading'
+            ? React.createElement('p', { className: 'dim-jh-modalHint' }, '读取中…')
+            : React.createElement(React.Fragment, null,
+              React.createElement('div', { className: 'dim-jh-windowField' },
+                React.createElement('div', { className: 'dim-jh-windowLabel' },
+                  React.createElement('span', null, '渠道级最小间隔'),
+                  React.createElement('input', {
+                    type: 'number',
+                    className: 'dim-jh-windowInput',
+                    min: 0,
+                    step: 100,
+                    value: channelMs,
+                    'aria-label': '渠道级最小请求间隔（毫秒）',
+                    onChange: (event) => { markDirty(); setChannelMs(event.target.value) },
+                  }),
+                  React.createElement('span', { className: 'dim-jh-windowUnit' }, '毫秒（0 = 关闭）'))),
+              React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '模型级（可选，叠加在渠道级之上）'),
+              rows.map((row, index) => React.createElement('div', {
+                className: 'dim-jh-windowField',
+                key: `request-interval-row-${index}`,
+              },
+                React.createElement('div', { className: 'dim-jh-windowLabel' },
+                  React.createElement('input', {
+                    type: 'text',
+                    className: 'dim-jh-input',
+                    placeholder: '模型 id',
+                    value: row.model,
+                    'aria-label': `模型 ${index + 1} 的 id`,
+                    onChange: (event) => updateRow(index, { model: event.target.value }),
+                  }),
+                  React.createElement('input', {
+                    type: 'number',
+                    className: 'dim-jh-windowInput',
+                    min: 0,
+                    step: 100,
+                    value: row.ms,
+                    'aria-label': `模型 ${index + 1} 的最小间隔（毫秒）`,
+                    onChange: (event) => updateRow(index, { ms: event.target.value }),
+                  }),
+                  React.createElement('span', { className: 'dim-jh-windowUnit' }, '毫秒'),
+                  React.createElement('button', {
+                    className: 'dim-jh-btn',
+                    type: 'button',
+                    title: '移除这一条模型级间隔',
+                    onClick: () => {
+                      markDirty()
+                      setRows((current) => current.filter((_, i) => i !== index))
+                    },
+                  }, '移除')))),
+              React.createElement('button', {
+                className: 'dim-jh-btn',
+                type: 'button',
+                onClick: () => {
+                  markDirty()
+                  setRows((current) => [...current, { model: '', ms: '' }])
+                },
+              }, '添加模型级间隔'),
+              React.createElement('p', { className: 'dim-jh-settingsNote' },
+                '⚠️ 计时状态只在本进程内存里，重启归零、不写 state.json。'
+                + 'dsh web 与 desktop 两个实例会各自计时 ⇒ 两边同时发请求时，实际间隔可能减半。'),
+              error === '' ? null : React.createElement('p', {
+                className: 'dim-jh-settingsInlineFail',
+                role: 'alert',
+              }, error),
+              saved === '' ? null : React.createElement('p', { className: 'dim-jh-settingsNote' }, saved))),
+        React.createElement('div', { className: 'dim-jh-modalActions' },
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            type: 'button',
+            onClick: () => setOpened(false),
+          }, '关闭'),
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            'data-kind': 'primary',
+            type: 'button',
+            disabled: phase === 'loading' || phase === 'saving',
+            onClick: () => void save(),
+          }, phase === 'saving' ? '保存中…' : '保存')))))
+}
+
+function ModelscopeAutoCheckinToggle({ rpcCall }) {
+  const [enabled, setEnabled] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const saveInFlight = React.useRef(false);
+
+  React.useEffect(() => {
+    let active = true;
+    rpcCall('modelscope.autoCheckin', {}).then((value) => {
+      if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回开关状态');
+      if (active) setEnabled(value.enabled);
+    }).catch((cause) => {
+      if (active) setError(cause?.message || '读取魔搭自动签到设置失败');
+    });
+    return () => { active = false; };
+  }, [rpcCall]);
+
+  const save = async (nextEnabled) => {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await rpcCall('modelscope.autoCheckin', { enabled: nextEnabled });
+      if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回开关状态');
+      setEnabled(value.enabled);
+    } catch (cause) {
+      setError(cause?.message || '保存魔搭自动签到设置失败');
+    } finally {
+      saveInFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  return React.createElement(React.Fragment, null,
+    React.createElement('label', {
+      className: 'dim-jh-nativeSearch',
+      title: "跟随全局签到时间。"
+              + "⚠️ 开启后本插件会代替你登录魔搭网页来触发每日发放（账号风险由平台判定）。"
+              + "关闭后仍可手动领取魔粒。",
+    },
+    React.createElement('input', {
+      type: 'checkbox',
+      role: 'switch',
+      checked: enabled === true,
+      disabled: enabled === null || busy,
+      onChange: (event) => void save(event.target.checked),
+    }),
+    '魔搭自动签到'),
+    error ? React.createElement('span', { role: 'alert' }, error) : null);
+}
+
+/**
+ * ZCode 自动签到的 **opt-in** 开关（**默认关闭**）。
+ *
+ * 与上面魔搭那一格语义相反：魔搭默认参加全局调度，这里默认**不**参加。差异
+ * 不是风格，而是代价 —— ZCode 的领取会拉起 headful Chromium 产阿里云 captcha，
+ * 该配额按**设备**限流。服务端的放行判据见 `src/auto-checkin.ts`
+ * 的 `isAutoCheckinOptedIn`（registry 的排除表照旧保留）。
+ */
+function ZcodeAutoCheckinToggle({ rpcCall }) {
+  const [enabled, setEnabled] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const saveInFlight = React.useRef(false);
+
+  React.useEffect(() => {
+    let active = true;
+    rpcCall('zcode.autoCheckin', {}).then((value) => {
+      if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回开关状态');
+      if (active) setEnabled(value.enabled);
+    }).catch((cause) => {
+      if (active) setError(cause?.message || '读取 ZCode 自动签到设置失败');
+    });
+    return () => { active = false; };
+  }, [rpcCall]);
+
+  const save = async (nextEnabled) => {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await rpcCall('zcode.autoCheckin', { enabled: nextEnabled });
+      if (typeof value?.enabled !== 'boolean') throw new Error('服务端未返回开关状态');
+      setEnabled(value.enabled);
+    } catch (cause) {
+      setError(cause?.message || '保存 ZCode 自动签到设置失败');
+    } finally {
+      saveInFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  return React.createElement(React.Fragment, null,
+    React.createElement('label', {
+      className: 'dim-jh-nativeSearch',
+      title: "默认关闭。打开后 ZCode 跟随全局签到时间自动领取。"
+              + "⚠️ 领取会在本机拉起浏览器完成阿里云验证，该验证按设备限流"
+              + "（同设备每小时 150 次）；一个时段失败后不再重试，下个时段再来。"
+              + "关闭时仍可手动点「一键领取积分」。",
+    },
+    React.createElement('input', {
+      type: 'checkbox',
+      role: 'switch',
+      checked: enabled === true,
+      disabled: enabled === null || busy,
+      onChange: (event) => void save(event.target.checked),
+    }),
+    'ZCode 自动签到'),
+    error ? React.createElement('span', { role: 'alert' }, error) : null);
+}
+
+
 function ProviderPanel({
   provider,
   rpcCall,
   providerStatuses,
   providerBusy,
   onToggleProvider,
+  networkState,
+  onNetworkSaved,
 }) {
   // 标题行右侧那个「供应商开关」的三件套判据（checked / disabled / reason）。
   // ⚠️ 必须是 `providerSwitchState()` 的产物，不能在这里重写一遍判据 ——
@@ -3923,6 +5373,9 @@ function ProviderPanel({
   const [autoclawMode, setAutoclawMode] = React.useState(
     provider === 'autoclawintl' ? 'zai' : 'local',
   );
+  // 千问办公登录方式：web（网页授权，宿主开系统浏览器）/ local（导入桌面端）/ pat（个人令牌）。
+  const [qwenworkMode, setQwenworkMode] = React.useState('web');
+  const [qwenworkPat, setQwenworkPat] = React.useState('');
   /**
    * ★ 弹窗是否开着（`false` = 关着）。
    *
@@ -3936,6 +5389,16 @@ function ProviderPanel({
    *   直接发起登录（见按钮的 `provider === 'zcode'` 分流与弹窗条件的第二道门）。
    */
   const [pendingLogin, setPendingLogin] = React.useState(undefined);
+  /**
+   * 豆包登录弹窗的状态（本 fork，2026-11-26）：`null` 或无：
+   * `{ importing, importError }`（只有 cookie 导入两件事，**没有**二维码了）。
+   *
+   * ⚠️ **独立于 `credentialModal`**：那套状态是「登录方式选择 / 粘贴凭据」的，
+   *    豆包这条腿只有一条路径、也没有方式可选 —— 硬塞进去会让 `credentialModal`
+   *    的语法（`provider` 字段 + 逐分支配对）多出第三种语义。
+   */
+  const [doubaoCookie, setDoubaoCookie] = React.useState(null);
+  const [todayModal, setTodayModal] = React.useState(null);
   // 正在进行的限流操作：null | 'one' | 'all'。用于禁用按钮并显示进度。
   const [probeBusy, setProbeBusy] = React.useState(null);
   // 上一次重测/重置的结果文案（成功或失败）。
@@ -3956,6 +5419,7 @@ function ProviderPanel({
   // 积分余额：accountId → { balance, error }。与账号列表分开加载——余额要逐
   // 账号发网络请求，不能拖慢账号列表本身的渲染。
   const [credits, setCredits] = React.useState({});
+  const creditLoadRef = React.useRef(null);
   const [creditsLoading, setCreditsLoading] = React.useState(false);
   /**
    * 后端回传的「临时积分」窗口（天）—— 仅 CodeBuddy / WorkBuddy 有值。
@@ -3968,6 +5432,8 @@ function ProviderPanel({
    * `CreditBalanceRow`），因为它是时间的函数。
    */
   const [expiryWindowDays, setExpiryWindowDays] = React.useState(null);
+  /** 「临期」子窗口天数（后端 `imminentDays`）—— 与 `expiryWindowDays` 成对到达。 */
+  const [imminentWindowDays, setImminentWindowDays] = React.useState(null);
   /**
    * 弹窗被拦截时展示给用户手动打开的登录链接。
    *
@@ -3977,6 +5443,15 @@ function ProviderPanel({
   const [loginUrlForManual, setLoginUrlForManual] = React.useState(null);
   /** 兜底登录链接的复制结果：null=未复制，true=已复制，false=复制失败。 */
   const [loginLinkCopied, setLoginLinkCopied] = React.useState(null);
+  /**
+   * 「手动模式」标记：这块链接是**因为设置里关闭了「自动打开浏览器」**才出现的，
+   * 而不是因为弹窗被浏览器拦截。
+   *
+   * ⚠️ 与 `loginUrlForManual` 分成两个 state 是刻意的：链接本身复用既有 UI
+   * （含复制按钮 / 三态文案 / 失败自动全选），只有**标题文案**需要分流。
+   * 合并成对象会改掉既有守卫的字面锚点（`setLoginUrlForManual(loginUrl)`）。
+   */
+  const [loginManualMode, setLoginManualMode] = React.useState(false);
   /**
    * **手动回调链接**输入框（远程访问 DSH 时回调式登录的唯一出路）。
    *
@@ -4016,6 +5491,8 @@ function ProviderPanel({
    * 共用一个 state 会让开代理弹窗把登录链接顶掉（表现为链接凭空消失）。
    */
   const [proxyModal, setProxyModal] = React.useState(null);
+  const [showChannelProxy, setShowChannelProxy] = React.useState(false);
+  const channelProxy = channelProxyFor(networkState, provider);
   // Qoder「网页会话」弹窗：独立 state，不与代理弹窗互相顶掉。
   const [webSessionModal, setWebSessionModal] = React.useState(null);
   // ⚠️ **本 fork 独有**（modelscope，2026-10-17）：「编辑访问令牌」弹窗状态
@@ -4292,6 +5769,7 @@ function ProviderPanel({
   //    这是「autoclaw 系按 id 逐个判」的**第 4 次复发**（RPC 分支 / refName /
   //    new-account 载荷 / 这里），每次症状都不同且都不报错。
   const autoclawDialog = provider === 'autoclaw' || provider === 'autoclawintl';
+  const qwenworkDialog = provider === 'qwenwork' || provider === 'qwenworkintl';
   /**
    * 国际版**没有可用的短信登录**（2026-10-20 审计 P1）。
    *
@@ -4326,19 +5804,23 @@ function ProviderPanel({
   // 宿主侧那张手抄的平行清单已在 Task 4 删除，改由「是否提供 credits.afterClaim」判定），
   // 避免按钮渲染了却被服务端挡回 bad-request。
   const supportsGrowthTasks = GROWTH_TASK_PROVIDERS.has(provider);
-  // 「负载均衡」（会话亲和 + 随机分摊）开关：**只对 ZCode 渲染**（2026-10-31
-  // 用户要求）。会话亲和目前只有 zcode 一家接入（`accountSelection:
-  // 'session-balance'` 只装配在 zcode 上），其余渠道渲染了也是摆设 ——
-  // 与「订阅额度只对 Cline 渲染」同一门控取向。
-  const supportsSessionBalance = provider === 'zcode';
+  // 「负载均衡」（会话亲和 + 溢出分散）开关：**只对已接入会话分散的渠道渲染**
+  // （zcode 2026-10-31；marvis 2026-11-17 用户报障「十个号不会自动切换」）。
+  // 其余渠道渲染了也是摆设 —— 与「订阅额度只对 Cline 渲染」同一门控取向。
+  //
+  // ⚠️ marvis 的接法与 zcode **不同**（它是槽制，走池的
+  // `orderAccountsForSession` 而不是 `accountSelection: 'session-balance'`），
+  // 但开关语义与宿主读的仍是**同一个** `sessionBalanceEnabled()` 总闸 ⇒
+  // 面板上这两家共用一个开关，不要给 marvis 再开一个独立布尔。
+  const supportsSessionBalance = provider === 'zcode' || provider === 'marvis';
 
   /**
-   * 「负载均衡」开关（仅 ZCode 面板渲染）。
+   * 「负载均衡」开关（仅支持会话分散的渠道渲染）。
    *
-   * 开 = ZCode 多账号按 DSH sessionId 做会话亲和（同一会话**优先**落同一账号，
+   * 开 = 多账号按 DSH sessionId 做会话亲和（同一会话**优先**落同一账号，
    *      账号今日请求数达阈值后会被沉底、正在跑的会话会迁移一次 —— 见
    *      `src/session-balance.ts` 的 `rankAccountsBySessionWithOverflow`），
-   *      没有 sessionId 的请求随机分摊；
+   *      没有 sessionId 的请求随机分摊（zcode）/ 保持池序（marvis 槽制）；
    * 关 = 回到「手动顺序首个可用账号」的既有语义（会话不再固定账号）。
    *
    * ⚠️ 与页头那些开关同取向：**不做乐观更新**，以后端回传为准。
@@ -4401,8 +5883,11 @@ function ProviderPanel({
    * 这是刻意放在函数内部而不是只靠调用点判断——`claimCredits` / 「刷新积分」
    * 按钮等多个入口都调它，门控收在这里才不会被将来新增的调用点绕过。
    */
-  const loadCredits = React.useCallback(async (force = false) => {
+  const loadCredits = React.useCallback(async (force = false, quiet = false) => {
     if (!canLoadCredits) return;
+    if (quiet && creditLoadRef.current !== null) return;
+    const request = {};
+    creditLoadRef.current = request;
     // ⚠️ **自愈后要补一次账号重读**（issue IKKHL5 的客户端残留）。
     //
     // `credits.balances` 在宿主侧会**对已过期账号先续期再查余额**（见
@@ -4425,7 +5910,7 @@ function ProviderPanel({
     // 代价：每次余额查询多一次 `account.list`。这是**刻意的取舍** ——
     // 卡片的正确性优先于一次本地端点往返（`account.list` 读的是内存副本，
     // 不是上游请求，见 `pool.listAccounts` 的实现）。
-    setCreditsLoading(true);
+    if (!quiet) setCreditsLoading(true);
     try {
       // ⚠️⚠️ `force` 必须透传（2026-10-16 审计 P1-1 实测确认的回归）。
       //
@@ -4438,7 +5923,7 @@ function ProviderPanel({
       //「本次查询失败」。用户诉求是「给我新数据」，实现给「再读一次旧数据」，
       // **比报错更糟**（它看起来成功了）。
       const res = await rpcCall('credits.balances', force ? { provider, force: true } : { provider });
-      if (!mounted.current) return;
+      if (!mounted.current || creditLoadRef.current !== request) return;
       const next = {};
       for (const item of res.accounts || []) {
         // `extra` 是逐账号的**附加读数**（目前只有 Gemini 的账号规格 Pro/Free/
@@ -4449,14 +5934,85 @@ function ProviderPanel({
       setCredits(next);
       // 窗口天数随余额一起回来（buddy 系 + TRAE 带）——积分行据此分「临时 / 长期」。
       setExpiryWindowDays(res?.windowDays ?? null);
+        // ⚠️ 与 windowDays **成对**写入：漏这一行会让面板退化成三段（临期段消失），
+          //    且**不会有任何报错** —— 与当年漏传 `windowDays` 的症状同型。
+          setImminentWindowDays(res?.imminentDays ?? null);
       // ⚠️ 补读必须走 `quiet` 变体：普通 `loadAccounts` 首行是
       // `setPhase('loading')`，那会把整块列表切成「正在读取账号列表…」，
       // 自愈成功那一刻用户会看到列表闪一下（本函数只是顺带同步有效期，
       // 不该改变列表的加载态）。
-      await reloadAccountsQuietly();
+      if (!quiet) await reloadAccountsQuietly();
+      /**
+       * ★★★ **首帧来自磁盘缓存 ⇒ 2.5 秒后静默补读一次**（2026-11-21）。
+       *
+       * ## 它修的是什么（用户实测）
+       *
+       * 用户原话：
+       *
+       * > 「重启后过了 3 秒首次打开的显示值，还是有 bug 呀，
+       * >   重启后首次打开显示的都不知道是多久的旧值了，为什么没生效」
+       *
+       * 截图证据：首开显示「可用 269.68」，手动刷新后变成「246.22」
+       *（269.68 是**消耗前**的旧值）。
+       *
+       * ## 机理
+       *
+       * 磁盘缓存让首屏从 1~2 秒降到毫秒级，代价是**首帧显示上次会话的旧值**。
+       * 服务端在返回旧值的同时 fire-and-forget 刷新，新值 1~2 秒就绪。
+       *
+       * **但客户端不会自动重绘** —— 面板只在「挂载 / 切 provider / 手动刷新」时读。
+       * ⚠️ 那个 60 秒轮询（下方 `setInterval`）**只对 `modelscope` 生效**
+       *（`if (provider !== 'modelscope') return`），其余 provider 首开后
+       * **永远不会自己更新** ⇒ 用户看到的旧值会一直挂着。
+       *
+       * ## 为什么是 2.5 秒
+       *
+       * 服务端后台刷新实测 1~2 秒（网络往返）。取 2.5 秒留余量。
+       *
+       * ⚠️ **必须走 `quiet`**：不把面板切成「读取中」（用户会看到闪一下）。
+       * ⚠️ **必须用 `force`**：不 force 会命中 120 秒 TTL 的旧内存值 ⇒ 白补读。
+       * ⚠️ **必须判 `mounted.current`**：用户可能在 2.5 秒内关掉面板 / 切 provider，
+       *   那时补读的结果不该上屏（与上方各处的 `mounted` 判定同款）。
+       */
+      if (res?.fromCache === true && mounted.current) {
+        /**
+         * ⚠️⚠️ **捕获此刻的 provider**，补读前比对。
+         *
+         * `mounted` 是**共享** ref：切 provider 时旧 effect 清理会置 `false`，
+         * 但**新 effect 随即置回 `true`** ⇒ 旧闭包的 `setTimeout` 在新 provider 下
+         * 执行时 `mounted.current` 已是 `true`。
+         *
+         * 若只判 `mounted`，会用**旧 provider 的闭包**去补读
+         *（`loadCredits` 的 deps 含 `provider`，旧闭包里 provider 是旧值）
+         * ⇒ 白打一轮上游请求。
+         *
+         * ⇒ 用 `providerAtSchedule` 比对，切走了就不补读。
+         */
+        const providerAtSchedule = provider;
+        setTimeout(() => {
+          if (!mounted.current) return;
+          // ⚠️ 用户已切到别的 provider ⇒ 本次补读已无意义（新的挂载会自己读）
+          if (providerAtSchedule !== provider) return;
+          void loadCredits(true, true);
+        }, 2500);
+      }
     } catch (caught) {
       console.error('[jet-hub] load credits failed:', caught);
-      if (!mounted.current) return;
+      if (!mounted.current || creditLoadRef.current !== request) return;
+      /**
+       * ★★★ **`quiet` 模式下失败必须静默**（PR #135 合并前审计 P1-①，两轮审计重叠项）。
+       *
+       * `9effb4be` 的「首帧来自磁盘缓存 ⇒ 2.5 秒后补读一次」调的是
+       * `loadCredits(true, true)`（`force=true, quiet=true`）。而 `force` 会绕过缓存直读上游：
+       * 上游一旦瞬时失败，原来这里会把**每个账号**写成 `{balance: null, error}` ⇒
+       * 用户刚在磁盘缓存里看到的**积分数字被整行顶掉**成「查询失败」。
+       *
+       * 这与用户的原话直接冲突：「期间都是后台静默完成，前端也不必要显示任何信息」。
+       *
+       * ⇒ `quiet` 模式（后台补读）失败只留日志：**已有的值原样保留**，
+       *   下一次正常刷新或重启后自愈。非 `quiet`（用户主动点刷新）仍如实报错。
+       */
+      if (quiet) return;
       // 整批失败（如 provider 不支持、RPC 未注册）：给当前每个账号都留下失败
       // 原因，避免卡片永远停在"读取中"。
       //
@@ -4472,7 +6028,10 @@ function ProviderPanel({
         return next;
       });
     } finally {
-      if (mounted.current) setCreditsLoading(false);
+      if (creditLoadRef.current === request) {
+        creditLoadRef.current = null;
+        if (mounted.current) setCreditsLoading(false);
+      }
     }
     // ⚠️ `reloadAccountsQuietly` 必须进 deps：本函数现在会调它（余额成功后
     // 补读账号列表），而它的依赖是 `[provider, rpcCall]` —— 不进 deps 会让
@@ -4563,6 +6122,7 @@ function ProviderPanel({
     if (canLoadCredits) void loadCredits();
     return () => {
       mounted.current = false;
+      creditLoadRef.current = null;
       // 卸载时必须掐掉未结束的登录轮询（否则它会在 5 分钟里持续打 RPC）
       if (pollRef.current !== 0) { clearInterval(pollRef.current); pollRef.current = 0; }
       // ⚠️ 领取闸门也要清：本 effect 依赖 `provider`，切 provider 会重跑
@@ -4578,6 +6138,32 @@ function ProviderPanel({
     // 账号刷新后由操作方显式再调 loadCredits（见 claimCredits）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider]);
+
+  React.useEffect(() => {
+    if (provider !== 'modelscope' || typeof document === 'undefined') return;
+    const refresh = (force = false) => {
+      if (!document.hidden) void loadCredits(force, true);
+    };
+    const interval = setInterval(() => refresh(), 60_000);
+    const onVisibility = () => refresh();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [provider, loadCredits]);
+
+  const nextModelscopeExpiry = provider === 'modelscope'
+    ? Math.min(...Object.values(credits).map((item) => item.balance?.dailyGrantExpiresAt ?? Infinity))
+    : Infinity;
+  React.useEffect(() => {
+    const delay = nextModelscopeExpiry - Date.now();
+    if (!Number.isFinite(delay) || delay <= 0 || delay > 86_400_000) return;
+    const timeout = setTimeout(() => {
+      if (typeof document === 'undefined' || !document.hidden) void loadCredits(true, true);
+    }, delay + 1000);
+    return () => clearTimeout(timeout);
+  }, [nextModelscopeExpiry, loadCredits]);
 
   // 积分领取状态：claiming 用于禁用按钮，claimNotice 展示上一次领取的结果摘要。
   const [claiming, setClaiming] = React.useState(false);
@@ -4595,6 +6181,14 @@ function ProviderPanel({
    * 不在这里写死（把 Loomy 的「每日赠送额度」套到 buddy 上会误导用户）。
    */
   const canLockPermanent = supportsPermanentLock(provider);
+  /**
+   * ★ 是否渲染「分档窗口」按钮（2026-11-19）。
+   *
+   * 判据复用 registry 的 `usesExpiryWindow`（「是否按到期时间分桶」），
+   * 与后端回传 `windowDays`/`imminentDays` 的判据**同一份事实** ——
+   * 两处各写一份 Set 是「一文件两套同义判据」的经典形态（本仓有明令）。
+   */
+  const supportsExpiryWindow = usesExpiryWindow(provider);
   // 窗口天数用上面与余额共用的 `expiryWindowDays`（两个来源同值，互为备份）。
   // ⚠️ 文案必须用它渲染：窗口可被 `DSH_BUDDY_EXPIRING_WINDOW_DAYS` 覆盖，
   // 前端写死 15 就会出现「提示说只烧 15 天内的、实际按 31 天筛号」。
@@ -4618,6 +6212,9 @@ function ProviderPanel({
         if (!alive) return;
         setPermanentLocked(res?.locked === true);
         setExpiryWindowDays(res?.windowDays ?? null);
+        // ⚠️ 与 windowDays **成对**写入：漏这一行会让面板退化成三段（临期段消失），
+          //    且**不会有任何报错** —— 与当年漏传 `windowDays` 的症状同型。
+          setImminentWindowDays(res?.imminentDays ?? null);
       } catch (caught) {
         // 读失败不阻塞面板：保持「解锁」这一保守默认值（与后端缺省一致）。
         console.error('[jet-hub] load permanent lock failed:', caught);
@@ -4659,6 +6256,9 @@ function ProviderPanel({
       if (!mounted.current) return;
       setPermanentLocked(res?.locked === true);
       setExpiryWindowDays(res?.windowDays ?? null);
+        // ⚠️ 与 windowDays **成对**写入：漏这一行会让面板退化成三段（临期段消失），
+          //    且**不会有任何报错** —— 与当年漏传 `windowDays` 的症状同型。
+          setImminentWindowDays(res?.imminentDays ?? null);
       setLockNotice({
         tone: 'ok',
         text: next ? lockCopy.lockedNotice : lockCopy.unlockedNotice,
@@ -4712,6 +6312,15 @@ function ProviderPanel({
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         parts.push(`${res.errors.length} 个失败`);
       }
+      // 千问办公任务中心的 EXECUTION 任务必须到客户端对话完成，一键领取只覆盖
+      // REWARD_CLAIM；暂无可直接领取奖励时给出明确指引，而不是笼统显示「全部失败」。
+      const qwenworkNoClaimable = qwenworkDialog
+        && parts.length === 0
+        && (res.claimed.length === 0)
+        && (res.earned === 0 || res.total === 0);
+      if (qwenworkNoClaimable) {
+        parts.push('千问办公无每日签到；当前暂无可直接领取的奖励（需在客户端完成的任务请前往千问办公客户端）');
+      }
       setOnboardingNotice({
         tone: manual.length > 0 || (Array.isArray(res.errors) && res.errors.length > 0)
           ? 'warn' : 'ok',
@@ -4719,7 +6328,7 @@ function ProviderPanel({
         details: [
           `累计已领 ${res.earned} / ${res.total}`,
           ...res.claimed.map((item) => `${item.title} +${item.points}`),
-          ...manual.map((key) => `${key}：需在网页里完成（发一条消息）后才能领`),
+          ...manual.map((key) => `${key}：需前往千问办公客户端完成（对话/交互任务）后才能领`),
           ...(Array.isArray(res.errors) ? res.errors : []).map((item) => `失败：${item}`),
         ],
       });
@@ -4739,6 +6348,13 @@ function ProviderPanel({
   // 避免每次进入面板都发 cline.quota / cline.requestLog（那两发在非 Cline
   // 渠道会直接 bad-request）。
   const [showQuota, setShowQuota] = React.useState(false);
+  /**
+   * 「分档窗口」弹窗（2026-11-19）。
+   *
+   * ⚠️ 只在 `usesExpiryWindow` 的渠道渲染按钮（无分档概念的渠道设了也没用）。
+   * ⚠️ 关闭即卸载 ⇒ 每次打开重新读一次当前值（不缓存，与后端「每次现读」一致）。
+   */
+  const [showWindowModal, setShowWindowModal] = React.useState(false);
   /**
    * MiniMax 国际站绕地理分流用的 `X-Forwarded-For`（issue IKMEVG）。
    *
@@ -4975,11 +6591,23 @@ function ProviderPanel({
    *    收尾语义逐字节相同（关弹窗 / 刷新 / `existed` 提示 / 错误留在弹窗内），
    *    本仓库红线是「同一份语义不许有两套实现」。
    */
-  const submitModelscopeKey = async (rawKey) => {
+  /**
+   * 添加 ModelScope 账号。
+   *
+   * ★ `region`（issue #215）：一个 provider 双站 —— 弹窗里先选国内/国际，
+   * 站点随 Key 一起提交，服务端写进凭据（缺省国内，与存量账号一致）。
+   *
+   * @param rawKey - 粘贴的 `ms-…` 令牌
+   * @param region - `'cn'` / `'intl'`
+   */
+  const submitModelscopeKey = async (rawKey, region) => {
     const key = String(rawKey == null ? '' : rawKey).trim();
     // 空串 = 没填就点确认：静默关弹窗，不报错（与 opencode 同款，不制造无谓报错）。
     if (key === '') return;
-    await submitOpencodeEntry('modelscope.addAccount', { apiKey: key });
+    await submitOpencodeEntry(
+      'modelscope.addAccount',
+      region === 'intl' ? { apiKey: key, region: 'intl' } : { apiKey: key },
+    );
   };
 
   /**
@@ -5447,6 +7075,61 @@ function ProviderPanel({
       });
     }
   };
+  const submitTodayCookie = async (rawCookie, targetProvider, editAccountId) => {
+    const cookie = String(rawCookie == null ? '' : rawCookie).trim();
+    if (cookie === '') return;
+    setCreating(true);
+    try {
+      const res = editAccountId
+        ? await rpcCall(`${targetProvider}.setCookie`, { accountId: editAccountId, cookie })
+        : await rpcCall(`${targetProvider}.addAccount`, { cookie });
+      setTodayModal(null);
+      await loadAccounts();
+      await loadCredits(true);
+      setProbeNotice({
+        tone: 'ok',
+        text: editAccountId
+          ? '已更新 Today Cookie。'
+          : res && res.existed
+            ? '该 Today 账号已存在，已更新其 Cookie 凭据。'
+            : '已添加 Today 账号。',
+        details: [],
+      });
+    } catch (caught) {
+      const message = caught && caught.message ? caught.message : '未知错误';
+      setTodayModal((prev) => (prev ? { ...prev, error: message } : prev));
+    } finally {
+      setCreating(false);
+    }
+  };
+  const sendTodayOtp = async (email, targetProvider) => {
+    try {
+      await rpcCall(`${targetProvider}.sendOtp`, { email });
+    } catch (caught) {
+      const message = caught && caught.message ? caught.message : '发送验证码失败';
+      setTodayModal((prev) => (prev ? { ...prev, error: message } : prev));
+      throw caught;
+    }
+  };
+  const verifyTodayOtp = async (email, otp, targetProvider) => {
+    setCreating(true);
+    try {
+      const res = await rpcCall(`${targetProvider}.verifyOtp`, { email, otp });
+      setTodayModal(null);
+      await loadAccounts();
+      await loadCredits(true);
+      setProbeNotice({
+        tone: 'ok',
+        text: res && res.existed ? '该 Today 账号已存在，已刷新其会话 Cookie。' : '已通过邮箱验证码添加 Today 账号。',
+        details: [],
+      });
+    } catch (caught) {
+      const message = caught && caught.message ? caught.message : '邮箱验证码登录失败';
+      setTodayModal((prev) => (prev ? { ...prev, error: message } : prev));
+    } finally {
+      setCreating(false);
+    }
+  };
   const submitMagicrewLocalImport = async (provider, mode = 'local-browser') => {
     if (magicrewInFlightRef.current) return;
     magicrewInFlightRef.current = true;
@@ -5595,34 +7278,161 @@ function ProviderPanel({
       setCredentialModal({ provider, error: '' });
       return;
     }
-    // ⚠️ 豆包（Doubao，2026-11-03）：**扫码登录**——宿主起一个可见浏览器窗口，
-    //    用户用手机豆包 App 扫码；插件轮询 `sessionid` 落库后走 `login.poll`。
-    //    没有 OAuth 授权页、没有手机号密码 ⇒ 与 magicrew 的 `browser` 模式同型，
-    //    但只有一条路，直接发起（不再弹中间选择窗）。
+    /**
+     * ⚠️⚠️ **豆包（Doubao）只支持粘贴 Cookie 导入 —— 不发 RPC，只开弹窗**（2026-11-26）。
+     *
+     * 扫码登录（宿主取码 + 面板轮询）已**整条删除**：豆包 passport 在扫码之后
+     * 强制要求账号 SDK 现场算的 `sign` / `qs` / `a_bogus`（三者强绑定当次 query），
+     * 纯 HTTP 造不出来 ⇒ 恒 `error_code=2156 服务繁忙`，四种请求形态逐一实测全挂。
+     *
+     * ⇒ 把「授权」换成「用户在自己浏览器里登录一次，复制 Cookie 头贴进来」。
+     *    这条路不经过扫码换取环节，也不要求机器上有浏览器。
+     *
+     * ⚠️ 这一格**刻意不调 `account.create`**：真正的建号在 `importDoubaoCookie`
+     *    里发（`mode: 'cookie'`）。用户如果只是点了「+ 新建账号」看一眼就关掉，
+     *    池里不会多出一条永远登录不上的幽灵占位卡。
+     */
     if (provider === 'doubao') {
+      setDoubaoCookie({ importing: false, importError: '' });
+      return;
+    }
+    if (provider === 'today') {
+      setTodayModal({ provider: 'today', error: '' });
+      return;
+    }
+    if (provider === 'todayintl') {
+      setTodayModal({ provider: 'todayintl', error: '' });
+      return;
+    }
+    /**
+     * ⚠️ QuWork（2026-12-08）：新增账号 = 网页登录。
+     *
+     * 宿主 `account.create { mode: 'browser' }` 只开窗并登记占位条目，
+     * 立刻返回 `accountId`；等用户登完由既有的 `login.poll` 收口
+     * （与 magicrew / monkeycode / baizhi 完全同一条轮询）。
+     *
+     * ⚠️ 必须在通用 `account.create` 之前早退：通用载荷不带 `mode`，
+     * 宿主会落到「未识别 provider」分支（`unknown provider: qurwork`）。
+     */
+    if (provider === 'qurwork') {
       setCreating(true);
+      setError(null);
       try {
-        const created = await rpcCall('account.create', { provider: 'doubao', mode: 'browser' });
+        const created = await rpcCall('account.create', { provider: 'qurwork', mode: 'browser' });
         const accountId = created && created.accountId ? created.accountId : '';
         if (!accountId) {
-          setProbeNotice({ tone: 'err', text: '宿主未返回账号 id，请重试。', details: [] });
+          setProbeNotice({ tone: 'error', text: '宿主未返回账号 id，请重试', details: [] });
           return;
         }
         setProbeNotice({
           tone: 'ok',
-          text: '浏览器窗口已打开，请用手机豆包 App 扫码登录（完成后自动读取登录态）。',
+          text: 'QuWork 登录窗口已打开，请在窗口里完成手机号/微信登录（完成后会自动读取模型令牌，可能需要 1–2 分钟）。',
           details: [],
         });
-        startLoginPoll({ accountId, provider: 'doubao' });
+        startLoginPoll({ accountId, provider: 'qurwork' });
       } catch (caught) {
         setProbeNotice({
-          tone: 'err',
-          text: caught && caught.message ? caught.message : '豆包登录启动失败',
+          tone: 'error',
+          text: caught && caught.message ? caught.message : '打开 QuWork 登录窗口失败',
           details: [],
         });
       } finally {
-        // ⚠️ 闸门无条件释放（`creating` 在登录轮询期间就该恢复 —— 等待由 login.poll 承担）。
-        if (mounted.current) setCreating(false);
+        setCreating(false);
+      }
+      return;
+    }
+    /**
+     * ⚠️ DevEco Code（`deveco`，2026-12-12）：新增账号 = 华为账号网页登录。
+     *
+     * 与上面 QuWork 同构：宿主 `account.create { mode: 'browser' }` 先登记占位
+     * 条目、起好登录流程后**立刻**返回 `accountId`；用户在浏览器里登完由既有
+     * 的 `startLoginPoll`（`login.poll`）收口，本分支不再自写第二个轮询循环。
+     *
+     * ⚠️ 必须在通用 `account.create` 之前早退：通用载荷（`buildCreateAccountPayload`）
+     * 对 deveco 只产出 `{ provider }`、不带 `mode` ⇒ 宿主的 deveco 分支判据
+     * `provider === DEVECO.id && req.mode === 'browser'` 不成立，一路落到链尾的
+     * 「未识别 provider」分支，用户看到的就是 `unknown provider: deveco`。
+     * 这正是把 DevEco Code 接进宿主后漏掉的**客户端入口**（QuWork 当初同款）。
+     *
+     * ⚠️⚠️ **登录窗口由宿主打开，客户端这里不再 `window.open`**（2026-12-12 按代码
+     * 事实核对，不是照注释抄的结论）：
+     * - `src/deveco-oauth.ts` 的 `startDevecoLogin` 在本地回调 server `listen`
+     *   成功之后、`return { loginUrl, result, close }` 之前，只要
+     *   `options.openBrowser !== false` 就自己调 `openDevecoBrowser(loginUrl)`
+     *   （Windows 上是 `rundll32 url.dll,FileProtocolHandler` 开**系统默认
+     *   浏览器**；它还要过 `autoOpenBrowserEnabled()` 这道面板闸门）；
+     * - `src/deveco-auth.ts` 的 `DevecoAuth.createLoginFlow` 调 `loginFlowFactory`
+     *   时**不传 `openBrowser`**（只传 `product` / `fetcher` / `timeoutMs`）
+     *   ⇒ 默认就是自动开窗；
+     * - 宿主 `src/jet-hub-rpc.ts` 的 deveco 分支调的正是 `auths.deveco.startLogin(...)`。
+     * ⇒ 等 `account.create` 返回时窗口**已经开了**。客户端若再 `window.open` 一次，
+     *   用户会同时看到两个登录页（且第二个还可能被浏览器拦截）。所以这里与
+     *   marvis / qurwork / baizhi 同款：拿到 `accountId` 后**只轮询**。
+     *
+     * ⚠️ 宿主回的 `loginUrl`（带实际回调端口与一次性 nonce）**不打印、不外传**：
+     * 它含登录状态参数（同「凭据不进 console」口径，见下方通用路径的说明）。
+     *
+     * ★★ **面板关闭「自动打开浏览器」时必须把 `loginUrl` 交给用户**（2026-12-13
+     * 独立评审发现）：宿主遇到这道闸门时**不拉起登录窗口**（无痕窗与普通开窗都
+     * 不做）。此时 deveco 是唯一「有真实授权地址、却又只靠宿主开窗」的渠道
+     * （qurwork / marvis / baizhi 没有地址可给）⇒ 若这里把 `loginUrl` 丢掉，
+     * 用户在面板上**没有任何办法**完成登录，只能去翻宿主日志。
+     * ⇒ 复用通用的「手动登录链接」兜底（可点击链接 + 复制按钮，下方
+     *    `loginUrlForManual` 区块渲染）：与通用路径同一组 state、同一套收口
+     *    （`startLoginPoll` 在成功 / 失败 / 超时三个收口点都会清掉它）。
+     * ⚠️ 开关关闭时仍然**不 `window.open`**：它的含义就是「不要替我开窗」。
+     *
+     * ★★ **登录窗口默认是宿主拉起的无痕独立窗口**（与其余浏览器登录渠道同款）：
+     * 宿主返回 `incognitoOpened`，本分支按它分三种去向，见下方 `createAccount`
+     * 内的第一段注释。
+     */
+    if (provider === 'deveco') {
+      setCreating(true);
+      setError(null);
+      try {
+        const created = await rpcCall('account.create', { provider: 'deveco', mode: 'browser' });
+        const accountId = created && created.accountId ? created.accountId : '';
+        if (!accountId) {
+          setProbeNotice({ tone: 'error', text: '宿主未返回账号 id，请重试', details: [] });
+          return;
+        }
+        // 打开授权页的去向，按优先级**互斥**地分四种（判据与下方通用路径同一取向）：
+        // ① 面板关闭了「自动打开浏览器」⇒ **最高优先**：宿主没开任何窗口，把 `loginUrl`
+        //    交给用户手动打开。⚠️ 必须排在最前面：若先看 `incognitoOpened`，这道闸门
+        //    就会被后面的分支吞掉，用户在面板上再没有办法完成登录。
+        // ② 宿主已拉起**无痕独立窗口**（`incognitoOpened === true`）⇒ 这里**不再开窗**。
+        // ③ 宿主明确回报没拉起来（`incognitoOpened === false`：读不到默认浏览器 /
+        //    spawn 失败）⇒ 退回普通窗口（`window.open`）。
+        // ④ 老版本宿主不返回该字段（`undefined`）⇒ 它自己已开过系统浏览器，**不再开窗**。
+        //    ⚠️ 所以第 ③ 格必须用 `=== false` **精确匹配**，不能写成 `!== true`。
+        const manualUrl = created && typeof created.loginUrl === 'string' ? created.loginUrl : '';
+        const manualMode = !loginAutoOpenEnabled() && manualUrl.length > 0;
+        const fallbackWindowOpened = !manualMode && created.incognitoOpened === false && manualUrl.length > 0;
+        if (manualMode) {
+          setLoginUrlForManual(manualUrl);
+          setLoginManualMode(true);
+          setLoginLinkCopied(await copyToClipboard(manualUrl, { silent: true }));
+        } else if (fallbackWindowOpened) {
+          try { window.open(manualUrl, '_blank', 'width=980,height=760'); } catch { /* 开不了窗：下面的轮询会超时并给出提示 */ }
+        }
+        setProbeNotice({
+          tone: 'ok',
+          text: manualMode
+            ? '已关闭「自动打开浏览器」：DevEco Code 登录链接已复制到剪贴板，请粘贴到浏览器打开，并用华为账号完成登录。'
+            : fallbackWindowOpened
+              ? '未能打开独立登录窗口，已改用普通浏览器窗口。请用华为账号完成登录，完成后会自动创建账号。'
+              : '登录窗口已打开，请在浏览器里用华为账号完成登录，完成后会自动创建账号。',
+          details: [],
+        });
+        startLoginPoll({ accountId, provider: 'deveco' });
+      } catch (caught) {
+        setProbeNotice({
+          tone: 'error',
+          text: caught && caught.message ? caught.message : '打开 DevEco Code 登录窗口失败',
+          details: [],
+        });
+      } finally {
+        setCreating(false);
       }
       return;
     }
@@ -5640,9 +7450,13 @@ function ProviderPanel({
       //   （`buildCreateAccountPayload` 内部分支），
       //   其余 provider 的载荷与接入预选弹窗前**逐字节相同**。
       const res = await rpcCall('account.create',
-        // ⚠ 两个 provider 各占一个位置参数（astudio 第 4 位、autoclaw 第 5 位），
-        //    不可合并成一个 —— 载荷字段不同，合并会静默串台（见 new-account.js）。
-        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode));
+        // ⚠ 各 provider 的专属参数各占独立位置参数，不可合并 —— 载荷字段不同，合并会静默串台。
+        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode, qwenworkMode, qwenworkPat));
+      // 千问办公弹窗无论成败都已关闭，重置本次选择避免下次打开残留。
+      if (qwenworkDialog) {
+        setQwenworkMode('web');
+        setQwenworkPat('');
+      }
       accountId = res.accountId;
       loginUrl = res.loginUrl;
       console.log('[jet-hub] account.create ok, provider =', provider, ', accountId =', accountId);
@@ -5654,6 +7468,7 @@ function ProviderPanel({
       // 「后端声明复用则空 URL 是正常的」，比反过来假设「空串必是错误」更稳。
       if (res.reused) {
         setLoginUrlForManual(null);
+        setLoginManualMode(false);
         await loadAccounts();
         // 复用提示借用 probeNotice 区块渲染（本面板没有独立的 create 提示位）。
         setProbeNotice({ tone: 'ok', text: '已复用本机已有的账号凭据，未新建账号。', details: [] });
@@ -5724,7 +7539,40 @@ function ProviderPanel({
          * 「窗口不出来」比「多一个窗口」严重得多。
          */
         let skipClientOpen = false;
-        if (res.incognitoOpened === true) {
+        /**
+         * ★★ **「新建账号时自动打开浏览器授权页」关闭时（2026-11-23）**：
+         * 不弹无痕窗确认、不开登出页、不开授权页；改为把链接交给用户。
+         *
+         * - 链接优先用 `forcedLoginUrl`（MiniMax 的「保证需要登录」那条，与自动
+         *   开窗分支同一判据；拿不到就退回 `loginUrl`）；
+         * - **自动复制**到剪贴板（`copyToClipboard` 的 `silent` 选项：失败时不要
+         *   再弹通用复制面板，面板里那块链接区块本身就是兜底）；
+         * - `skipClientOpen = true` ⇒ 下面的原开窗分支整段跳过，但字面形态
+         *   **一个都不改**（`codearts-incognito-login` / `minimax-forced-login` /
+         *   `login-link-copy` 三条既有守卫都锚着它们）。
+         */
+        // ⚠️ 千问办公 web 模式由宿主后端直接打开系统浏览器（startQwenworkLoginFlow
+        //    默认调 openQwenworkBrowser）。前端这里绝不能再 window.open 一次（否则双开窗）；
+        //    改为展示「已打开浏览器 + 可点击重开授权页」兜底链接，并照常走下方轮询。
+        if (qwenworkDialog) {
+          setLoginUrlForManual(loginUrl);
+          setLoginManualMode(false);
+          setLoginLinkCopied(null);
+          skipClientOpen = true;
+          setProbeNotice({
+            tone: 'ok',
+            text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
+            details: [],
+          });
+        } else if (!loginAutoOpenEnabled()) {
+          const manualUrl = typeof res.forcedLoginUrl === 'string' && res.forcedLoginUrl.length > 0
+            ? res.forcedLoginUrl
+            : loginUrl;
+          setLoginUrlForManual(manualUrl);
+          setLoginManualMode(true);
+          setLoginLinkCopied(await copyToClipboard(manualUrl, { silent: true }));
+          skipClientOpen = true;
+        } else if (res.incognitoOpened === true) {
           console.log('[jet-hub] 宿主也以无痕窗口打开过授权页');
           const canConfirm = typeof window !== 'undefined' && typeof window.confirm === 'function';
           const confirmed = canConfirm
@@ -5961,7 +7809,15 @@ function ProviderPanel({
       manualSubmitInFlightRef.current = false;
     }
   };
-  const startLoginPoll = ({ accountId, provider, loginWindow = null }) => {
+  /**
+   * @param {object} args
+   * @param {string} args.accountId
+   * @param {string} args.provider
+   * @param {Window|null} [args.loginWindow] 外部登录窗口（终态时关掉它）
+   * @param {(() => void)|null} [args.onSettled] 终态回调（**成功 / 失败 / 超时三条
+   *   出口都会调**）。豆包扫码弹窗靠它收口；其余 provider 不传，行为逐字不变。
+   */
+  const startLoginPoll = ({ accountId, provider, loginWindow = null, onSettled = null }) => {
     // ⚠️ 超时**不用**另起的 `setTimeout`，而是记 deadline 在轮询里判：这样全场只有
     //   一个句柄（pollRef），卸载清理与超时都不会漏掉第二个定时器。
     const deadline = Date.now() + 300000;
@@ -5971,8 +7827,27 @@ function ProviderPanel({
     //   超时时一并展示。
     let lastPollError = null;
     let pollErrorCount = 0;
+    /**
+     * ⚠️ **单飞闸门**（2026-11-26 连接池事故）：下面 `setInterval` 每秒一次、老写法
+     * 没有 in-flight 判断 ⇒ 只要宿主某一次 poll 慢（或被 `await` 挂住），请求就会
+     * 叠加，几拍之后把浏览器同源连接池（~6 条）吃干净，随后换码 / 模型列表全部
+     * 排队到超时，界面表现为「换码中…永不结束 + 查询失败」。
+     * ⇒ 上一拍没回来就不再发新的一拍。
+     */
+    let pollInFlight = false;
     pollRef.current = setInterval(async () => {
       if (!mounted.current) { stopPoll(); return; }
+      /**
+       * ⚠️⚠️ **deadline 判据必须排在 `pollInFlight` 之前**（2026-12-08 对抗审计
+       * P1，真实缺陷）。原先顺序相反：只要某一拍 `login.poll` **永不 settle**
+       * （触发点：宿主侧 `new WebSocket` 的 open promise 无超时 ⇒
+       * `login.poll` 的 handler 永远挂着），`pollInFlight` 就恒为 true，
+       * 之后每一拍都在第一行 return ⇒ **5 分钟超时表永远轮不到**，
+       * spinner 永续、用户连一句「超时」都看不到。
+       * 先判 deadline 则不论在飞的那一拍是否回来，到点都能收口（`stopPoll()`
+       * 会清掉 interval；已在飞的请求回来时 `mounted` 仍为真，但它只会
+       * 在 `finally` 里把标志复位，不会再发新请求）。
+       */
       if (Date.now() > deadline) {
         // ⚠️ 超时**必须给用户一句话**（Gitee issue IKLI7J 期望 3）。
         //   原先这里只是关窗 + 停表：用户看到「转圈 5 分钟后悄悄恢复」，
@@ -5983,6 +7858,7 @@ function ProviderPanel({
         //   把原因写死会给排障者一个错误的第一个假设。
         if (loginWindow && !loginWindow.closed) loginWindow.close();
         setLoginUrlForManual(null);
+        setLoginManualMode(false);
         setManualCallback(null);
         setError('登录超时或未完成（已等待 5 分钟）：可能是授权未完成、授权被拒，'
           + '或账号条目已被删除。请重新点击「+ 新建账号」再试一次；'
@@ -5992,8 +7868,12 @@ function ProviderPanel({
             : ''));
         setPhase('error');
         stopPoll();
+        if (onSettled) onSettled();
         return;
       }
+      // ⚠️ 单飞闸门仍在（只是排在 deadline 之后）：上一拍没回来就不再叠新请求。
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
         const pollRes = await rpcCall('login.poll', { accountId, provider });
         if (!mounted.current) return;
@@ -6005,18 +7885,22 @@ function ProviderPanel({
         if (pollRes?.success === false) {
           if (loginWindow && !loginWindow.closed) loginWindow.close();
           setLoginUrlForManual(null);
+          setLoginManualMode(false);
           setManualCallback(null);
           setError(pollRes.error || '登录失败（宿主未给出原因），请重新点击「+ 新建账号」。');
           setPhase('error');
           stopPoll();
+          if (onSettled) onSettled();
           return;
         }
         if (!pollRes?.done) return;
         if (loginWindow && !loginWindow.closed) loginWindow.close();
         setLoginUrlForManual(null);
+        setLoginManualMode(false);
         setManualCallback(null);
         await loadAccounts();
         stopPoll();
+        if (onSettled) onSettled();
       } catch (caught) {
         // ⚠️ **继续轮询**（宿主可能只是瞬时不可用），但必须留下痕迹：
         //   原先这里是裸 `catch {}`，于是 `login.poll` 自身报错（`ok:false`，
@@ -6024,9 +7908,45 @@ function ProviderPanel({
         //   5 分钟后那句泛化的「登录超时」（独立审计攻击 5d）。
         pollErrorCount += 1;
         lastPollError = caught && caught.message ? caught.message : String(caught);
+      } finally {
+        pollInFlight = false;
       }
     }, 1000);
   };
+
+  /**
+   * 豆包：粘贴 cookie 导入账号（2026-11-26）。
+   *
+   * 为什么只有这条路：扫码在**扫完之后**被 passport 强制要求 SDK 现场算的
+   * `sign/qs/a_bogus`（绑定当次 query），纯 HTTP 造不出来 ⇒ 无浏览器环境永远
+   * 卡在 `2156 服务繁忙`。粘 cookie 不经过那一道，是同一份登录态的另一入口。
+   *
+   * ⚠️ 成功后**必须把弹窗整块收掉**（`setDoubaoCookie(null)`）：宿主侧已按
+   * `sessionid` 判重并落库，弹窗留着只会让用户以为还没完成。
+   * ⚠️ 失败**保留输入框内容**（只写 `importError`）：cookie 串很长，清空了
+   * 用户就得重新去 Network 复制一遍。
+   */
+  const importDoubaoCookie = async (cookieText) => {
+    const text = String(cookieText == null ? '' : cookieText).trim();
+    if (text === '') return;
+    setDoubaoCookie((prev) => (prev ? { ...prev, importing: true, importError: '' } : prev));
+    try {
+      await rpcCall('account.create', { provider: 'doubao', mode: 'cookie', cookie: text });
+      if (!mounted.current) return;
+      setDoubaoCookie(null);
+      await loadAccounts();
+      // ⚠️ 文案要与代码一致（2026-11-26 双审 P2 的反面例）：签到腿已经是纯 HTTP
+      //    （bdms SDK 随包内置、沙箱签名），所以这里可以如实承诺「全部走纯 HTTP」。
+      //    反过来，如果哪天签到腿退回浏览器，这句必须同步改回去 —— 用户看到
+      //    「签到没问题」却在无桌面环境里永久失败，比不写更糟。
+      setProbeNotice({ tone: 'ok', text: '已用 cookie 导入豆包账号；余额、对话与每日签到全部走纯 HTTP。', details: [] });
+    } catch (caught) {
+      if (!mounted.current) return;
+      const message = caught && caught.message ? caught.message : 'cookie 导入失败';
+      setDoubaoCookie((prev) => (prev ? { ...prev, importing: false, importError: message } : prev));
+    }
+  };
+
 
   const toggleAccount = async (accountId, enabled) => {
     try {
@@ -6585,7 +8505,22 @@ function ProviderPanel({
             'data-tone': 'warn',
             role: 'alert',
           },
-          React.createElement('div', null, '登录窗口被浏览器拦截，请手动打开下方链接完成登录：'),
+          React.createElement('div', null,
+            loginManualMode
+              // 手动模式（设置里关了「自动打开浏览器」）：文案说清「已复制」，
+              // 复制失败时明确让用户手动选中（复制按钮自己也有三态文案）。
+              ? (loginLinkCopied === false
+                ? '已关闭「自动打开浏览器」：自动复制被浏览器拦截，请手动选中下方链接复制。'
+                : '已关闭「自动打开浏览器」：授权链接已复制到剪贴板，请粘贴到浏览器打开并完成登录。')
+              // 非手动模式（弹窗被浏览器拦截）：保持原文案不变。
+              : '登录窗口被浏览器拦截，请手动打开下方链接完成登录：'),
+          loginManualMode && (provider === 'codearts' || provider === 'officeace')
+            // 这两家的授权页在华为云 SSO 域，普通窗口会**静默复用**已有会话
+            // （「新建账号还是同一个号」的老缺陷）。关闭自动开窗后宿主不再开
+            // 无痕窗 ⇒ 必须由用户自己在无痕窗口里打开。
+            ? React.createElement('div', null,
+              '⚠️ 该渠道建议在浏览器的无痕 / 隐私窗口中打开，否则可能复用上一个账号的登录态。')
+            : null,
           React.createElement('div', {
             className: 'dim-jh-loginLinkRow',
             'data-copy-state': loginLinkCopied === false ? 'failed' : 'idle',
@@ -6678,6 +8613,8 @@ function ProviderPanel({
               onClick: () => setShowQuota(true),
             }, '订阅额度')
           : null,
+        provider === 'modelscope' ? React.createElement(ModelscopeAutoCheckinToggle, { rpcCall }) : null,
+        provider === 'zcode' ? React.createElement(ZcodeAutoCheckinToggle, { rpcCall }) : null,
         supportsCredits
           ? React.createElement('button', {
               className: 'dim-jh-btn',
@@ -6764,17 +8701,72 @@ function ProviderPanel({
               : React.createElement('path', { d: 'M7 11V7a5 5 0 0 1 9.9-1' })),
             lockBusy ? '处理中…' : '永久积分')
           : null,
-        // 「负载均衡」开关：**只对 ZCode 面板渲染**（supportsSessionBalance）。
-        // 与页头开关同款 Switch 形态；挂在按钮行（面板页头最右），与
-        // 「一键领取积分 / 重测所有」同一排。
+        provider === 'qoder' || provider === 'qodercn'
+          ? React.createElement(QoderTrafficGuardToggle, { key: provider, provider, rpcCall })
+          : null,
+        // 主动请求间隔（GitHub issue #230）：所有渠道都可配置，默认关闭。
+        // 位置与 Qoder 的「单账号限流」相邻，但键按 providerId（换号绕不过）。
+        React.createElement(RequestIntervalSetting, { key: 'request-interval', provider, rpcCall }),
+        /**
+         * ★ **分档窗口按钮**（2026-11-19，用户指定位置：永久积分 与 模型 之间）。
+         *
+         * ⚠️ 只在 `usesExpiryWindow` 的渠道渲染：没有「按到期分桶」概念的渠道
+         *（如纯 token 余额、百分比配额）没有窗口可设，渲染一个点了没用的按钮
+         * 比不渲染更糟（本仓记过同型教训）。
+         */
+        supportsExpiryWindow
+          ? React.createElement('button', {
+              className: 'dim-jh-btn dim-jh-iconTextBtn',
+              title: `设置本渠道的积分分档窗口（距过期多少天算「临期」/「短期」）。`
+                + `默认取环境变量（现在 ${expiryWindowDays ?? 15} / ${imminentWindowDays ?? 5} 天），`
+                + `在这里设置后只对 ${providerLabel} 生效，且保存后立即生效。`,
+              'aria-label': '分档窗口',
+              onClick: () => setShowWindowModal(true),
+            },
+            React.createElement('svg', {
+              width: 14,
+              height: 14,
+              viewBox: '0 0 24 24',
+              fill: 'none',
+              stroke: 'currentColor',
+              strokeWidth: 2,
+              strokeLinecap: 'round',
+              strokeLinejoin: 'round',
+              'aria-hidden': 'true',
+              focusable: 'false',
+            },
+            // 滑块图标（三档调节的语义）
+            React.createElement('path', { d: 'M4 21v-7' }),
+            React.createElement('path', { d: 'M4 10V3' }),
+            React.createElement('path', { d: 'M12 21v-9' }),
+            React.createElement('path', { d: 'M12 8V3' }),
+            React.createElement('path', { d: 'M20 21v-5' }),
+            React.createElement('path', { d: 'M20 12V3' }),
+            React.createElement('path', { d: 'M1 14h6' }),
+            React.createElement('path', { d: 'M9 8h6' }),
+            React.createElement('path', { d: 'M17 16h6' })),
+            '分档窗口')
+          : null,
+        // 「负载均衡」开关：**只对支持会话分散的渠道渲染**（supportsSessionBalance：
+        // zcode / marvis）。与页头开关同款 Switch 形态；挂在按钮行（面板页头最右），
+        // 与「一键领取积分 / 重测所有」同一排。
         supportsSessionBalance
           ? React.createElement('label', {
               className: 'dim-jh-nativeSearch',
               title: (sessionBalanceFailed
                 ? '⚠️ 开关状态读取失败，当前显示的是默认值（开启）。点击即可重新提交一次。'
+                // ⚠️「无会话标识的请求」两家行为**不同**，不能共用一句（PR #190 双审计 P2）：
+                //    zcode 走 `getAvailableAccountForSession` ⇒ 无 sessionId 时
+                //    `shuffleAccounts(candidates)`（**随机分摊**）；
+                //    marvis 走 `orderAccountsForSession` ⇒ 无 sessionId 时原样池序
+                //    （**不分散**，本地 OpenAI 网关流量就是这种）。
+                //    原本文案对 marvis 是**假话**，会让用户以为网关流量已经被摊开。
                 : '负载均衡：多账号按会话分散（同一会话优先同一账号；账号今日请求数达阈值后会沉底，'
-                  + '正在跑的会话可能迁移一次以摊平负载；无会话标识的请求随机分摊）。'
-                  + '关闭后回到「手动顺序优先」的选号方式。'),
+                  + '正在跑的会话可能迁移一次以摊平负载；'
+                  + (provider === 'marvis'
+                    ? '无会话标识的请求（本地网关进来的）保持池序、不分散）'
+                    : '无会话标识的请求随机分摊）')
+                  + '。关闭后回到「手动顺序优先」的选号方式。'),
             },
             React.createElement('input', {
               type: 'checkbox',
@@ -6786,6 +8778,16 @@ function ProviderPanel({
             }),
             React.createElement('span', null, '负载均衡'))
           : null,
+        // 两个控件作为一个 flex 项，在窄窗口折行时也不会被拆到两行。
+        React.createElement('span', { className: 'dim-jh-channelModelActions' },
+          channelProxy ? React.createElement('button', {
+            type: 'button',
+            className: 'dim-jh-btn dim-jh-iconTextBtn dim-jh-channelProxyBtn',
+            'aria-label': `渠道代理：${channelProxySummary(channelProxy, networkState?.global)}`,
+            title: `渠道代理：${channelProxySummary(channelProxy, networkState?.global)}`,
+            'data-proxy-mode': channelProxyIndicator(channelProxy, networkState?.global),
+            onClick: () => setShowChannelProxy(true),
+          }, React.createElement('span', { className: 'dim-jh-proxyModeDot', 'aria-hidden': 'true' }), '渠道代理') : null,
         // ⚠️ **「模型列表」排在「+ 新建账号」左边，且已改成图标 + 文字**
         //    （用户 2026-10-26：「模型按钮移动到新建账号左边改为图标+模型」）。
         //    图标是「列表」语义（三横线 + 圆点），文字仍保留「模型」二字 ——
@@ -6819,6 +8821,7 @@ function ProviderPanel({
         React.createElement('path', { d: 'M4.5 12h.01' }),
         React.createElement('path', { d: 'M4.5 18h.01' })),
         '模型'),
+        ),
         // ⚠️ 渠道弹窗**只服务 ZCode**：非 zcode 直接发起登录，与「搬进弹窗」
         //   之前逐字等价。上游 15ccae5 把渠道选择搬进弹窗时丢了这层门控，
         //   于是全部 14 个 provider 点「+ 新建账号」都弹出一个「添加 ZCode 账号」。
@@ -6956,7 +8959,7 @@ function ProviderPanel({
           'div',
             {
               className: 'dim-jh-zcDialogMask',
-              onClick: () => setPendingLogin(undefined),
+              onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
             },
             React.createElement('div', {
               className: 'dim-jh-zcDialog',
@@ -6967,10 +8970,13 @@ function ProviderPanel({
                 //   各问各的东西：渠道 / 区域 / AStudio 登录方式 / AutoClaw 登录方式。
                 astudioDialog ? '添加 AStudio 账号'
                   : autoclawDialog ? '添加 AutoClaw 账号'
+                    : qwenworkDialog ? '添加千问办公账号'
                     : (accioDialog ? '添加 Accio 账号' : '添加 ZCode 账号')),
               React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                 astudioDialog
                   ? '支持导入本机桌面端已登录会话，或在浏览器中打开三合一登录页（支持手机短信/账号密码/微信扫码）。'
+                  : qwenworkDialog
+                    ? '网页授权会打开系统浏览器完成登录；也可导入本机千问办公桌面端已登录凭据，或粘贴个人令牌 PAT。'
                   : autoclawDialog
                     ? (autoclawZaiAvailable
                         ? '请选择登录方式：可直接读取本机已安装并登录的桌面端凭据，或使用 Z.ai 账号在浏览器中授权登录。'
@@ -6979,13 +8985,14 @@ function ProviderPanel({
                         ? 'Accio 的登录页按区域分域名，且区域由服务端按账号下发 —— 登录前'
                           + '无法自动判断。请选择该账号所属的区域，否则会打开打不开的登录页。'
                         : '选择登录渠道后才会打开对应的认证页面。两个渠道的授权页与凭据各自独立，')),
-              (accioDialog || astudioDialog || autoclawDialog)
+              (accioDialog || astudioDialog || autoclawDialog || qwenworkDialog)
                 ? null
                 : React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                     '可用 z.ai（国际）登录另一个账号。'),
               React.createElement('label', { className: 'dim-jh-zcProvider' },
                 astudioDialog ? '登录方式'
-                  : autoclawDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
+                  : autoclawDialog ? '登录方式'
+                  : qwenworkDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
                 // ⚠️⚠️ **原生 `<select>` 已整体删除**（2026-10-17 审计 P2 修复，
                 //    本次合并 astudio 侧时一并采纳 —— astudio 侧原本还留着第四个死 select）。
                 //   原先此处有**四个**各自带 `style:{display:'none'}` 的 `<select>`
@@ -7131,6 +9138,63 @@ function ProviderPanel({
                             )
                           );
                         })
+                  : (qwenworkDialog
+                      ? [
+                          { value: 'web', label: '🌐 网页授权登录 (web)', desc: '自动打开系统浏览器完成千问办公授权登录' },
+                          { value: 'local', label: '💻 导入本机千问办公桌面端登录态 (local)', desc: '读取本机已登录的千问办公桌面端凭据（auth-v2.dat）' },
+                          { value: 'pat', label: '🔑 个人令牌 PAT (pat)', desc: '粘贴千问办公个人访问令牌（PAT）兑换登录凭据' },
+                       ].map((opt) => {
+                         const active = qwenworkMode === opt.value;
+                         return React.createElement('div', {
+                           key: opt.value,
+                           onClick: () => setQwenworkMode(opt.value),
+                           style: {
+                             display: 'flex',
+                             alignItems: 'center',
+                             gap: '10px',
+                             padding: '10px 14px',
+                             borderRadius: '6px',
+                             border: active
+                               ? '1.5px solid var(--dsw-alias-primary, #0284c7)'
+                               : '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.25))',
+                             background: active
+                               ? 'var(--dsw-alias-primary-tint, rgba(2, 132, 199, 0.1))'
+                               : 'var(--dsw-alias-bg-layer-2, transparent)',
+                             cursor: 'pointer',
+                             transition: 'all 0.15s ease',
+                             userSelect: 'none',
+                           },
+                         },
+                           React.createElement('div', {
+                             style: {
+                               width: '14px',
+                               height: '14px',
+                               borderRadius: '50%',
+                               border: active
+                                 ? '4px solid var(--dsw-alias-primary, #0284c7)'
+                                 : '1.5px solid var(--dsw-alias-border-l2, #8b949e)',
+                               boxSizing: 'border-box',
+                               flexShrink: 0,
+                             },
+                           }),
+                           React.createElement('div', { style: { display: 'flex', flexDirection: 'column' } },
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '13px',
+                                 fontWeight: active ? 600 : 400,
+                                 color: 'var(--dsw-alias-label-primary, inherit)',
+                               },
+                             }, opt.label),
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '11px',
+                                 color: 'var(--dsw-alias-label-tertiary, #888)',
+                                 marginTop: '2px',
+                               },
+                             }, opt.desc)
+                           )
+                         );
+                       })
                   : (autoclawDialog
                       ? [
                           { value: 'local', label: '⚡ 一键导入本机桌面端凭据', desc: '需已在 AutoClaw 桌面端登录，自动秒级解密' },
@@ -7253,25 +9317,47 @@ function ProviderPanel({
                               }, opt.desc)
                             )
                           );
-                        }))))),
+                        })))))),
+              qwenworkDialog && qwenworkMode === 'pat'
+                ? React.createElement('div', { style: { margin: '0 0 12px' } },
+                    React.createElement('input', {
+                      type: 'password',
+                      value: qwenworkPat,
+                      placeholder: '粘贴千问办公个人令牌（PAT）',
+                      autoComplete: 'off',
+                      onChange: (e) => setQwenworkPat(e.target.value),
+                      style: {
+                        width: '100%',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--dsw-alias-border-l2, #d0d7de)',
+                        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+                        color: 'var(--dsw-alias-label-primary, inherit)',
+                        boxSizing: 'border-box',
+                      },
+                    }))
+                : null,
               React.createElement('div', { className: 'dim-jh-zcDialogActions' },
                 React.createElement('button', {
                   className: 'dim-jh-btn',
-                  onClick: () => setPendingLogin(undefined),
+                  onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
                 }, '取消'),
                 React.createElement('button', {
                   className: 'dim-jh-btn',
                   'data-kind': 'primary',
+                  disabled: qwenworkDialog && qwenworkMode === 'pat' && qwenworkPat.trim() === '',
                   onClick: () => {
                     setPendingLogin(undefined)
                     void createAccount()
                   },
-                // ⚠ 两家（astudio / autoclaw）都在「本机导入」档时改成导入语义文案，
-                //    其余档都是打开认证页。两个 provider 各判各的，不可合并。
+                // ⚠ 各 provider 在「本机导入」或「PAT」档时给出对应按钮文案。
                 },
-                (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
-                  ? '确定并导入本地账号'
-                  : '确定并打开认证页'))),
+                qwenworkDialog
+                  ? (qwenworkMode === 'local' ? '确定并导入本地账号'
+                    : qwenworkMode === 'pat' ? '确定并验证个人令牌' : '确定并打开认证页')
+                  : (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
+                    ? '确定并导入本地账号'
+                    : '确定并打开认证页'))),
         ))),
     // ⚠️ 上面三个右括号缺一不可（2026-10-26 修）：第一个关 zcDialogMask、
     //    第二个关 .dim-jh-headerActions、**第三个关 .dim-jh-panelHead**。
@@ -7341,6 +9427,7 @@ function ProviderPanel({
                 // 漏传会在渲染时抛 `ReferenceError: provider is not defined`
                 // 并让整个 Jet Hub 设置页崩成白屏（真实事故，2026-09-29）。
                 provider,
+                networkState,
                 busy: probeBusy !== null,
                 credits: credits[account.id],
                 creditsLoading: creditsLoading && credits[account.id] === undefined,
@@ -7356,6 +9443,7 @@ function ProviderPanel({
                 showPackageList: supportsCreditPackageList(provider),
                 // 「临时 / 长期」分桶的窗口天数（buddy 系 + TRAE + LobsterAI 才有值）。
                 windowDays: expiryWindowDays,
+                imminentDays: imminentWindowDays,
                 // 卡片级「重测 / 重置」：只对会返回限流错误的 provider 渲染。
                 showRateLimitActions: supportsRateLimit(provider),
                 onToggle: toggleAccount,
@@ -7387,16 +9475,15 @@ function ProviderPanel({
                       onOpenProxy: (id, current) => setProxyModal({ provider, accountId: id, current }),
                     }
                   : {}),
-                // ⚠️ **Qoder 也要「代理」按钮**（真实报障 2026-10-21）：它是唯一
-                // 有墙外端点却**没有**代理入口的渠道 —— 国际版
-                // `openapi.qoder.sh` 被 SNI 阻断（TCP 能连、TLS 握手被丢），
-                // 表现为「转十秒然后 fetch failed」，而中国版直连 160ms 就通。
-                // ⚠️ 两站**都要传**：中国版虽然通常直连就通，但同样需要
-                // 「配了代理却查不到自己的出口」时的可见性；弹窗内部按
-                // `provider` 分站给文案与探测目标。
-                ...(provider === 'qoder' || provider === 'qodercn'
+                // ⚠️ **Qoder（仅国际版）支持「代理」与「网页会话」；中国版 qodercn 保持直连，仅渲染「网页会话」**
+                ...(provider === 'qoder'
                   ? {
                       onOpenProxy: (id, current) => setProxyModal({ provider, accountId: id, current }),
+                      onOpenWebSession: (id, hasSession) => setWebSessionModal({ provider, accountId: id, hasSession }),
+                    }
+                  : {}),
+                ...(provider === 'qodercn'
+                  ? {
                       onOpenWebSession: (id, hasSession) => setWebSessionModal({ provider, accountId: id, hasSession }),
                     }
                   : {}),
@@ -7455,6 +9542,13 @@ function ProviderPanel({
                 // 与上面的「编辑 Key」是**两个方向**的凭据：这里只写
                 // `session_cookie`、绝不覆盖手填的 `sk-`。
                 ...provider === 'baizhi' ? { onReadSession: (id) => void startBaizhiSession(id) } : {},
+                ...(provider === 'today' || provider === 'todayintl') ? {
+                  onEditTodayCookie: (id) => setTodayModal({
+                    provider,
+                    accountId: id,
+                    error: '',
+                  })
+                } : {},
                 // 新手任务（仅 Loomy）：一次性 10000 分，每号只能领一次。
                 // 与「一键领取积分」（每日签到）是**不同**的操作，故独立按钮。
                 onClaimOnboarding: canClaimOnboarding
@@ -7491,8 +9585,58 @@ function ProviderPanel({
           onClose: () => setShowMinimaxXff(false),
         })
       : null,
-    // 出口代理弹窗（仅 opencode）：覆盖层，与上面两个弹窗各自独立 state，
-    // 同时打开也只是叠加，不会互相顶掉。
+    /**
+     * ★ **分档窗口弹窗**（2026-11-19）：覆盖层，独立 state。
+     *
+     * ⚠️ `accounts` 传**函数**而不是快照：弹窗要在每次输入变化时重算覆盖账号数
+     *（纯前端，零请求），而面板的账号列表可能在这期间刷新过 ——
+     * 传函数保证拿到的是**最新**读数，不会用到开弹窗那一刻的旧值。
+     */
+    showWindowModal
+      ? React.createElement(CreditWindowModal, {
+          provider,
+          providerLabel,
+          rpcCall,
+          /**
+           * ★★★ **逐包数据来自 `credits` 这个 state，不是 `accounts`**
+           *（真实缺陷，2026-11-20 用户报障「覆盖 0 个账号 / 预览全是 0」）。
+           *
+           * ## 我第一版写错的地方
+           *
+           * 传的是 `accounts`（= `providerRow.accounts`，**账号池列表**）——
+           * 它的每条是 `{ id, credentialRef, enabled, ... }`，**根本没有 `balance`**。
+           * 于是 `account.balance?.packages` 恒 `undefined` ⇒ `computeCoverage`
+           * 把每个账号都算成「无可用积分」⇒ **覆盖数恒 0、三档金额恒 0**，
+           * 且**不会有任何报错**（这正是注释里 warning 过的那种静默失效）。
+           *
+           * ## 正确来源
+           *
+           * `credits` state 的形状是 `{ [accountId]: { balance, error, extra } }`
+           *（由 `credits.balances` 的 `res.accounts` 逐条填充，见 loadCredits）。
+           * 逐包数据在 **`balance.packages`**。
+           *
+           * ⚠️ 传**函数**而不是快照：弹窗要在每次输入变化时重算（纯前端零请求），
+           *    面板的 `credits` 可能在这期间刷新过 ⇒ 每次调用都读**最新** state。
+           */
+          accounts: () => {
+            const rows = [];
+            for (const account of accounts) {
+              const entry = credits[account.id];
+              rows.push({ id: account.id, packages: entry?.balance?.packages });
+            }
+            return rows;
+          },
+          onClose: () => setShowWindowModal(false),
+        })
+      : null,
+    showChannelProxy && channelProxy ? React.createElement(ChannelProxyModal, {
+      channel: channelProxy,
+      global: networkState?.global,
+      rpcCall,
+      onSaved: onNetworkSaved,
+      onClose: () => setShowChannelProxy(false),
+    }) : null,
+    // 账号出口代理弹窗：与渠道代理、登录弹窗各自独立。
     //
     // ⚠️⚠️ **必须用 `React.createElement(组件, props)`，不能直接调用函数**
     // （真实事故 2026-10-02）：这两个弹窗内部有 `useState`，若在
@@ -7512,7 +9656,12 @@ function ProviderPanel({
           // ⚠️ 只有 Qoder 弹窗读这一项（它两站文案与探测目标不同）。
           // 其余组件解构时忽略多余的 props，故统一透传不影响它们。
           provider: proxyModal.provider,
-          onClose: () => setProxyModal(null),
+          rpcCall,
+          network: networkState,
+          onClose: (changed) => {
+            setProxyModal(null);
+            if (changed) void reloadAccountsQuietly();
+          },
         })
       : null,
     webSessionModal ? React.createElement(QoderWebSessionModal, {
@@ -7553,7 +9702,7 @@ function ProviderPanel({
           error: keyModal.error,
           busy: creating,
           inputRef: keyInputRef,
-          onSubmit: (value) => void submitModelscopeKey(value),
+          onSubmit: (value, region) => void submitModelscopeKey(value, region),
           onClose: () => setKeyModal(null),
         })
       : null,
@@ -7628,6 +9777,27 @@ function ProviderPanel({
     // 理由见 `credentialModal` 的声明处。
     // ⚠️ 同样必须 `React.createElement` 而非直接调用组件函数：直接调用会把
     // 组件的 hook 算进 ProviderPanel（该文件头记录过 hook #310 事故，整页白屏）。
+    // ⚠️ 豆包登录弹窗（本 fork，2026-11-26）：**独立 state**（`doubaoCookie`），
+    //    不复用 `credentialModal` —— 那条状态机是"选登录方式 / 粘贴凭据"的语法，
+    //    而豆包只有「贴 cookie 导入」一条路、没有可选项。
+    //    组件同样必须走 `React.createElement`（直接调用会把 hook 算进 ProviderPanel）。
+    doubaoCookie ? React.createElement(DoubaoCookieModal, {
+      importing: !!doubaoCookie.importing,
+      importError: doubaoCookie.importError || '',
+      onImportCookie: (text) => void importDoubaoCookie(text),
+      onClose: () => setDoubaoCookie(null),
+    }) : null,
+    todayModal ? React.createElement(TodayCookieModal, {
+      provider: todayModal.provider,
+      editing: Boolean(todayModal.accountId),
+      busy: creating,
+      error: todayModal.error || '',
+      onSubmitCookie: (text) => void submitTodayCookie(text, todayModal.provider, todayModal.accountId),
+      onSendOtp: (email) => sendTodayOtp(email, todayModal.provider),
+      onVerifyOtp: (email, otp) => void verifyTodayOtp(email, otp, todayModal.provider),
+      onClose: () => setTodayModal(null),
+      onDismissError: () => setTodayModal((prev) => (prev ? { ...prev, error: '' } : prev)),
+    }) : null,
     credentialModal && credentialModal.provider === 'baizhi' ? React.createElement(BaizhiLoginModal, {
       error: credentialModal.error || '',
       busy: creating,
@@ -8510,8 +10680,11 @@ function providerRowSummary(row) {
  *   与模型列表里「已关闭的模型」同一语义）+ `dim-jh-modelInfo` / `dim-jh-modelName`
  *   / `dim-jh-modelId`（这里放影响面摘要）+ `dim-jh-switch`；
  * - 排序：已打开在前、已关闭在后（`providerSwitchRows`，与左侧分组同一判据）；
- *   已打开组支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06），
- *   关闭组恒按声明顺序沉底（用户明确要求「这个逻辑不变」）；
+ *   两组都支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06）；
+ *   ⚠️ 2026-10-06 曾规定「关闭组恒按声明顺序沉底」，该口径已于 2026-10-26
+ *   （`47f2dfc7`）被「已关闭的供应商也应该支持调整顺序」覆盖 —— 弹窗两组都按
+ *   `order` 排，`order` 为空时才回落到声明顺序；
+ *   弹窗拖动只改变弹窗内的顺序。侧栏始终按显示名排列。
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条
@@ -8669,8 +10842,9 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
       React.createElement('button', {
         className: 'dim-jh-btn',
         'data-kind': 'primary',
+        disabled: busyIds.size > 0 || reordering,
         onClick: onClose,
-      }, '完成'))),
+      }, busyIds.size > 0 || reordering ? '保存中…' : '完成'))),
   view === 'models'
     // 模型列表屏有它自己的说明（在 ModelCenterPanel 里），这一条讲的是「关掉供应商」
     // 的语义 —— 放在模型屏会误导（用户会以为关模型等于关供应商）。
@@ -8678,7 +10852,7 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
     : React.createElement('p', { className: 'dim-jh-modalHint' },
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
-        + '拖动可自定义顺序（顺序只保存在本机）；已打开与已关闭各自排序，组间先后不变。'),
+        + '拖动可调整此弹窗内的顺序。侧栏始终按名称 A–Z 排列。'),
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -9809,6 +11983,9 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
  * `modelscope` 已进 `WIRED_EXPIRY_PROVIDERS` ⇒ 这里**必须**同改，否则只登了
  * 魔搭的用户会看到「请先在……登录账号」这句错话（他们其实已经登录了）。
  *
+ * ⚠️ **商汤小浣熊（raccoon）与 DevEco Code（deveco，2026-12-19）**：两家均无
+ * 逐包到期时间，按「有余额即长期」口径接入折算，已进后端 WIRED，故这里同改。
+ *
  * ⚠️ **AutoClaw**（智谱，2026-10-17 审计 P0 修复）：同样已进
  * `WIRED_EXPIRY_PROVIDERS` ⇒ 同改，理由同上。
  *
@@ -9858,6 +12035,8 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
 // ⚠️ 腾讯 Marvis（2026-11-09，本 fork 独有）：钱包端点有「跨账号的到期余额探测」
 //    语义（`marvisExpiry` 走共享 `fetchBalanceWithCache`）⇒ 必须与后端
 //    `WIRED_EXPIRY_PROVIDERS` 集合相等（有 spec 守着）。
+// ⚠️ AgnesCode 两站（2026-11-19）：`agnescodeExpiry` 同走共享 `fetchBalanceWithCache`
+//    ⇒ 同改。漏了它的症状：只登了 AgnesCode 的用户看到「请先在……登录账号」这句错话。
 const AGG_WIRED_CHANNEL_IDS = [
   'buddy', 'workbuddy', 'loomy', 'codearts', 'zcode', 'lobsterai', 'trae',
   'accio', 'officeace', 'modelscope', 'autoclaw', 'autoclawintl',
@@ -9865,6 +12044,11 @@ const AGG_WIRED_CHANNEL_IDS = [
   'astudio', 'minimax', 'minimaxintl',
   'magicrew', 'magicrewintl',
   'monkeycode', 'monkeycodeintl', 'baizhi', 'marvis',
+  'agnescode', 'agnescodeintl',
+  'today', 'todayintl',
+  'doubao',
+  'raccoon', 'deveco',
+  'qwenwork', 'qwenworkintl',
 ];
 
 /**
@@ -9884,6 +12068,23 @@ const AGG_WIRED_CHANNEL_IDS = [
 const AGG_EXPIRY_REPROBE_MS = 2 * 60 * 1000;
 
 /**
+ * 候选行末尾那枚**来源角标**的渲染出口（`null` = 不渲染）。
+ *
+ * ⚠️ 判据与文案在 `aggregate-alias-logic.js` 的 `aliasSourceBadgeOf`（纯函数、有单测）——
+ * **不要**在这里内联四档三元链：那四档的**顺序**有语义（`自定义` 必须排第一，
+ * 否则被搬走的补丁候选会显示成「内置补丁」，用户会以为自己写的映射没生效），
+ * 改成内联后那条顺序就没人看着了。
+ */
+function aggregateSourceBadgeOf(candidate) {
+  const badge = aliasSourceBadgeOf(candidate);
+  if (badge === null) return null;
+  return React.createElement('span', {
+    className: badge.className,
+    ...(badge.title === undefined ? {} : { title: badge.title }),
+  }, badge.label);
+}
+
+/**
  * 聚合 provider 的设置面板。
  *
  * ## ⚠️ 为什么是**独立组件**（不塞进 `ProviderPanel`）
@@ -9901,7 +12102,9 @@ const AGG_EXPIRY_REPROBE_MS = 2 * 60 * 1000;
  * ⚠️ 该端点**不做**余额探测（规格 §8.3）—— 否则打开面板就会对每个渠道打一次上游
  * 请求。实时余额仍由各渠道自己的面板负责。
  */
-function AggregatePanel({ rpcCall }) {
+function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvider }) {
+  const [aliasOpen, setAliasOpen] = React.useState(false);
+  const [aliasConfig, setAliasConfig] = React.useState(null);
   const [models, setModels] = React.useState(null);
   const [rejections, setRejections] = React.useState({});
   const [busy, setBusy] = React.useState(false);
@@ -9931,6 +12134,11 @@ function AggregatePanel({ rpcCall }) {
   const [rejectBusy, setRejectBusy] = React.useState(false);
   /** 按临期排序上次探测的时刻（工具行显示「N 分钟前」；null = 还没探过）。 */
   const [lastProbeAt, setLastProbeAt] = React.useState(null);
+  /** 聚合说明区「规则说明」折叠态（默认收起，减少顶部视觉占位）。 */
+  const [rulesOpen, setRulesOpen] = React.useState(false);
+  /** 聚合模型搜索词（按展示名或规范 ID 实时筛选）。 */
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const searchInputRef = React.useRef(null);
 
   /**
    * 拉取目录。
@@ -9976,6 +12184,7 @@ function AggregatePanel({ rpcCall }) {
       //    `backup.export` 用 `res.payload`）。
       const models = res?.models ?? [];
       setModels(models);
+      setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning, names: res.customNames ?? {} } : null);
       // ⚠️ 排序模式的**权威在宿主**（响应里的 `orderMode`）。缺字段（老宿主）⇒ 临期序。
       setOrderMode(res?.orderMode === 'manual' ? 'manual' : 'expiry');
       // ⚠️⚠️ **必须把宿主返回的 `rejected` 回填进本地拒绝表**（真实缺陷，
@@ -10232,6 +12441,29 @@ function AggregatePanel({ rpcCall }) {
   }, [orderBusy, rpcCall]);
 
   /** 拖动中的源键（跨 dragover 传递；只在组件内用，不进 state）。 */
+  const sortedModels = React.useMemo(() => sortModelsForPanel(models ?? []), [models]);
+  const [dropTarget, setDropTarget] = React.useState(null);
+  // 复制反馈（1500ms 复位 / 连点清旧 timer / 卸载清理 / 失败清状态 / 竞态）抽在
+  // `aggregate-panel-logic.js`，这里只做接线；复用 `copyToClipboard` 的三层降级
+  // （clipboard → legacyCopy → 全屏手动复制面板），**不传 silent** —— 要第三层。
+  const { copiedId, copy: copyModelId } = useCopyFeedback(React, { copy: copyToClipboard, setNotice });
+  const cards = React.useRef(new Map());
+  const locate = id => {
+    setSearchQuery('');
+    manager.filter(false);
+    setExpanded(prev => ({ ...prev, [id]: true }));
+    window.requestAnimationFrame?.(() => cards.current.get(id)?.scrollIntoView?.({ block: 'center' }));
+  };
+  const manager = useAliasManager({ models: sortedModels, config: aliasConfig, rpcCall, load, busy, setNotice, locate });
+  const editCandidate = (model, candidate, target) => manager.show({
+    kind: 'move', model, row: { ...candidate, model }, target,
+  });
+  const action = (text, onClick, props) => React.createElement('button', {
+    type: 'button', className: 'dim-jh-btn dim-jh-aliasLink', disabled: manager.disabled,
+    onClick: e => { e.stopPropagation(); onClick(); }, ...props,
+  }, text);
+  const rename = model => action('改名', () => manager.show({ kind: 'rename', model }));
+  const clearDrag = () => { dragKeyRef.current = null; setDropTarget(null); };
   const dragKeyRef = React.useRef(null);
 
   const renderCandidate = (model, candidate, options = {}) => {
@@ -10244,7 +12476,8 @@ function AggregatePanel({ rpcCall }) {
     const expiry = expiryOrder === null ? undefined : expiryOrder[candidate.provider];
     // ⚠️ 未参与的候选整行淡化（与升级前「已拒绝」的视觉一致），但**仍可点**（那是恢复路径）。
     const inactive = candidateStateOf(canonicalId, candidate, rejections) !== 'allowed';
-    const draggable = options.draggable === true;
+    const sortable = options.draggable === true;
+    const draggable = sortable || !manager.disabled;
     // 分格渲染用的字段（渠道 / 真实 id / 倍率 / 补丁）—— 由纯函数拆好，
     // 渲染层只消费，**不在这里再拼一遍字符串**（见 `candidateRowParts` 的注释）。
     const parts = candidateRowParts(candidate);
@@ -10253,36 +12486,43 @@ function AggregatePanel({ rpcCall }) {
         + (inactive ? ' dim-jh-aggCandidateRejected' : '')
         + (options.dragOver === true ? ' dim-jh-aggDragOver' : ''),
       key: `${candidate.provider}\u0000${candidate.realId}`,
-      // ⚠️ 只有**参与轮换**的候选可拖（见 `rotationRosterOf` 的说明）。
+      // 未参与轮换的候选可以跨组移动，但不能在当前组内排序。
       draggable: draggable,
       onDragStart: draggable
         ? (event) => {
-            dragKeyRef.current = candidateKeyOf(candidate);
+            dragKeyRef.current = {
+              sourceCanonicalId: canonicalId, provider: candidate.provider, realId: candidate.realId, sortable,
+            };
             // ⚠️⚠️ **必须 `setData`，否则拖拽根本不触发**（真实缺陷，用户验收实测：
             //    「拖动好像是不生效的」）。本仓库另两处拖动（账号卡片、渠道开关）
             //    都有这一行并各自注明「Firefox 不触发拖拽」—— 我第一版漏了它，
             //    于是只在「上下箭头」路径能改序，鼠标拖拽整个失效。
-            try { event.dataTransfer.setData('text/plain', candidateKeyOf(candidate)); } catch { /* 忽略 */ }
+            try { event.dataTransfer.setData('text/plain', JSON.stringify(dragKeyRef.current)); } catch { /* 忽略 */ }
             if (event?.dataTransfer !== undefined) event.dataTransfer.effectAllowed = 'move';
           }
         : undefined,
       // ⚠️ `onDragEnd` 必须清引用：拖到无效区域（或按 Esc 取消）时不会有 `drop`，
       //    残留的 `dragKeyRef` 会让**下一次** hover 到别的行时被当成「正在拖」而 preventDefault。
-      onDragEnd: draggable ? () => { dragKeyRef.current = null; } : undefined,
+      onDragEnd: draggable ? clearDrag : undefined,
       onDragOver: draggable
         ? (event) => {
-            if (dragKeyRef.current === null) return;
-            // ⚠️ 必须 preventDefault，否则浏览器不允许 drop（与仓库另两处拖动同因）。
+            if (!sortable || !dragKeyRef.current?.sortable || dragKeyRef.current.sourceCanonicalId !== canonicalId) return;
             event.preventDefault();
-            if (event?.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'move';
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
           }
         : undefined,
       onDrop: draggable
         ? (event) => {
+            const drag = dragKeyRef.current;
+            // ⚠️ **同组才算排序**：判据走纯函数 `dropNeedsPreview`（跨组 ⇒ 由**卡片**的
+            //    `onDrop` 打开预览确认，绝不在这里提交顺序）。原先这里内联的
+            //    `sourceCanonicalId !== canonicalId` 与卡片那处是同一判据的两份实现，
+            //    改一侧就会分叉（2026-12-19 双审 B2：内联判据在组件里**零覆盖**）。
+            if (!sortable || !drag?.sortable || dropNeedsPreview(drag.sourceCanonicalId, canonicalId)) return;
             event.preventDefault();
-            const from = dragKeyRef.current;
-            dragKeyRef.current = null;
-            if (from === null) return;
+            event.stopPropagation();
+            const from = candidateKeyOf(drag);
+            clearDrag();
             // ⚠️ 拖动结果先落**本地临时顺序**（立即重渲染），**紧接着就提交**。
             //
             // ⚠️⚠️ **必须在 `onDrop` 里直接提交**（真实缺陷，用户验收 2026-10-16：
@@ -10298,7 +12538,8 @@ function AggregatePanel({ rpcCall }) {
             // 「先预览、再点保存」的设计与全站交互不一致，**是本缺陷的根源**。
             // ⇒ 改为同一形态：松手即落盘（一次拖动只发**一个**请求 —— 每次
             //    `dragover` 都发才会打出几十个）。
-            const next = moveCandidateTo(orderOf(model), from, options.index);
+            // 初次拖动时持久化顺序可能为空或只有部分候选，使用用户眼前的完整参与列表。
+            const next = moveCandidateTo(pendingOrderFromRoster(options.roster), from, options.index);
             setPendingOrder((prev) => ({ ...prev, [canonicalId]: next }));
             // ⚠️ 提交用**拖后顺序对应的候选对象**（`commitOrder` 要参与候选的完整顺序）。
             const byKey = new Map((model.candidates ?? []).map((c) => [candidateKeyOf(c), c]));
@@ -10321,7 +12562,7 @@ function AggregatePanel({ rpcCall }) {
     draggable
       ? React.createElement('span', {
           className: 'dim-jh-aggDragHandle',
-          title: '按住拖动以调整这个模型的候选顺序',
+          title: sortable ? '拖动排序，或拖到其他模型以合并' : '拖到其他模型以合并',
           'aria-hidden': 'true',
         }, '⠿')
       : null,
@@ -10360,13 +12601,8 @@ function AggregatePanel({ rpcCall }) {
             ? '该渠道对这个模型不计倍率（免费）'
             : `该渠道对这个模型的计费倍率：x${parts.price}`,
         }, parts.price === 0 ? '免费' : `x${parts.price}`),
-    parts.patched
-      ? React.createElement('span', {
-          className: 'dim-jh-aggCandidatePatch',
-          title: '这条候选来自显式映射补丁（不是字面推导出来的）'
-            + '—— 规格 §7.1 要求对这种来源人工核查一次。',
-        }, '补丁')
-      : null),
+    // 来源角标（自定义 / 内置补丁 / 展示名 / 模型 ID）—— 判据见 aggregateSourceBadgeOf。
+    candidate.defaultKey ? null : aggregateSourceBadgeOf(candidate)),
     // ⚠️ 只有探测过才显示到期提示 —— 否则显示「到期未知」会让用户以为查过了。
     expiry === undefined
       ? null
@@ -10382,6 +12618,14 @@ function AggregatePanel({ rpcCall }) {
     // ⚠️ 上移 / 下移按钮**已删除**（用户明确要求：「我们不应该有上下箭头就是应该
     //    鼠标拖动」）。键盘可达性由开关与展开区承担；拖动走 HTML5 drag（已修
     //    `setData` 那一处，见 `onDragStart`）。
+    aliasConfig && (candidate.defaultKey
+      ? React.createElement(React.Fragment, null,
+          action(aggregateSourceBadgeOf(candidate), () => editCandidate(model, candidate), {
+            className: 'dim-jh-btn dim-jh-aliasPill',
+            title: '默认分组 ' + candidate.defaultKey + '，点击更改目标分组',
+          }),
+          action('恢复默认', () => manager.save({ ...candidate, model }, null)))
+      : action('移组 / 拆分', () => editCandidate(model, candidate))),
     React.createElement('button', {
       type: 'button',
       className: 'dim-jh-aggToggle' + (state.pressed ? '' : ' dim-jh-aggToggleOff'),
@@ -10394,10 +12638,16 @@ function AggregatePanel({ rpcCall }) {
   };
 
   const renderModel = (model) => {
-    const open = expanded[model.canonicalId] === true;
+    const id = model.canonicalId;
+    const empty = isEmptyGroup(model);
+    const open = expanded[id] ?? empty;
+    const badge = empty ? '空分组' : model.customGroup || model.hasCustomName ? '自定义'
+      : hasOverrides(model) ? '含映射' : '';
+    const crossDrag = () => !manager.disabled && dragKeyRef.current !== null
+      && dropNeedsPreview(dragKeyRef.current.sourceCanonicalId, id);
     // ⚠️ 排序模式决定用哪套判据：
     //    - `expiry`：**保持升级前的单列表**（全部候选、按临期或字母序），不动信息架构；
-    //    - `manual`：两段式（参与 / 未参与），只有参与段可拖动。
+    //    - `manual`：两段式（参与 / 未参与），只有参与段可在组内排序。
     const manual = orderMode === 'manual';
     const rankMap = manual
       ? new Map(orderOf(model).map((key, index) => [key, index]))
@@ -10447,24 +12697,63 @@ function AggregatePanel({ rpcCall }) {
     return React.createElement('div', {
       className: 'dim-jh-aggModel',
       'data-open': open ? 'true' : undefined,
-      key: model.canonicalId,
+      'data-id': id,
+      'data-drop': dropTarget === id ? 'true' : undefined,
+      ref: el => { if (el) cards.current.set(id, el); else cards.current.delete(id); },
+      key: id,
+      onDragOver: event => {
+        if (!crossDrag()) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        setDropTarget(id);
+      },
+      onDragLeave: event => {
+        if (!event.relatedTarget?.nodeType || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(prev => prev === id ? null : prev);
+      },
+      onDrop: event => {
+        if (!crossDrag()) return;
+        const drag = dragKeyRef.current;
+        // ⚠️⚠️ **跨组松手只能「开预览」，不得直接提交**（2026-12-19 双审 B2）。
+        //    判据在纯函数 `dropNeedsPreview` 里（有单测），这里只做分流：
+        //    - 跨组 ⇒ `editCandidate` 打开「调整模型分组」预览，**等用户点确认**；
+        //    - 同组 ⇒ 候选行的 `onDrop` 松手即提交顺序（用户验收过的行为，别改回去）。
+        //    对抗实测的原形态：把这一行改成**直接提交**，全部用例仍然绿 —— 因为它只删了
+        //    组件里一行。故另有源码断言锁「跨组只能开预览、同组才提交顺序」
+        //    （见 `tests/unit/aggregate-aliases-panel.spec.ts` 的「跨组拖拽」段）。
+        if (!dropNeedsPreview(drag.sourceCanonicalId, id)) return;
+        event.preventDefault();
+        const source = manager.sources.get(candidateKeyOf(drag));
+        // ⚠️ 来源可能已经不在当前目录（拖动期间宿主刷新过）⇒ 静默丢弃：
+        //    弹一个没有来源的预览框只会让用户点出一个必失败的操作。
+        if (source?.model.canonicalId === drag.sourceCanonicalId) editCandidate(source.model, source, id);
+        clearDrag();
+      },
     },
+      React.createElement('div', { className: 'dim-jh-aggModelHead' },
       React.createElement('button', {
-        type: 'button',
-        className: 'dim-jh-aggModelHead',
-        'aria-expanded': String(open),
-        onClick: () => setExpanded((prev) => ({ ...prev, [model.canonicalId]: !open })),
+        type: 'button', className: 'dim-jh-aggModelToggle', 'aria-expanded': String(open),
+        title: 'aggregate/' + id,
+        onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
       },
       React.createElement('span', { className: 'dim-jh-aggModelName' },
-        model.name || model.canonicalId),
-      // ⚠️⚠️ **不再渲染「N 个渠道 · 按渠道名/按临期/按手工」这段 meta**
-      //（用户 2026-10-16 验收要求：「图1红框中的内容可以不用显示」）。
-      //   当前处于哪种排序模式由**顶部 toggle 的高亮段**表达（那是权威且唯一），
-      //   模型头再挂一遍是冗余；「N 个渠道」用户展开就看得见。
-      //   ⚠️ 候选**数量**信息并未丢失：展开后「未参与轮换（K）」那一段仍带计数，
-      //   而参与数量 = 展开后的可拖行数。
-      blockerNode,
-      React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true' },
+        model.name || id, model.name && model.name !== id && React.createElement('small', null, ' · ' + id)),
+      badge && React.createElement('span', {
+        className: 'dim-jh-aliasPill', title: empty
+          ? '尚未添加渠道候选，暂不对外暴露；拖入或添加候选后自动生效' : 'aggregate/' + id,
+      }, badge),
+      !empty && blockerNode),
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-btn dim-jh-aliasLink',
+        title: '复制 aggregate/' + id,
+        'aria-label': (copiedId === id ? '已复制 ' : '复制 ') + 'aggregate/' + id,
+        'aria-live': 'polite',
+        onClick: (e) => { e.stopPropagation(); void copyModelId(id); },
+      }, copiedId === id ? '已复制' : '复制 ID'),
+      aliasConfig && rename(model),
+      React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true',
+        onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
+      },
         React.createElement('svg', {
           width: 12,
           height: 12,
@@ -10478,10 +12767,17 @@ function AggregatePanel({ rpcCall }) {
         // 右侧箭头，展开时由 CSS 转 90° 朝下 —— 比换两个字符顺滑，
         // 且旋转有过渡动画（字符版本没有中间态，看起来是「跳」的）。
         React.createElement('path', { d: 'M9 6l6 6-6 6' })))),
+      dropTarget === id && React.createElement('div', { className: 'dim-jh-aliasDrop' }, '合并到「' + model.name + '」'),
       open
         ? React.createElement('div', { className: 'dim-jh-aggCandidates' },
+            aliasConfig && React.createElement('div', { className: empty ? 'dim-jh-aliasDrop' : 'dim-jh-aliasActions' },
+              empty && React.createElement('div', null, '将下方任意模型中的渠道候选拖拽到此处，或点击「+ 添加候选」；添加至少 1 个可用候选后自动对外提供服务。'),
+              action('+ 添加候选', () => manager.show({ kind: 'add', model })),
+              empty ? rename(model) : action('整组合并到…', () => manager.show({ kind: 'merge', model })),
+              model.customGroup && action(empty ? '删除空分组' : '解散 / 恢复默认', () => manager.remove(model))),
             candidates.map((candidate, index) => renderCandidate(model, candidate, {
               draggable: manual,
+              roster: participating,
               index: index,
               last: index === candidates.length - 1,
             })),
@@ -10508,60 +12804,180 @@ function AggregatePanel({ rpcCall }) {
   //    互相覆盖，样式归属分叉）。
   // ⚠️ 模型列表的排序：用户 2026-10-07 要求**去掉厂商分组标题**（「8 个聚合模型下面
   //    不需要再显示渠道了，因为渠道在每个模型的展开展示参与轮换的子列表中显示了」）
-  //    ⇒ 模型平铺，全局按候选渠道数降序。厂商信息仍可在展开后的子列表里逐条看到。
-  const sortedModels = sortModelsForPanel(models ?? []);
+  //    ⇒ 模型平铺，空组置顶，其余按名称自然升序。厂商信息仍可在展开后的子列表里逐条看到。
+  const filteredModels = filterModelsForPanel(sortedModels, searchQuery)
+    .filter(model => !manager.onlyCustom || hasOverrides(model));
+  const hasSearchQuery = searchQuery.trim().length > 0;
   // 探测时间的人话（工具行显示「N 分钟前」，让用户知道看到的是多旧的数据）。
   const probedAgoText = lastProbeAt === null ? '' : (() => {
     const minutes = Math.floor((Date.now() - lastProbeAt) / 60_000);
     return minutes < 1 ? '刚刚' : `${minutes} 分钟前`;
   })();
+  /**
+   * 聚合的「启用 / 关闭」开关状态 —— 与普通供应商**逐字同一判据**。
+   *
+   * ⚠️ 2026-11-20 用户要求：常驻侧边栏的 Jet Hub 里，聚合面板上要有一个像普通
+   *    供应商那样的开关，不必绕去「设置 → 打开供应商开关」弹窗。
+   *
+   * ⚠️ 判据走 `providerSwitchState()`（与 `ProviderPanel` / `ProviderSwitchPanel`
+   *    同一份）：关闭 = 通过 `provider.setEnabled` 把聚合目录里的**每一个虚拟模型**
+   *    写进黑名单 + 写「关闭意图」；`aggregate-adapter.ts` 的 `listModels` 判
+   *    `providerClosedFor('aggregate')` ⇒ 关闭即时生效（列表直接返回空）。
+   * ⚠️ **不做乐观更新**：`aria-checked` 完全由页面级 `providerStatuses` 决定。
+   */
+  const switchState = providerSwitchState(providerStatuses?.['aggregate']);
+  const switchBusy = providerBusy?.has?.('aggregate') === true;
   return React.createElement('div', {
     className: 'dim-jh-aggPanel',
   },
   // ── 说明区 ──
   React.createElement('section', { className: 'dim-jh-aggIntro' },
-    React.createElement('h2', { className: 'dim-jh-aggTitle' }, '聚合'),
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '把同一个模型在各渠道的条目聚合成一个名字，请求时按「积分最快作废」自动选渠道。'),
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '三层开关互不影响：关渠道（各渠道自己的面板）、关模型（模型选择器）、'
-      + '以及本页子列表里逐条控制某个候选是否参与轮换（只影响这一个模型）。'),
-    React.createElement('p', { className: 'dim-jh-aggIntroWarn' },
-      '本 provider 无需登录、没有账号池；积分与限流由各渠道自己管理。'),
-    // ⚠️ 文案必须**说真话**（2026-10-15 改写）：未接入折算的渠道现在**也出现在目录里**
-    //    且可逐条手工打开，故不能再写「不参与轮换（仍可直连使用）」那句 ——
-    //    它会让用户以为这里做什么都没用。
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '没有临期积分折算的渠道**默认不参与轮换**（它们现在也出现在目录里，'
-      + '展开模型后可以逐条手工打开）。'),
-    // ⚠️ 这一句是**必须**的：手工打开的未接入候选与「无临期积分」的已接入候选
-    //    都是 `NEVER` ⇒ 它们排在能算出临期的候选**之后**。用户看到「我明明手工打开了
-    //    却排在最后」时，若面板从没说过这件事，就会以为是缺陷。
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '「按手工排序」模式下可以拖动候选调整顺序。手工打开的「无临期积分」候选'
-      + '排在所有能算出临期的候选之后（两者没有可比较的到期时间），'
-      + '这种混合顺序是正常的、不是缺陷。')),
+    // 标题行：左边「聚合」标题，右边「启用/关闭」开关（与普通供应商页头同款控件）。
+    React.createElement('div', {
+      className: 'dim-jh-aggTitleRow',
+      style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' },
+    },
+      React.createElement('h2', { className: 'dim-jh-aggTitle', style: { margin: 0 } }, '聚合'),
+      React.createElement('button', {
+        className: 'dim-jh-providerSwitch',
+        type: 'button',
+        role: 'switch',
+        'aria-checked': switchState.checked ? 'true' : 'false',
+        'aria-label': `聚合 (跨渠道)：${switchState.checked ? '已启用' : '已关闭'}`,
+        // 与普通供应商同款：不用 disabled（否则 Chromium 不显示原生 tooltip），
+        // 改用 aria-disabled + 点击早退，保住「为什么点不动」的可读原因。
+        'aria-disabled': switchState.disabled === true || switchBusy ? 'true' : 'false',
+        title: switchBusy
+          ? '正在提交「聚合」的开关变更…'
+          : switchState.reason
+            ?? `点击${switchState.checked ? '关闭' : '打开'}「聚合」`
+            + '（关闭 = 把聚合目录里的全部虚拟模型从模型选择器里移除；再打开即恢复，'
+            + '不影响各渠道自身的账号与黑名单）',
+        onClick: () => {
+          if (switchState.disabled === true || switchBusy) return;
+          void onToggleProvider?.('aggregate', !switchState.checked);
+        },
+      },
+      React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
+    React.createElement('p', { className: 'dim-jh-aggSummary' },
+      '同名模型跨渠道自动聚合，请求时优先消耗最快到期的积分，失败自动切换下一个候选。'),
+    React.createElement('div', { className: 'dim-jh-aggIntroMeta' },
+      React.createElement('div', { className: 'dim-jh-aggChips' },
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('circle', {
+            cx: 8,
+            cy: 5.5,
+            r: 2.5,
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          }),
+          React.createElement('path', {
+            d: 'M3.2 13c.7-2 2.5-3 4.8-3s4.1 1 4.8 3',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+          })),
+          '无需登录 · 复用各渠道账号积分'),
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('path', {
+            d: 'M2.5 5h11M2.5 11h11',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+          }),
+          React.createElement('circle', {
+            cx: 6,
+            cy: 5,
+            r: 1.7,
+            fill: 'var(--dsw-alias-bg-layer-1, #fff)',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          }),
+          React.createElement('circle', {
+            cx: 10.5,
+            cy: 11,
+            r: 1.7,
+            fill: 'var(--dsw-alias-bg-layer-1, #fff)',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          })),
+          '三层独立开关 · 渠道 / 模型 / 候选互不干扰'),
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('path', {
+            d: 'M5 3.5v9M5 3.5L3 5.5M5 3.5l2 2M11 12.5v-9M11 12.5l-2-2M11 12.5l2-2',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+          })),
+          '手工模式可拖拽排序')),
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-aggRulesBtn',
+        'aria-expanded': String(rulesOpen),
+        onClick: () => setRulesOpen((prev) => !prev),
+      },
+      React.createElement('span', null, '规则说明'),
+      React.createElement('svg', {
+        className: 'dim-jh-aggRulesChevron',
+        'data-open': rulesOpen ? 'true' : undefined,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': 'true',
+      },
+      React.createElement('path', {
+        d: 'M4.5 6.2L8 9.7l3.5-3.5',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      })))),
+    rulesOpen
+      ? React.createElement('div', {
+          className: 'dim-jh-aggRulesBox',
+          role: 'region',
+          'aria-label': '聚合轮换规则说明',
+        },
+        React.createElement('ul', { className: 'dim-jh-aggRulesList' },
+          React.createElement('li', null,
+            React.createElement('strong', null, '三层开关互不影响'),
+            '：关闭单个渠道（各渠道自己的面板）、关闭模型（模型选择器），以及在本页展开模型后逐条控制某个候选是否参与轮换，三者独立生效。'),
+          // ⚠️ 文案必须**说真话**（2026-10-15 改写）：未接入折算的渠道现在**也出现在目录里**
+          //    且可逐条手工打开，故不能再写「不参与轮换（仍可直连使用）」那句 ——
+          //    它会让用户以为这里做什么都没用。
+          React.createElement('li', null,
+            React.createElement('strong', null, '无临期折算渠道'),
+            '：没有临期积分折算的渠道',
+            React.createElement('strong', null, '默认不参与轮换'),
+            '（它们也会出现在目录里，展开模型后可逐条手工打开）。'),
+          // ⚠️ 这一句是**必须**的：手工打开的未接入候选与「无临期积分」的已接入候选
+          //    都是 `NEVER` ⇒ 它们排在能算出临期的候选**之后**。用户看到「我明明手工打开了
+          //    却排在最后」时，若面板从没说过这件事，就会以为是缺陷。
+          React.createElement('li', null,
+            React.createElement('strong', null, '混合排序规则'),
+            '：「按手工排序」模式下可以拖动候选调整顺序；手工打开的「无临期积分」候选排在所有能算出临期的候选之后（两者没有可比较的到期时间），这种混合顺序是正常的、不是缺陷。')))
+      : null),
   // ── 工具行 ──
-  // ⚠️⚠️ **顺序：按钮在前、计数在后**（用户 2026-10-16 第三次验收：
-  //    「43 个聚合模型应该显示在按钮下面」）。
-  //    原先计数在最前 ⇒ 它占掉第一行的一个位置。⇒ 现在按钮先排，计数放**最后**
-  //    并由 CSS 的 flex-basis: 100% 强制换行 ⇒ 恒定显示在按钮**下面**。
+  // ⚠️⚠️ **顺序：按钮在前、计数在后**（遵循 tests/unit/aggregate-panel-logic.spec.ts 的位置守卫）。
   React.createElement('div', { className: 'dim-jh-aggToolbar' },
-    // ⚠️⚠️ 排序模式改成**单个切换按钮**（用户 2026-10-16 验收要求：
-    //    「图2的排序按手工还是按临期应该是一个按钮的点击切换（就像解锁永久积分和
-    //     锁定永久积分一样）」）。
-    //    形态照 `permanentLockCopy` 那个按钮：按钮文字说**当前状态**，点击切到另一种，
-    //    变化与代价放 `title`；激活态（按手工）用 `data-kind='primary'` 区分。
-    //    ⚠️ 原来的两段式 `dim-jh-aggSegmented` 已删除 —— 两段在窄面板下各占一列，
-    //    会把工具行挤成竖排（同一个验收截图里的现象）。
-    // ⚠️⚠️ **必须用 `.dim-jh-btn`**（用户 2026-10-16 第二次验收：
-    //    「拒绝非临期和切换排序为什么还是没有按按钮样式（图2）显示」）。
-    //    根因：我原先给聚合工具栏用的是自造的 `.dim-jh-aggRefresh`（圆角 6px、**无背景色**、
-    //    `primary` 只是描边变蓝），而全站按钮的标准类 `.dim-jh-btn` 是
-    //    圆角 8px + 有底色 + hover 变蓝 + `primary` = **实心蓝底白字**（图2 那个
-    //    「解锁永久积分」正是它）⇒ 两套样式看起来不像同一个 UI。
-    //    ⇒ 排序切换与「拒绝非临期」「刷新」全部改用 `.dim-jh-btn`，
-    //      激活态沿用 `data-kind='primary'`（与「锁定永久积分」**逐字同一形态**）。
     React.createElement('button', {
       type: 'button',
       className: 'dim-jh-btn',
@@ -10599,10 +13015,88 @@ function AggregatePanel({ rpcCall }) {
       title: '重新读取各渠道的模型目录（绕过 60 秒缓存）',
       onClick: () => { void load(true); },
     }, busy ? '刷新中…' : '刷新'),
-    // ⚠️ 计数**放最后**（见工具行开头的注释）：CSS 的 flex-basis: 100% 让它
-    //    恒定换行到按钮**下一行**（用户要求「应该显示在按钮下面」）。
+    aliasConfig && React.createElement('button', {
+      type: 'button', className: 'dim-jh-btn', disabled: manager.disabled,
+      onClick: () => manager.show({ kind: 'create' }),
+    }, '+ 新建聚合模型'),
+    aliasConfig && React.createElement('button', {
+      type: 'button', className: 'dim-jh-btn', 'aria-expanded': aliasOpen,
+      onClick: () => { setAliasOpen(open => !open); manager.filter(false); },
+    }, '模型映射 (' + manager.count + ')' + (aliasConfig.warning ? ' ⚠' : '')),
     React.createElement('span', { className: 'dim-jh-aggCount' },
-      models === null ? '读取中…' : `${models.length} 个聚合模型`)),
+      models === null ? '读取中…' : `${models.length} 个聚合模型`),
+    React.createElement('label', {
+      className: 'dim-jh-aggSearch',
+      title: '按名称或 ID 搜索聚合模型',
+    },
+    React.createElement('svg', {
+      className: 'dim-jh-aggSearchIcon',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      'aria-hidden': 'true',
+    },
+    React.createElement('circle', {
+      cx: 7.2,
+      cy: 7.2,
+      r: 4.6,
+      stroke: 'currentColor',
+      strokeWidth: 1.4,
+    }),
+    React.createElement('path', {
+      d: 'M10.6 10.6L13.5 13.5',
+      stroke: 'currentColor',
+      strokeWidth: 1.4,
+      strokeLinecap: 'round',
+    })),
+    React.createElement('input', {
+      ref: searchInputRef,
+      type: 'text',
+      role: 'searchbox',
+      className: 'dim-jh-aggSearchInput',
+      value: searchQuery,
+      placeholder: '搜索聚合模型…',
+      'aria-label': '搜索聚合模型',
+      autoComplete: 'off',
+      spellCheck: false,
+      onChange: (event) => setSearchQuery(event.target.value),
+      onKeyDown: (event) => {
+        if (event.key === 'Escape' && searchQuery.length > 0) {
+          event.preventDefault();
+          setSearchQuery('');
+        }
+      },
+    }),
+    hasSearchQuery
+      ? React.createElement('span', {
+          className: 'dim-jh-aggSearchCount',
+          'aria-label': `匹配 ${filteredModels.length} / ${sortedModels.length} 个聚合模型`,
+          'aria-live': 'polite',
+        }, `${filteredModels.length} / ${sortedModels.length}`)
+      : null,
+    searchQuery.length > 0
+      ? React.createElement('button', {
+          type: 'button',
+          className: 'dim-jh-aggSearchClear',
+          'aria-label': '清空搜索',
+          onClick: () => {
+            setSearchQuery('');
+            searchInputRef.current?.focus();
+          },
+        },
+        React.createElement('svg', { viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+          React.createElement('path', {
+            d: 'M4.5 4.5l7 7M11.5 4.5l-7 7',
+            stroke: 'currentColor',
+            strokeWidth: 1.5,
+            strokeLinecap: 'round',
+          })))
+      : null)),
+  aliasOpen && aliasConfig && React.createElement(AggregateAliases, { manager }),
+  manager.dialog && React.createElement(AliasDialog, {
+    key: manager.dialog.kind, manager, providerLabel, ProviderLogo,
+  }),
+  manager.onlyCustom && filteredModels.length === 0 && !hasSearchQuery
+    && React.createElement('div', { className: 'dim-jh-aggSearchEmpty' }, '没有匹配的自定义分组'),
   notice !== null
     ? React.createElement('div', { className: 'dim-jh-aggNotice' }, notice)
     : null,
@@ -10619,14 +13113,26 @@ function AggregatePanel({ rpcCall }) {
         + '（' + AGG_WIRED_CHANNEL_IDS.map(id => providerLabel(id)).join(' / ') + '）登录账号；'
         + '或者登录其它渠道后，在本页展开模型、把候选逐条手工打开。')
     : null,
-  // ── 模型列表（**平铺**，全局按候选渠道数降序；不再有厂商分组标题）──
-  sortedModels.map((model) => renderModel(model)),
+  models !== null && models.length > 0 && hasSearchQuery && filteredModels.length === 0
+    ? React.createElement('div', { className: 'dim-jh-aggSearchEmpty', role: 'status' },
+        React.createElement('span', null, '没有匹配的聚合模型'),
+        React.createElement('button', {
+          type: 'button',
+          className: 'dim-jh-btn',
+          onClick: () => {
+            setSearchQuery('');
+            searchInputRef.current?.focus();
+          },
+        }, '清空搜索'))
+    : null,
+  // ── 模型列表（**平铺**，空组置顶，其余按名称自然升序；不再有厂商分组标题）──
+  filteredModels.map((model) => renderModel(model)),
   // ── 页脚说明 ──
   React.createElement('footer', { className: 'dim-jh-aggFooter' },
     React.createElement('p', null,
       '为什么没有签到 / 重置 / 新建账号按钮：本 provider 不持有账号与积分。'),
     React.createElement('p', null,
-      '候选如何得出：字面推导（id / name 双通道）+ 显式映射补丁。'),
+      '候选按模型 ID 或展示名归组，内置补丁可修正归属，自定义映射优先。'),
     React.createElement('p', null,
       '如何核查：展开任一模型，逐条看渠道与真实 modelId；不同意就关掉那一行。')));
 }
@@ -10687,6 +13193,12 @@ export const __modelToggleForTest = ModelToggle;
 export const __creditBalanceRowForTest = CreditBalanceRow;
 
 /**
+ * 账号卡片，供测试真正渲染以断言 `credits?.extra?.zcodeQuotaNote` 的透传
+ * （PR #286 双审 F5 / 变异 M19）。不是公共 API：客户端 bundle 内部使用。
+ */
+export const __accountCardForTest = AccountCard;
+
+/**
  * 「Token 用量」面板，供测试真正渲染。
  *
  * ⚠️ 与上面两个导出同一条取舍：本组件要等账本 RPC 回来、hooks 跑过几轮才会
@@ -10703,12 +13215,57 @@ export const __creditBalanceRowForTest = CreditBalanceRow;
 export const __tokenLedgerPanelForTest = TokenLedgerPanel;
 
 export function JetHubPage({ rpcCall }) {
-  const [selected, setSelected] = React.useState(PROVIDERS[0].id);
+  /**
+   * 供应商级状态（provider id → ProviderStatus），用于侧栏分组与页头弹窗里的开关。
+   *
+   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
+   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
+   */
+  const [providerStatuses, setProviderStatuses] = React.useState(null);
+  const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses), [providerStatuses]);
+  const [selected, setSelected] = React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id);
   // 每次切换 provider 时递增版号，强制重新挂载 ProviderPanel 触发 loadAccounts
   const [version, setVersion] = React.useState(0);
+  const [networkState, setNetworkState] = React.useState(null);
+  React.useEffect(() => {
+    let active = true;
+    let latest = 0;
+    const reload = async () => {
+      const request = ++latest;
+      try {
+        const state = await rpcCall('network.settings.get', {});
+        if (active && request === latest && Array.isArray(state?.channels)) setNetworkState(state);
+      } catch {
+        // 旧宿主没有网络设置接口，不影响账号及模型管理；也不把读取失败当作直连。
+      }
+    };
+    void reload();
+    const eventTarget = typeof window !== 'undefined' ? window : null;
+    eventTarget?.addEventListener(NETWORK_SETTINGS_CHANGED, reload);
+    eventTarget?.addEventListener('focus', reload);
+    return () => {
+      active = false;
+      eventTarget?.removeEventListener(NETWORK_SETTINGS_CHANGED, reload);
+      eventTarget?.removeEventListener('focus', reload);
+    };
+  }, [rpcCall, selected]);
+  const onNetworkSaved = (state, opts) => {
+    if (Array.isArray(state?.channels)) setNetworkState(state);
+    if (opts?.refreshAccounts) setVersion((v) => v + 1);
+    // 不跨视图传配置；其他已挂载的视图各自重取最新的管理员状态。
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(NETWORK_SETTINGS_CHANGED));
+  };
   // 一键签到：busy 防重复点击，notice 显示上一次结果摘要。
   const [checkinBusy, setCheckinBusy] = React.useState(false);
   const [checkinNotice, setCheckinNotice] = React.useState(null);
+  /**
+   * 签到触发强刷余额的**最小间隔**记录（`provider → 上次强刷时刻`）。
+   *
+   * ⚠️ 用 `ref` 而不是 state：它只是限流用的记账，改它**不该**引起重渲染。
+   * ⚠️ 时刻在**发请求之前**写入（预订）：并发两下点击不会都通过判据。
+   * 语义见 `CHECKIN_FORCE_MIN_INTERVAL_MS`。
+   */
+  const balanceForceAtRef = React.useRef(new Map());
   /**
    * 「一键签到 ▾」展开的**定时签到配置面板**（用户 2026-10-18 需求）。
    *
@@ -10730,9 +13287,52 @@ export function JetHubPage({ rpcCall }) {
    *    不能裸写 `setShowSettings(false)` —— 那会把用户改的时刻静默丢弃。
    */
   const [showSettings, setShowSettings] = React.useState(false);
+  const providerSwitchesReturnToSettingsRef = React.useRef(false);
+  const pendingSettingsSectionRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!showSettings || !pendingSettingsSectionRef.current) return;
+    const section = pendingSettingsSectionRef.current;
+    pendingSettingsSectionRef.current = null;
+    if (section === 'network' && typeof document !== 'undefined') {
+      document.getElementById('dim-jh-network-settings')?.scrollIntoView?.({ block: 'start' });
+    }
+  }, [showSettings]);
+  /**
+   * 「新建账号时自动打开浏览器授权页」开关（2026-11-23）。
+   *
+   * 状态本体在**模块级 store**（`login-preferences-store.js`）里，与
+   * `ProviderPanel` 的 `createAccount` 共用；这里只镜像一份用于渲染开关。
+   *
+   * ⚠️ 默认值必须是 `true`（开）：读不到宿主时也按开，与宿主侧
+   * `sanitizeAutoOpenBrowserEnabled` 的缺键语义同向（反过来会在一次读取
+   * 抖动后静默关掉「新建账号自动跳登录页」）。
+   */
+  const [loginAutoOpenOn, setLoginAutoOpenOnState] = React.useState(() => loginAutoOpenEnabled());
+  const [loginAutoOpenBusy, setLoginAutoOpenBusy] = React.useState(false);
+  const [loginAutoOpenFailed, setLoginAutoOpenFailedState] = React.useState(
+    () => loginAutoOpenReadFailed(),
+  );
+  // 与模块级 store 共用同一份状态：任何一侧改完，另一侧一起更新。
+  // ⚠️ 挂载时主动读一次（不能只等设置弹窗打开）：`createAccount` 在用户
+  //    从未打开设置的情况下也要拿到正确值。
+  React.useEffect(() => {
+    const unsubscribe = subscribeLoginAutoOpen(() => {
+      setLoginAutoOpenOnState(loginAutoOpenEnabled());
+      setLoginAutoOpenFailedState(loginAutoOpenReadFailed());
+    });
+    if (typeof rpcCall === 'function') void loadLoginAutoOpen(rpcCall);
+    return unsubscribe;
+  }, [rpcCall]);
   const [autoCheckin, setAutoCheckin] = React.useState(null);
   const [autoCheckinError, setAutoCheckinError] = React.useState('');
   const [autoCheckinBusy, setAutoCheckinBusy] = React.useState(false);
+  /**
+   * 豆包自动签到开关正在写（只禁用那一个开关）。
+   *
+   * ⚠️ 与全局 `autoCheckinBusy` 分开：那是「保存整份设置」的闸门，
+   * 连「完成」按钮都会灰掉；一个逐渠道小开关不该让整块设置面板看起来卡住。
+   */
+  const [doubaoCheckinBusy, setDoubaoCheckinBusy] = React.useState(false);
   /** 面板里正在编辑的两个时刻（提交前不写宿主）。 */
   const [timeDraft, setTimeDraft] = React.useState(['09:00', '21:00']);
   /**
@@ -10800,13 +13400,6 @@ export function JetHubPage({ rpcCall }) {
    *    才是他要的）。
    */
   const checkinPendingCloseRef = React.useRef(null);
-  /**
-   * 供应商级状态（provider id → ProviderStatus），driving 左侧分组与页头弹窗里的开关。
-   *
-   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
-   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
-   */
-  const [providerStatuses, setProviderStatuses] = React.useState(null);
   /**
    * `loadProviderStatuses` 的**请求序号**，用来丢弃过期响应（2026-11-07 十一审 P3）。
    *
@@ -11269,42 +13862,16 @@ export function JetHubPage({ rpcCall }) {
     void loadProviderOrder();
   }, [loadProviderOrder]);
 
-  /**
-   * 打开 Jet Hub 时的默认选中卡片 = 自定义序第一位的供应商。
-   *
-   * 初值 `PROVIDERS[0].id` 是**声明序第一位**——providerOrder 是异步读的，
-   * useState 时刻它还是 null，没法一步到位。这里用「一次性纠偏」：
-   * providerOrder 首次到达后，若用户**尚未**手动点过任何卡片（touchedRef），
-   * 把 selected 切到自定义序的第一个**已打开**供应商；一旦用户点过，不再
-   * 接管（避免覆盖用户的选择）。
-   *
-   * ⚠️ 本 effect 的依赖（providerOrder / providerStatuses）**必须**声明在本
-   * effect 之后：`useEffect(fn, deps)` 的 deps 数组由 JS 引擎在进入调用前
-   * 就急切求值，若依赖的 `const` 还在 TDZ（声明之前），**首次渲染就会抛
-   * ReferenceError: Cannot access 'providerOrder' before initialization**，
-   * 整个 Jet Hub 页直接打不开。初版把它放在两个 useState 之前，症状是
-   * 「构建/单测全绿、点开 Jet Hub 白屏」—— 纯源码断言的用例测不到它。
-   *
-   * 「已打开」过滤的原因：自定义序首位若已被关闭，把它选进来会渲染一个
-   * 无账号可管理的空面板——此刻跳到下一个 open 的才是用户想要的。
-   * providerStatuses 未读时保守回退 providerOrder[0]（宁多勿少，与分组
-   * 判据同取向）。
-   */
+  // 状态加载后选中侧栏第一个已打开渠道。用户手动选过就保留其选择。
   const providerTouchedRef = React.useRef(false);
   React.useEffect(() => {
     if (providerTouchedRef.current) return;
-    if (!Array.isArray(providerOrder) || providerOrder.length === 0) return;
-    const firstUsable =
-      providerOrder.find(id => providerStatuses === null || providerStatuses?.[id]?.closed !== true)
-      ?? providerOrder[0];
-    if (typeof firstUsable === 'string' && firstUsable !== selected
-      && PROVIDERS.some(p => p.id === firstUsable)) {
-      setSelected(firstUsable);
+    const firstUsable = railSections.open[0] ?? railSections.channels[0];
+    if (firstUsable && firstUsable.id !== selected) {
+      setSelected(firstUsable.id);
       setVersion(v => v + 1);
     }
-    // providerStatuses 一并依赖：它到达后「首位已关闭 → 跳下一个 open」的纠偏
-    // 才能算准。touchedRef 不进依赖（ref 读取无时序问题）。
-  }, [providerOrder, providerStatuses, selected]);
+  }, [railSections, selected]);
 
   /**
    * 提交拖拽后的新顺序。
@@ -11348,7 +13915,7 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadProviderOrder]);
 
   const selectProvider = (id) => {
-    // 用户手动点过卡片 → 「打开 Jet Hub 默认选中自定义序首位」的纠偏不再生效。
+    // 用户选过渠道后，刷新状态时保留选择。
     providerTouchedRef.current = true;
     setSelected(id);
     setVersion(v => v + 1);
@@ -11434,9 +14001,12 @@ export function JetHubPage({ rpcCall }) {
    * （并发易触发风控）」（见 `src/jet-hub-rpc.ts`），而这是**真实领积分**的
    * 写操作，跨渠道并发会同时发出多路领取请求，触发风控的代价是用户当天领不到。
    *
-   * 渠道集合由能力表推导（`checkinProviders()`）—— workbuddy / cline 后端
+   * 渠道集合由能力表推导（`checkinProviders()`）—— cline / raccoon 后端
    * 没有签到接口，**绝不能**出现在请求列表里（那会产生必然失败的请求，
    * 正是 CodeArts 历史缺陷的形态）。
+   *
+   * ⚠️ 2026-11-15 更正：**workbuddy 国际版有签到端点**（与国内版同形，
+   * 见 `src/workbuddy-intl-activity.ts`），已从「不支持」名单移出（PR #87）。
    *
    * 单渠道失败只计入 failed，**不中断后续渠道**（与后端「单账号失败不中断
    * 整体」同型）。但后端对**无账号**的渠道本就是零请求，故不额外预查账号。
@@ -11578,6 +14148,49 @@ export function JetHubPage({ rpcCall }) {
     void loadAutoCheckin();
   };
 
+  React.useEffect(() => {
+    const openSection = (section) => {
+      pendingSettingsSectionRef.current = section || null;
+      setAutoCheckinError('');
+      checkinSaveFailedRef.current = false;
+      setShowSettings(true);
+      setShowProviderSwitches(false);
+      setShowGateway(false);
+      setShowTokenLedger(false);
+      void loadAutoCheckin();
+      if (section === 'network' && typeof document !== 'undefined') {
+        document.getElementById('dim-jh-network-settings')?.scrollIntoView?.({ block: 'start' });
+      }
+    };
+    const eventTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : null;
+    const onOpenSettings = (event) => {
+      openSection(event?.detail?.section || 'network');
+    };
+    eventTarget?.addEventListener(NETWORK_OPEN_SETTINGS, onOpenSettings);
+    if (typeof window !== 'undefined' && typeof window.location?.search === 'string') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('openSettings') === 'network') {
+        openSection('network');
+      }
+    }
+    return () => {
+      eventTarget?.removeEventListener(NETWORK_OPEN_SETTINGS, onOpenSettings);
+    };
+  }, [NETWORK_OPEN_SETTINGS]);
+
+  const closeProviderSwitches = () => {
+    setShowProviderSwitches(false);
+    if (providerSwitchesReturnToSettingsRef.current) {
+      providerSwitchesReturnToSettingsRef.current = false;
+      setAutoCheckinError('');
+      checkinSaveFailedRef.current = false;
+      setShowGateway(false);
+      setShowTokenLedger(false);
+      setShowSettings(true);
+      void loadAutoCheckin();
+    }
+  };
+
   /** 开关自动签到。宿主在「打开」时会立刻尝试一轮（有时段没跑则补）。 */
   const toggleAutoCheckin = async (enabled) => {
     setAutoCheckinBusy(true);
@@ -11591,6 +14204,46 @@ export function JetHubPage({ rpcCall }) {
       setAutoCheckinError(error?.message || '定时签到开关保存失败');
     } finally {
       setAutoCheckinBusy(false);
+    }
+  };
+
+  /** 写「全部签到只包含已开启供应商」，以宿主回显为准，不做乐观更新。 */
+  const toggleOnlyOpenProviders = async (enabled) => {
+    setAutoCheckinBusy(true);
+    setAutoCheckinError('');
+    try {
+      const res = await rpcCall('usage.autoCheckin', { onlyOpenProviders: enabled });
+      const next = res?.autoCheckin || null;
+      setAutoCheckin(next);
+      if (Array.isArray(next?.times) && next.times.length === 2) setTimeDraft([...next.times]);
+    } catch (error) {
+      setAutoCheckinError(error?.message || '签到范围保存失败');
+    } finally {
+      setAutoCheckinBusy(false);
+    }
+  };
+
+  /**
+   * 写豆包的「自动签到」开关（2026-11-22 用户需求）。
+   *
+   * ⚠️ **不做本地乐观更新**：以宿主回显的 `enabled` 为准。否则「写盘失败但界面
+   * 已勾上」会让用户以为设置生效（第二天什么都没签到）。
+   * ⚠️ 宿主只回 `{ enabled }`（不是整份 `autoCheckin`）⇒ 用函数式 setState
+   * 只改那一格，不要整份替换（那会把 `times` 等字段冲成 `undefined`）。
+   */
+  const toggleDoubaoCheckin = async (enabled) => {
+    setDoubaoCheckinBusy(true);
+    setAutoCheckinError('');
+    try {
+      const res = await rpcCall('doubao.autoCheckin', { enabled });
+      const value = typeof res?.enabled === 'boolean' ? res.enabled : null;
+      if (value !== null) {
+        setAutoCheckin((prev) => (prev === null ? prev : { ...prev, doubaoCheckinEnabled: value }));
+      }
+    } catch (error) {
+      setAutoCheckinError(error?.message || '豆包自动签到开关保存失败');
+    } finally {
+      setDoubaoCheckinBusy(false);
     }
   };
 
@@ -11653,13 +14306,99 @@ export function JetHubPage({ rpcCall }) {
     }
   };
 
+  /**
+   * 签到后的余额强刷（**只对本次真有新领取的渠道**，2026-12-12 独立对抗审计 P1-1/P1-2）。
+   *
+   * ## 门控：只认「本次真的领到了」
+   *
+   * 判据是 `credits.claimAll` 返回的 `summary.claimed`（`computeClaimSummary`
+   * 对 `kind === 'claimed'` 的逐账号计数 ⇒ 它数的是**本轮新增领取**，
+   * `already-claimed` / `inactive` / `failed` 都不进这一格）。
+   *
+   * ⚠️ **今日已领 / 反复点不再回源**：原实现只要 `supportsCreditBalance(provider)`
+   *    就无条件强刷 ⇒ 探针实测「连点 2 次签到、1 渠道 3 账号 = 9 次上游请求」
+   *    （TTL 完全不参与），qoder 系 `Promise.all` 并发时一次签到打 14 路。
+   *    已领过时余额没变，缓存里的值就是对的 ⇒ 交给 TTL 兜底即可。
+   *
+   * ⚠️ **领取抛异常时拿不到 `summary`**（响应丢失 / 网关错误）⇒ 没有 `claimed`
+   *    可读 ⇒ 按「**未证明**有新领取」处理，**不**强刷。这条取舍是刻意的：
+   *    「上游已写入但响应丢了」那一档由 TTL（120 秒）/ 面板「刷新积分」按钮兜住 ——
+   *    为它每次点击都回源正是本条审计要消灭的放大形态。
+   *
+   * ## 复制粘贴禁令
+   *
+   * 自动签到（`src/auto-checkin.ts` + `src/jet-hub-rpc.ts` 的 `refreshBalances`
+   * 接线）走的是**同一个** `credits.balances` 端点 + 同样的 `force/afterMutation`
+   * 载荷，不存在第二份「怎么刷」的实现。
+   *
+   * @param targets - `[{ provider, label }]`，只含本次 `claimed > 0` 且有余额能力的渠道。
+   * @param notes - 汇总提示的附加说明收集器（余额失败不许伪装成领取失败）。
+   * @returns 同一份 `notes`（调用方据此判断要不要更新提示）。
+   */
+  const refreshClaimedBalances = async (targets, notes) => {
+    const nowMs = Date.now();
+    for (const { provider, label } of targets) {
+      // ★ 最小间隔（同一次审计 P1-1 的第二半）：一分钟内同一渠道只强刷一次，
+      //   连点 / 多账号分次到账都不会放大成 N 路并发上游请求。
+      const last = balanceForceAtRef.current.get(provider) ?? 0;
+      if (nowMs - last < CHECKIN_FORCE_MIN_INTERVAL_MS) continue;
+      // ⚠️ 先记账再发请求：并发点击时不会两路都通过上面的判据。
+      balanceForceAtRef.current.set(provider, nowMs);
+      try {
+        // ★ `afterMutation` 让宿主先等「领取前已在飞」的查询结束，再强刷 ——
+        //   否则 force 会复用领取前的旧在途结果（PR #242 的正向修复点，保留）。
+        const refreshed = await rpcCallWithTimeout(
+          rpcCall,
+          'credits.balances',
+          { provider, force: true, afterMutation: true },
+          CHECKIN_BALANCE_REFRESH_TIMEOUT_MS,
+        );
+        const errors = (refreshed?.accounts || []).filter(item => item.error);
+        if (errors.length > 0) {
+          notes.push(`${label}：${errors.length} 个账号余额刷新失败（${errors[0].error}）`);
+        }
+      } catch (error) {
+        // 余额失败与签到结果分开，不能把已经领到的积分报成领取失败。
+        notes.push(`${label}：余额刷新失败（${error?.message || '未知原因'}）`);
+      }
+      if (!mounted.current) return notes;
+    }
+    return notes;
+  };
+
   const checkinAll = async () => {
     setCheckinBusy(true);
     setCheckinNotice(null);
+    let providers;
+    try {
+      const target = await rpcCall('credits.claimTargets', { providers: checkinProviders() });
+      providers = Array.isArray(target?.providers) ? target.providers : [];
+      if (!mounted.current) return;
+    } catch (error) {
+      if (!mounted.current) return;
+      setCheckinNotice({ tone: 'warn', text: error?.message || '读取可签到渠道失败', notes: [] });
+      setCheckinBusy(false);
+      setVersion((v) => v + 1);
+      return;
+    }
+    if (!mounted.current) return;
+    if (providers.length === 0) {
+      setCheckinNotice({ tone: 'ok', text: '一键签到：没有已开启且存在启用账号的可签到渠道', notes: [] });
+      setCheckinBusy(false);
+      setVersion((v) => v + 1);
+      return;
+    }
     const parts = [];
     // 需要用户操作的提示（如「该账号尚未开通，请先用官方客户端登录一次」）。
     // 单独收集、单独渲染：混进计数行会被读漏，而这类提示的价值就在于被看到。
     const notes = [];
+    /**
+     * ★ **本次真有新领取**的渠道 ⇒ 只有它们值得强刷余额（2026-12-12 独立对抗审计 P1-1）。
+     *
+     * 判据是每个渠道 claim 响应的 `summary.claimed > 0`（见 `computeClaimSummary`）。
+     * 今日已领（`claimed === 0`）时余额没有变化，缓存里的值就是对的，不该再打一次上游。
+     */
+    const refreshTargets = [];
     // ★ 按单位分组的合计（2026-10-04，真实缺陷）：见下方累加处的说明。
     //
     // ⚠️ 这里**刻意不设 `totalCredit` 标量**：它是跨单位求和的数，展示路径本就
@@ -11669,7 +14408,7 @@ export function JetHubPage({ rpcCall }) {
     //   留一个恒为 0 的变量 + 一句会骗人的注释，比删掉它危险得多。
     const totalByUnit = { token: 0, credit: 0 };
     let failed = 0;
-    for (const provider of checkinProviders()) {
+    for (const provider of providers) {
       const label = PROVIDERS.find(p => p.id === provider)?.label || provider;
       try {
         const res = await rpcCall('credits.claimAll', { provider });
@@ -11742,9 +14481,20 @@ export function JetHubPage({ rpcCall }) {
           // 去重：多个账号同因未开通时只提示一次，避免刷屏
           if (!notes.includes(msg)) notes.push(msg);
         }
+        // ★ **只有本次真的领到了**才值得强刷余额（2026-12-12 独立对抗审计 P1-1）。
+        //   判据读 `summary.claimed`（`computeClaimSummary` 只数 `kind === 'claimed'`
+        //   的逐账号结果 ⇒ 它数的是本轮**新增领取**；`already-claimed` 不进这一格）。
+        //   `supportsCreditBalance` 仍要判：没有余额能力的渠道强刷只会拿到
+        //   `unsupported provider`。
+        if (Number(s.claimed) > 0 && supportsCreditBalance(provider)) {
+          refreshTargets.push({ provider, label });
+        }
       } catch (caught) {
         failed += 1;
         parts.push(`${label} 失败（${caught?.message || '未知原因'}）`);
+        // ⚠️ 异常路径**拿不到 `summary`** ⇒ 没有 `claimed` 可读 ⇒ 按「未证明有新领取」
+        //    处理、**不**强刷（判据的理由见 `refreshClaimedBalances` 的注释）。
+        //    「上游已写入但响应丢了」那一档由 TTL / 面板「刷新积分」按钮兜住。
       }
       if (!mounted.current) return;
     }
@@ -11762,16 +14512,35 @@ export function JetHubPage({ rpcCall }) {
     //   `... : { credit: totalCredit }` 的三元兜底，而 `totalCredit` 早已不再累加
     //   （恒为 0）⇒ 该分支既走不到、又让人以为旧宿主靠它兜底。已删除。
     const totalAmount = formatClaimGains(totalByUnit);
-    setCheckinNotice({
+    const summaryNotice = {
       // 有待用户处理的提示时用 warn 色调，让那条提示更显眼
       tone: failed > 0 || notes.length > 0 ? 'warn' : 'ok',
       text: parts.length > 0
         ? `一键签到：${parts.join('，')}${totalAmount === null ? '' : `（共 ${totalAmount}）`}`
         : '一键签到：没有可领取的渠道',
       notes,
-    });
+    };
+    // ★★ 顺序是本次审计 P1-2 的修法核心：**先出签到结果、先解禁按钮，再补读余额**。
+    //
+    // 原实现把补读放在 `setCheckinBusy(false)` 之前 ⇒ 某渠道的余额端点卡住时：
+    // 签到按钮全程 disabled、后续渠道的补读串行累加、用户既不能取消也不能重试。
+    // ⇒ 补读现在完全在 busy 覆盖范围之外，且每次调用自带
+    //   `CHECKIN_BALANCE_REFRESH_TIMEOUT_MS` 上限（见 `rpcCallWithTimeout`）。
+    setCheckinNotice(summaryNotice);
     setCheckinBusy(false);
-    // 领取会改变余额；递增版号让当前面板重新挂载并刷新账号与积分
+    // ★ 只有**本次真有新领取**的渠道才强刷（P1-1）；`claimed === 0`（今日已领 /
+    //   反复点）一次上游请求都不发，交给 TTL 兜底。
+    const notesBeforeRefresh = notes.length;
+    await refreshClaimedBalances(refreshTargets, notes);
+    if (!mounted.current) return;
+    // 补读失败与领取结果分开呈现：不把已经领到的积分报成领取失败，
+    // 但必须让用户看到「余额这次没刷上」。
+    // ⚠️ 判据是「补读期间有没有新增说明」——`notes` 与 `summaryNotice.notes`
+    //    是同一个数组引用，靠身份比较永远判不出变化。
+    if (notes.length > notesBeforeRefresh) {
+      setCheckinNotice({ ...summaryNotice, tone: 'warn', notes: [...notes] });
+    }
+    // 余额已在上方补读；重挂载只同步账号与展示，不承担强制回源。
     setVersion(v => v + 1);
   };
 
@@ -11790,6 +14559,7 @@ export function JetHubPage({ rpcCall }) {
   const renderProviderRow = (p) => {
     const closed = providerStatuses?.[p.id]?.closed === true;
     const pinned = isPinnedProvider(p.id);
+    const proxyBadge = channelProxyBadge(networkState, p.id);
     // 已关闭的供应商整行置灰（2026-11-06 用户要求「已关闭的供应商置灰」）。
     // ⚠️ 置灰的是**行容器**的类，但 CSS 只作用在 `.dim-jh-provider`（按钮）
     //    上，**不动开关** —— 开关在关闭态本来就是灰色的，再叠一层不透明度
@@ -11807,6 +14577,11 @@ export function JetHubPage({ rpcCall }) {
         role: 'tab',
         className: pinned ? 'dim-jh-provider dim-jh-provider--pinned' : 'dim-jh-provider',
         'aria-selected': p.id === selected,
+        'aria-label': proxyBadge
+          ? `${p.label}（${proxyBadge.tier === 'global' ? '继承全局代理' : proxyBadge.tier === 'channel' ? '渠道代理' : '直连'}）`
+          : undefined,
+        'data-proxy-inherited': proxyBadge?.tier === 'global' ? 'true' : undefined,
+        'data-proxy-tier': proxyBadge ? proxyBadge.tier : undefined,
         // 标题带上关闭状态：行本身已经没有开关，用户得知道去哪儿打开它。
         // ⚠️ 按钮名是「供应商」（页头），文案要与它一致，否则用户找不到。
         title: closed
@@ -11824,7 +14599,13 @@ export function JetHubPage({ rpcCall }) {
         React.createElement('strong', null, p.label),
         pinned
           ? React.createElement('small', { className: 'dim-jh-providerSub' }, '按额度跨渠道选号')
-          : null)));
+          : null),
+      proxyBadge ? React.createElement('span', {
+        className: 'dim-jh-globalProxyMark',
+        'data-proxy-tier': proxyBadge.tier,
+        title: proxyBadge.title,
+        'aria-hidden': 'true',
+      }, proxyBadge.label) : null));
   };
 
   /**
@@ -11839,10 +14620,7 @@ export function JetHubPage({ rpcCall }) {
    * 行上**没有开关**（已搬到页头的 `ProviderSwitchPanel`），故这里不再关心
    * 禁用态：那套判据（`models.total === 0` ⇒ 禁用并给出原因）现在只在弹窗里用。
    *
-   * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
-   * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
-   * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。「已关闭」组恒按声明顺序沉底（与弹窗同口径）。
+   * 侧栏各组按名称排序，供应商开关弹窗的自定义顺序独立保存。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -11916,7 +14694,9 @@ export function JetHubPage({ rpcCall }) {
     return React.createElement('div', { className: 'dim-jh-railActions' },
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
-        title: '依次签到全部支持签到的渠道（CodeBuddy / LobsterAI / CodeArts / Qoder / TRAE）。'
+        title: (autoCheckin?.onlyOpenProviders === true
+          ? '依次签到设置中已开启且存在启用账号的渠道。'
+          : '依次签到全部支持签到的渠道（CodeBuddy / LobsterAI / CodeArts / Qoder / TRAE）。')
           + '串行执行以避免触发风控。',
         disabled: checkinBusy,
         onClick: () => void checkinAll(),
@@ -11968,7 +14748,7 @@ export function JetHubPage({ rpcCall }) {
       React.createElement('span', null, '用量')),
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
-        title: '设置：定时签到、备份与恢复、渠道原生搜索、供应商开关。',
+        title: '设置：网络与代理、定时签到、备份与恢复、渠道原生搜索、供应商开关。',
         'aria-haspopup': 'dialog',
         'aria-expanded': showSettings ? 'true' : 'false',
         onClick: openSettings,
@@ -11980,12 +14760,13 @@ export function JetHubPage({ rpcCall }) {
   /**
    * 「设置」弹窗（2026-11-06 新增）。
    *
-   * 承载四类**低频配置**（用户要求「将备份/恢复/渠道原生搜索归到设置里」，
+   * 承载五类**低频配置**（用户要求「将备份/恢复/渠道原生搜索归到设置里」，
    * 随后追加「将供应商也放入设置」）：
    * ① 供应商开关（批量破坏性操作）
    * ② 定时签到（配置一次就不动）
    * ③ 备份与恢复
    * ④ 渠道原生搜索
+   * ⑤ 思考强度
    *
    * ⚠️⚠️ **关闭必须走 `closeSettings()`** —— 它负责「关闭即保存」定时签到。
    *    裸写 `setShowSettings(false)` 会把用户改的时刻静默丢弃
@@ -12040,14 +14821,65 @@ export function JetHubPage({ rpcCall }) {
                 'aria-expanded': showProviderSwitches ? 'true' : 'false',
                 onClick: () => {
                   closeSettings(() => {
+                    providerSwitchesReturnToSettingsRef.current = true;
                     setShowGateway(false);
                     setShowTokenLedger(false);
                     setShowProviderSwitches(true);
                   });
                 },
               }, '打开供应商开关'))),
+          // ①b 网络与代理（原顶栏 /settings 页迁移至设置弹窗内）
+          React.createElement(NetworkProxySettingsSection, {
+            rpcCall,
+            initialSettings: networkState,
+            onSaved: onNetworkSaved,
+          }),
+          /**
+           * ①c 登录授权（2026-11-23 用户功能）。
+           *
+           * 开（默认）= 点「+ 新建账号」后自动打开授权页（= 本功能上线前的行为）；
+           * 关 = 不自动开窗，授权链接复制到剪贴板并显示在账号面板里。
+           *
+           * ⚠️ 开关文案按用户 2026-11-23 定稿的 **D 方案**：两态写进同一句
+           *    label（与「思考强度」同款长句写法），不另起一行说明「关会怎样」。
+           * ⚠️ 读 / 写失败时**不禁用**开关：一次抖动不该让用户失去「再切一次」
+           *    这条自救路径（与「渠道原生搜索」同取向）。
+           */
+          React.createElement('div', { className: 'dim-jh-settingsSection' },
+            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '登录授权'),
+            React.createElement('label', {
+              className: loginAutoOpenFailed
+                ? 'dim-jh-settingsToggleLine dim-jh-settingsToggleLineFailed'
+                : 'dim-jh-settingsToggleLine',
+              title: (loginAutoOpenFailed
+                ? '⚠️ 开关状态读取 / 保存失败（宿主可能仍在运行旧代码）。请重试；仍不行请完全退出并重新打开 DSH。'
+                : '开（默认）：点「+ 新建账号」后自动打开授权页。'
+                  + '关：不自动开窗；授权链接复制到剪贴板，并显示在账号面板里（带「复制链接」按钮）。'),
+            },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: loginAutoOpenOn,
+                disabled: loginAutoOpenBusy,
+                onChange: (event) => void toggleLoginAutoOpen(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '新建账号时自动打开浏览器授权页；关闭则把授权链接复制到剪贴板')),
+            loginAutoOpenFailed
+              ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' },
+                '⚠️ 开关状态读取 / 保存失败（宿主可能仍在运行旧代码）。请重试；仍不行请完全退出并重新打开 DSH。')
+              : null,
+            React.createElement('p', { className: 'dim-jh-settingsNote' },
+              '开（默认）：点「+ 新建账号」后自动打开授权页，与现在的行为一致。'
+              + '关：不自动开窗；授权链接复制到剪贴板，并显示在账号面板里（带「复制链接」按钮）。')),
           // ② 定时签到
           renderCheckinSection(),
+          // ②b 限流续跑（解禁后自动继续）
+          //
+          // ⚠️ 与「定时签到」分开成两段：一个是每天定时打上游，一个是**被动**
+          //    等解禁时刻补一句「继续」，失败语义与调试路径都不同（那段还要列出
+          //    当前挂着的待续跑记录）。
+          React.createElement(RateLimitResumeSection, { rpcCall }),
           // ③ 备份与恢复
           React.createElement('div', { className: 'dim-jh-settingsSection' },
             React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '备份与恢复'),
@@ -12136,12 +14968,7 @@ export function JetHubPage({ rpcCall }) {
   }
 
   const renderRail = () => {
-    // ⚠️ 「聚合从渠道里被拆走」这件事由 `buildRailSections`（纯函数，已导出）保证，
-    // 行为级用例在 `tests/unit/rail-pinned-aggregate.spec.ts`。**不要**把拆分逻辑写回
-    // 这个闭包：闭包没有导出、只能靠源码正则验证，而实测有两种写法能同时满足那三条
-    // 源码断言（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
-    // 以及把 `groupProviders(channels, …)` 换成别名）—— 两句都绿、聚合却回到了渠道组里。
-    const sections = buildRailSections(PROVIDERS, providerStatuses);
+    const sections = railSections;
     const pinnedBlock = sections.pinned.length > 0
       ? React.createElement('div', { className: 'dim-jh-railPinned', key: 'pinned' },
           React.createElement('div', { className: 'dim-jh-railGroupTitle' }, '跨渠道'),
@@ -12155,15 +14982,7 @@ export function JetHubPage({ rpcCall }) {
       list.map(p => renderProviderRow(p)));
     return [
       pinnedBlock,
-      // ⚠️ 第三个实参 = **声明顺序**（注册表全量 id）。传它才能让
-      // `providerOrder` 里缺失的**新增** provider 落回它该在的位置，
-      // 而不是被缀到末尾（真实缺陷，2026-10-17 用户报障
-      // 「minimax 国际版的顺序应该在中国版下面」）。
-      group(
-        `已打开 (${sections.open.length})`,
-        sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
-        'open',
-      ),
+      group(`已打开 (${sections.open.length})`, sections.open, 'open'),
       group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed'),
     ];
   };
@@ -12271,6 +15090,33 @@ export function JetHubPage({ rpcCall }) {
 
   React.useEffect(() => { void loadReasoningDefaultStatus(); }, [loadReasoningDefaultStatus]);
 
+  /**
+   * 「新建账号时自动打开浏览器授权页」开关的写入（2026-11-23）。
+   *
+   * 与 `toggleNativeSearch` / `toggleReasoningDefault` 逐字同构：不做乐观更新，
+   * 以宿主回包为准；失败时回滚到模块 store 的当前值并提示用户。
+   *
+   * ⚠️ 写入必须走模块 store 的 `setLoginAutoOpen`（而不是直接 rpcCall）：
+   *    `ProviderPanel` 的 `createAccount` 读的是同一份模块状态，绕过它会让
+   *    「设置里关了、下一次新建账号仍自动开窗」。
+   */
+  const toggleLoginAutoOpen = React.useCallback(async (nextEnabled) => {
+    if (typeof rpcCall !== 'function') return;
+    setLoginAutoOpenBusy(true);
+    try {
+      await setLoginAutoOpen(rpcCall, nextEnabled);
+      setLoginAutoOpenOnState(loginAutoOpenEnabled());
+      setLoginAutoOpenFailedState(false);
+    } catch (caught) {
+      console.error('[jet-hub] 切换「自动打开浏览器」失败:', caught);
+      // 回滚到宿主/模块的当前值（写入失败时本地值未被改动）。
+      setLoginAutoOpenOnState(loginAutoOpenEnabled());
+      setLoginAutoOpenFailedState(true);
+    } finally {
+      setLoginAutoOpenBusy(false);
+    }
+  }, [rpcCall]);
+
   // ⚠️ 页头原有的「侧栏」开关已**整块删除**（2026-10-24）：「面板入口」改由
   //    **插件详情页**的自有设置卡片（`plugins.bundle.config`）承担，那里是一个
   //    「仅侧栏 / 仅设置页」下拉。不要加回来 —— 两处控件管同一个偏好会形成
@@ -12370,6 +15216,42 @@ export function JetHubPage({ rpcCall }) {
           ? '每个时刻会在 ±' + String(jitterMinutes) + ' 分钟内随机偏移（两个时刻挨得近时，幅度会被夹到间隔的一半），'
             + '避免固定时刻被识别为脚本；改完关闭面板自动保存。'
           : '固定时刻执行；改完关闭面板自动保存。'),
+      // ★ 豆包自动签到开关（2026-11-22 用户需求：「面板里面加个豆包自动签到的开关」）。
+      //
+      // ⚠️ 只在宿主给出**生效值**时才渲染（`typeof === 'boolean'`）：旧宿主
+      // （插件已热替换、进程还是旧代码）没有这个字段，渲染出来只会是一个永远
+      // 勾不上/关不掉的假开关；不渲染比渲染错的好排查。
+      // ⚠️ 勾选态**照抄宿主**（三态的结果值已在宿主算好），客户端不重算 registry 默认。
+      typeof a?.doubaoCheckinEnabled === 'boolean'
+        ? React.createElement('div', { className: 'dim-jh-checkinRow' },
+            React.createElement('label', { className: 'dim-jh-checkinToggle' },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: a.doubaoCheckinEnabled,
+                // 只在这一个开关的写请求在飞时禁用（不拖累整个面板）
+                disabled: doubaoCheckinBusy,
+                onChange: (event) => void toggleDoubaoCheckin(event.target.checked),
+              }),
+              React.createElement('span', null, '豆包自动签到')),
+            React.createElement('span', { className: 'dim-jh-checkinHint' },
+              '关掉后豆包不参与每天两次的自动签到；仍可在账号卡片上手动点「一键领取积分」。'))
+        : null,
+      // ★ 全部签到范围开关（opt-in）：旧宿主字段缺席时不渲染，避免假开关。
+      typeof a?.onlyOpenProviders === 'boolean'
+        ? React.createElement('div', { className: 'dim-jh-checkinRow' },
+            React.createElement('label', { className: 'dim-jh-checkinToggle' },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: a.onlyOpenProviders,
+                disabled: busy,
+                onChange: (event) => void toggleOnlyOpenProviders(event.target.checked),
+              }),
+              React.createElement('span', null, '全部签到只包含已开启供应商')),
+            React.createElement('span', { className: 'dim-jh-checkinHint' },
+              '开启后要求供应商未关闭且至少一个启用账号；关闭时保留原行为。'))
+        : null,
       renderCheckinStatus(a),
       autoCheckinError === ''
         ? null
@@ -12488,11 +15370,21 @@ export function JetHubPage({ rpcCall }) {
         //    塞进 `ProviderPanel` 会得到一个「没有登录按钮、没有账号列表」的空面板。
         //    先例：网关也是旁路功能用独立组件（`GatewayPanel`，以覆盖层渲染）。
         ? (p.id === 'aggregate'
-            ? React.createElement(AggregatePanel, { key: p.id + '-' + version, rpcCall })
+            ? React.createElement(AggregatePanel, {
+                key: p.id + '-' + version,
+                rpcCall,
+                // 聚合页头也要「启用/关闭」开关（2026-11-20 用户要求），
+                // 复用页面级状态与切换动作，与普通供应商同源。
+                providerStatuses,
+                providerBusy,
+                onToggleProvider: toggleProvider,
+              })
             : React.createElement(ProviderPanel, {
                 key: p.id + '-' + version,
                 provider: p.id,
                 rpcCall,
+                networkState,
+                onNetworkSaved,
                 // 标题行右侧的「供应商开关」：状态从页面级 `providerStatuses` 取，
                 // 点击走页面级 `toggleProvider`（带 confirm + 重拉状态 + 重挂载面板）。
                 providerStatuses,
@@ -12510,7 +15402,7 @@ export function JetHubPage({ rpcCall }) {
           busyIds: providerBusy,
           onToggle: toggleProvider,
           onReload: loadProviderStatuses,
-          onClose: () => setShowProviderSwitches(false),
+          onClose: closeProviderSwitches,
           order: providerOrder,
           onCommitOrder: commitProviderOrder,
           reordering: providerReordering,
@@ -12550,4 +15442,3 @@ export function JetHubPage({ rpcCall }) {
     //    设置弹窗会盖住它们，先关再开才能让目标弹窗真的可见。
     showSettings ? renderSettingsPanel() : null);
 }
-

@@ -90,7 +90,19 @@ describe('★ astudio.ts 源码级契约', () => {
   it('⚠️ 线级错误码表必须覆盖 model_not_found / quota / context，否则 502 会被降级成可重试的 SERVER', () => {
     const at = src.search(/const ASTUDIO_WIRE_CODES/)
     expect(at).toBeGreaterThan(-1)
-    const table = src.slice(at, at + 900)
+    /**
+     * ⚠️⚠️ **不能用固定窗口**（原来是 `slice(at, at + 900)`）。
+     *
+     * 2026-11-28 实测：往表里加两条 `API_KEY_DISABLED`（含注释）后，
+     * `insufficient_quota` 被挤出 900 字符窗口 ⇒ **用例变红，而表其实完好**
+     * —— 这是「假红」，和本仓在 zcode bundle 里用 9000 字符窗口搜到 `-1`
+     * 就断言「官方删了那段」是**同一个形状的错**。
+     *
+     * ⇒ 改为**按表的真实边界**取：从声明处到配对的 `])`。
+     */
+    const close = src.indexOf('])', at)
+    expect(close, '表必须有闭合的 ])').toBeGreaterThan(at)
+    const table = src.slice(at, close + 2)
     for (const code of ['model_not_found', 'insufficient_quota', 'context_length_exceeded', 'invalid_api_key']) {
       expect(table).toContain(`['${code}'`)
     }
@@ -139,13 +151,25 @@ describe('classifyAstudioError —— HTTP 状态 / 上游错误码 → {kind,ll
     expect(info.message).toMatch(/does not exist/) // 上游 detail 必须透出，便于定位
   })
 
-  it('上游 HTTP 502 + error.code=no_valid_authorization（账号无额度的实测形态）→ 线表无此码，落 SERVER', () => {
-    // ⚠️ 这里是**如实钉住现状**：ASTUDIO_WIRE_CODES 没有 no_valid_authorization，
-    // 所以它按「status>=500 → server」处理（llmCode=SERVER）。
-    // 若后续要把它归 quota，改动应同时更新本用例与线表。
-    const info = classifyAstudioError(502, UPSTREAM_NO_VALID_AUTHORIZATION)
-    expect(info.llmCode).toBe('SERVER')
-    expect(info.kind).toBe('server')
+  it('⚠️ error.code=no_valid_authorization（账号订单缺失）→ PERMISSION_DENIED，**不能**落到 auth/SERVER', () => {
+    // 2026-11-17 真机：`xdeepseek-flash-in` 非流式回 **HTTP 403**
+    // `{"code":"no_valid_authorization","message":"no valid authorization: the account lacks
+    // an active order, has insufficient quota, or the order is invalid","type":"permission_error"}`。
+    //
+    // ⚠️ 这条用例曾经**如实钉住旧现状**（「线表无此码 ⇒ 落 SERVER」），现在钉的是新裁决：
+    // 归 `PERMISSION_DENIED` 是因为 ①`AUTH` 会让客户端把 message 换成「API 密钥无效」
+    // （唯一能指路的「订单缺失」原文消失 ⇒ 用户去反复重登）②`SERVER` 会被白重试 5 次。
+    // 同一份报文在流式侧（HTTP 200 + 单帧 `response.failed`）原本归 `SERVER` ⇒
+    // **一条报文两条裁决**本身是缺陷，两侧现在一致。
+    const info = classifyAstudioError(403, UPSTREAM_NO_VALID_AUTHORIZATION)
+    expect(info.kind).toBe('permission-denied')
+    expect(info.llmCode).toBe('PERMISSION_DENIED')
+    expect(info.message).toMatch(/no valid authorization/) // 上游原文必须透出
+    // 状态码不再是判据的主导（线级码优先）：502 也归同一类，不因 5xx 就退成可重试的 SERVER。
+    expect(classifyAstudioError(502, UPSTREAM_NO_VALID_AUTHORIZATION).llmCode).toBe('PERMISSION_DENIED')
+    // `type: 'permission_error'` 单独出现时也认得（同一问题的另一种信封）。
+    const byType = classifyAstudioError(403, '{"error":{"type":"permission_error","message":"no order"}}')
+    expect(byType.llmCode).toBe('PERMISSION_DENIED')
   })
 
   it('HTTP 401 → AUTH（并给出「需重新登录 AStudio」语义，绝不能是可重试码）', () => {

@@ -5,7 +5,7 @@ import {
 } from '../../src/cline-request-log.js'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   collectClaimResults,
   collectCreditBalances,
@@ -43,6 +43,25 @@ import { LoomyAdapter } from '../../src/loomy-adapter.js'
 import { LOOMY, type LoomyProduct } from '../../src/loomy-product.js'
 import { RACCOON } from '../../src/raccoon-product.js'
 import { AggregateAdapter } from '../../src/aggregate-adapter.js'
+import { OfficeAceAdapter } from '../../src/officeace-adapter.js'
+import { TodayAdapter } from '../../src/today-adapter.js'
+import { TODAY } from '../../src/today-product.js'
+
+/**
+ * ★ **等一个广播合并窗口过去**（2026-11-20）。
+ *
+ * `broadcastCatalogChanged` 从 `queueMicrotask`（同 tick 合并）改成了
+ * `setTimeout` **800ms 合并窗口** —— 见 `src/catalog-broadcast.ts` 模块头的
+ * 实测时间线（各家目录网络错开落地，microtask 合并率接近 0，宿主因此重算 16 次）。
+ *
+ * ⚠️ 于是「`await call(...)` 之后立刻断言 `emitted`」不再成立：广播还没派发。
+ * 所有断言「**应广播**」的用例必须先等这个窗口。
+ *
+ * ⚠️ 只给「应广播」的用例加；断言 `emitted` 为**空**的用例不用等
+ *（不广播时等多久都是空，加了只是白等）。
+ */
+const flushBroadcast = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 900) })
+
 
 /**
  * 注册**生产的那张** `probeById`（Task 8 起探测适配器由能力注册表提供）。
@@ -1322,12 +1341,181 @@ describe('model.list / model.setDisabled 端点', () => {
     })
   })
 
+  /**
+   * 模型介绍（`description`，2026-11-17）。
+   *
+   * 上游 CodeArts `/v1/model/builtin` 的 `model_desc` 实测 12 条全带，客户端
+   * 选择器靠它画第二行灰字。插件这条链有**四个**可能丢字段的地方，任何一处漏
+   * 都会让界面「看起来这个家没有介绍」：
+   *
+   * 1. `src/models.ts` 的 `parseModelInfo`（读不读 `model_desc`）；
+   * 2. `src/llm-adapter.ts` 的 `toCatalogEntry`（进不进 `CatalogEntry`）；
+   * 3. `src/model-catalog.ts` 的 `toModelInfo`（进不进 `LlmModelInfo`）；
+   * 4. **本端点**（进不进 RPC 响应）。
+   *
+   * 前三条由 `models.spec.ts` 覆盖；本组只钉第 4 条。
+   * ⚠️ 并钉住「缺失不写空串」—— 空串会让客户端画出 0 高度的第二行（行距变松），
+   * 而且与「上游确实给了空介绍」无法区分。
+   */
+  it('model.list 只在 force 严格为 true 时重查，面板保留关闭项，聚合只用可选项', async () => {
+    const models = [{ id: 'a', name: '旧' }, { id: 'b', name: 'B' }]
+    const refresh = vi.fn(async () => {})
+    const refreshForPanel = vi.fn(async () => { models[0]!.name = '新' })
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models, disabledModels: { trae: { b: true } },
+      modelAdapters: {
+        trae: { listAllModels: () => models, refreshForPanel, refresh },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    await call('model.list', { provider: 'trae' })
+    await call('model.list', { provider: 'trae', force: 'true' })
+    expect(refreshForPanel).not.toHaveBeenCalled()
+    const result = await call('model.list', { provider: 'trae', force: true })
+    expect(result.value).toMatchObject({ refreshMode: 'catalog', models: [
+      { id: 'a', name: '新', disabled: false }, { id: 'b', disabled: true },
+    ] })
+    expect(refreshForPanel).toHaveBeenCalledTimes(1)
+    expect(refresh).not.toHaveBeenCalled()
+    expect(updateProviderCatalog).toHaveBeenCalledWith('trae', [expect.objectContaining({ id: 'a', name: '新' })])
+  })
+
+  it('同渠道并发刷新合并，失败后可重试，不支持的渠道明确降级', async () => {
+    let finish!: () => void
+    const wait = new Promise<void>(resolve => { finish = resolve })
+    const refresh = vi.fn(async () => { await wait }).mockRejectedValueOnce(new Error('offline'))
+    const { call } = registerEndpoints({ models: [], modelAdapters: {
+      trae: { listAllModels: () => [], refresh },
+      opencode: { listAllModels: () => [] },
+    } })
+    const run = () => call('model.list', { provider: 'trae', force: true })
+    expect((await run()).ok).toBe(false)
+    const both = Promise.all([run(), run()])
+    const other = await call('model.list', { provider: 'opencode', force: true })
+    expect(other.value).toMatchObject({ refreshMode: 'list' })
+    finish()
+    expect((await both).every(r => r.ok)).toBe(true)
+    expect(refresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('model.list 透传目录中的账号级限制，不写入模型开关', async () => {
+    const accountRestrictions = [{ accountId: 'a', reason: 'quota' as const, resetAt: 1800000000000 }]
+    const { call } = registerEndpoints({
+      models: [],
+      modelAdapters: { today: { listAllModels: () => [{ id: 'm', name: 'M · x4', accountRestrictions }] } },
+    })
+    const result = await call('model.list', { provider: 'today' })
+    expect(result.value).toMatchObject({ models: [{ id: 'm', disabled: false, dead: false, accountRestrictions }] })
+  })
+
+  describe('★ model.list 的 description（模型介绍）', () => {
+    it('★★★ 远端带介绍 ⇒ 原样出现在条目上（不裁前缀、不改写）', async () => {
+      const { call } = registerEndpoints({
+        models: [
+          { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017', description: '【限时体验】许愿式编程一键成真' },
+          { id: 'GLM-5.2', name: 'GLM-5.2' },
+        ],
+      })
+
+      const result = await call('model.list', { provider: 'codearts' })
+      expect(result.ok).toBe(true)
+      const models = (result.value as { models: Array<Record<string, unknown>> }).models
+
+      expect(models.find(m => m.id === 'deepseek-v4.1-flash-1017')?.description)
+        .toBe('【限时体验】许愿式编程一键成真')
+    })
+
+    it('★★ 没有介绍的模型 ⇒ 键缺席（不写空串 / 不写 undefined）', async () => {
+      const { call } = registerEndpoints({
+        models: [{ id: 'GLM-5.2', name: 'GLM-5.2' }],
+      })
+
+      const result = await call('model.list', { provider: 'codearts' })
+      const models = (result.value as { models: Array<Record<string, unknown>> }).models
+      expect(models, '前置：条目非空才能证明「不是没模型才没带」').toHaveLength(1)
+      expect(Object.hasOwn(models[0]!, 'description'), '缺失必须真的缺失').toBe(false)
+    })
+
+    it('★★ 走 `listAllModels` 分支（含被黑名单过滤的条目）也带介绍', async () => {
+      // ⚠️ 这条打的是**另一条构造 catalog 的分支**：有 `modelAdapters` 时目录来自
+      //    `listAllModels()`（`catalog = [...all]`）。若那条分支的对象重建只留
+      //    `id/name`，介绍会静默消失 —— 而「设置页里被关闭的模型」正好走这里。
+      const { call } = registerEndpoints({
+        models: [{ id: 'glm-5.3', name: 'GLM-5.3 · 0.79x', description: '【限时体验】面向复杂编程与长程任务' }],
+        disabledModels: { codearts: { 'glm-5.3': true } },
+        modelAdapters: {
+          codearts: {
+            listAllModels: () => [{ id: 'glm-5.3', name: 'GLM-5.3 · 0.79x', description: '【限时体验】面向复杂编程与长程任务' }],
+            catalogConfirmedRemote: () => true,
+          },
+        },
+      })
+
+      const result = await call('model.list', { provider: 'codearts' })
+      const models = (result.value as { models: Array<Record<string, unknown>> }).models
+      const row = models.find(m => m.id === 'glm-5.3')
+      expect(row, '前置：被关闭的模型必须仍在列表里（否则开关再也点不回来）').toBeDefined()
+      expect(row?.disabled, '前置：这一格必须是「已关闭」形态').toBe(true)
+      expect(row?.description).toBe('【限时体验】面向复杂编程与长程任务')
+    })
+
+    it('★★★ 介绍必须由 `model.list` 按 id 从 `listModels()` 补（`listAllModels()` 契约只吐三键）', async () => {
+      // ⚠️⚠️ 为什么这样测（2026-11-18 双审计 + 我复核 GitHub PR #115）：
+      //    ① `listAllModels()` 的契约被 `tests/unit/model-catalog-parity.spec.ts`
+      //       **逐字**锁着「只吐 id / name / isFree 三键（不透出 description）」⇒
+      //       修法**不能**落在骨架（那是改既有契约，且那条用例的 fixture 恰好都不带
+      //       description ⇒ 改完也不红、契约被悄悄改掉）；
+      //    ② 但 codearts 适配器**实现了** `listAllModels()` ⇒ `model.list` 恒走
+      //       `catalog = [...all]` 分支 ⇒ 介绍在那一层丢掉（宿主选择器有、
+      //       Jet Hub 模型面板没有 —— 正是 PR 声称的落点）；
+      //    ③ 上一格（`★★ 走 listAllModels 分支也带介绍`）的 fixture **手写**了
+      //       `description` ⇒ 它验的只是「RPC 层原样拷贝」，与真实形态不同。
+      //    ⇒ 本格拿**真骨架**当 `catalogSource`：它的 `listAllModels()` 只吐三键、
+      //      `listModels()` 带介绍 —— RPC 必须自己把两边按 id 对上。
+      const { createModelCatalog } = await import('../../src/model-catalog.js')
+      const entries = [
+        { id: 'with-desc', name: '有介绍 · x0.5', description: '【限时体验】许愿式编程一键成真' },
+        { id: 'without-desc', name: '没介绍 · x1' },
+      ]
+      const skeleton = createModelCatalog({}, {
+        product: { id: 'codearts' },
+        loadCatalog: async () => entries,
+        syncCatalog: () => entries,
+      })
+      // 前置自证：骨架两条腿确实「一个不带、一个带」，否则本格测不到东西。
+      expect(
+        skeleton.listAllModels().find((row) => row.id === 'with-desc'),
+        '前置：listAllModels 只吐 id/name（parity 契约，刻意不带 description）',
+      ).not.toHaveProperty('description')
+      const listed = await skeleton.listModels('codearts')
+      expect(listed.find((row) => row.id === 'with-desc')?.description)
+        .toBe('【限时体验】许愿式编程一键成真')
+
+      const { call } = registerEndpoints({
+        // `listModels()` 返回 `readonly` ⇒ 展开一次，`registerEndpoints` 的入参是可变数组
+        models: [...listed],
+        modelAdapters: { codearts: skeleton },
+      })
+      const result = await call('model.list', { provider: 'codearts' })
+      const models = (result.value as { models: Array<Record<string, unknown>> }).models
+      expect(
+        models.find((m) => m.id === 'with-desc')?.description,
+        '走 listAllModels 分支时 RPC 必须按 id 从 listModels 补回介绍，否则设置页永远没有第二行',
+      ).toBe('【限时体验】许愿式编程一键成真')
+      expect(
+        Object.hasOwn(models.find((m) => m.id === 'without-desc')!, 'description'),
+        '没介绍 ⇒ 不许凭空多出键',
+      ).toBe(false)
+    })
+  })
+
   /** 从 connection.fetch.register 捕获到的处理器。 */
   type Handler = (request: Request) => Promise<Response>
 
   /** 构造带 RPC 端点所需的 ctx 替身，返回注册进去的 fetch 处理器。 */
   function registerEndpoints(options: {
-    models: Array<{ id: string; name: string }>
+    models: Array<{ id: string; name: string; description?: string }>
     disabledModels?: Record<string, Record<string, boolean>>
     /** listModels 抛错时用于验证错误路径。 */
     listModelsError?: string
@@ -1350,6 +1538,9 @@ describe('model.list / model.setDisabled 端点', () => {
      * 省略时退化为「listModels + 裸 id 补回」的历史行为。
      */
     modelAdapters?: Record<string, {
+      refreshForPanel?(): Promise<boolean | void>
+      refresh?(): Promise<void>
+      updateProviderCatalog?(provider: string, models: readonly { id: string; name?: string }[]): Promise<void>
       listAllModels(): readonly { id: string; name: string }[]
       /**
        * 「这份目录**确认**来自远端完整读取」的适配器自报钩子。
@@ -1367,7 +1558,22 @@ describe('model.list / model.setDisabled 端点', () => {
        * 挂上这个钩子才能测。
        */
       catalogReadyForBulkWrite?(): { ready: boolean; reason?: string }
+      /**
+       * ★ 本家**未决**活动候选（`promotion.candidates` 端点的数据来源）。
+       *
+       * 真实链路里只有 buddy 系与 qoder 系实现它；其余家不实现 ⇒ 端点必须
+       * 把它们**整家跳过**（不报错、也不占一个空键）。
+       */
+      promotionCandidates?(): readonly unknown[]
     }>
+    /**
+     * 收集 `ctx.logger.warn`（`promotion.candidates` 用它点名「哪一家读不到候选」）。
+     *
+     * ⚠️ 默认必须是**空函数**而不是省略：替身缺 logger 会让生产代码里所有
+     * `ctx.logger?.warn?.()` 走静默分支，「坏掉的那家有没有被点名」这条判据
+     * 就永远测不到（本仓的静默失效复发形态）。
+     */
+    onWarn?: (message: string) => void
     /** 让 `ctx.emit` 抛错，验证「广播失败不反噬已落盘的开关」。 */
     emitThrows?: boolean
     /**
@@ -1385,6 +1591,13 @@ describe('model.list / model.setDisabled 端点', () => {
      * 审计实测缺陷：提前读会误报「没有产生任何变更」）。
      */
     onListModels?: () => Promise<void>
+    /**
+     * 覆盖 `ctx.llm.listModels`（PR #270 双审补）。
+     *
+     * 真适配器（officeace 的失效表 / Today 的目录）的 force 行为必须经由**真实**
+     * `listModels` 才量得到 —— 默认替身只回 `options.models`，验不了「重读上游 +1」。
+     */
+    llmListModels?: (provider: string) => Promise<Array<{ id: string; name: string; description?: string }>>
   }) {
     // settings 替身：内存里保存 namespace 的值，语义与真实服务一致的
     // 「整体 replace」。
@@ -1436,6 +1649,7 @@ describe('model.list / model.setDisabled 端点', () => {
         if (key === 'llm' && options.withoutLlm !== true) {
           return {
             listModels: async (provider: string) => {
+              if (options.llmListModels !== undefined) return await options.llmListModels(provider)
               if (options.listModelsError !== undefined) throw new Error(options.listModelsError)
               // 永不落定：复刻「远端卡住」的真实形态（核对必须自己带超时，
               // 不能指望下游会及时 reject）。
@@ -1465,7 +1679,7 @@ describe('model.list / model.setDisabled 端点', () => {
       // 语义对齐真实 cordis：回调以**同一 ctx** 立即调用（本替身里 connection
       // 始终可用），使端点注册行为与 Web profile 下完全一致。
       inject: (_deps: string[], callback: (ctx: unknown) => void) => { callback(ctx) },
-      logger: { warn: () => {}, info: () => {} },
+      logger: { warn: (message: string) => { options.onWarn?.(message) }, info: () => {} },
       // `model.setDisabled` / `model.setAllDisabled` 写完黑名单后必须广播
       // `llm/adapters-updated`，否则客户端那份 `status === 'ready'` 即短路的
       // 目录缓存永不失效 —— 表现为「关闭后选择器里仍看得到该模型，重启后才消失」。
@@ -1971,11 +2185,13 @@ describe('model.list / model.setDisabled 端点', () => {
 
     await call('model.setDisabled', { provider: 'buddy', modelId: 'hy3', disabled: true })
     // 关闭要广播
+    await flushBroadcast()
     expect(emitted).toContain('llm/adapters-updated')
 
     // 重新打开同样要广播：两个方向都会改变可见目录。
     emitted.length = 0
     await call('model.setDisabled', { provider: 'buddy', modelId: 'hy3', disabled: false })
+    await flushBroadcast()
     expect(emitted).toContain('llm/adapters-updated')
   })
 
@@ -2420,6 +2636,7 @@ describe('model.list / model.setDisabled 端点', () => {
       })
       // ⚠️ 仍须广播：客户端那份 `status === 'ready'` 的目录缓存要靠它失效，
       //    调用方（前端）也据此刷新开关状态。
+      await flushBroadcast()
       expect(emitted).toContain('llm/adapters-updated')
     })
 
@@ -2534,6 +2751,7 @@ describe('model.list / model.setDisabled 端点', () => {
 
       await call('model.setAllDisabled', { provider: 'buddy', disabled: true })
 
+      await flushBroadcast()
       expect(emitted).toEqual(['llm/adapters-updated'])
     })
 
@@ -2545,6 +2763,7 @@ describe('model.list / model.setDisabled 端点', () => {
 
       await call('model.setAllDisabled', { provider: 'buddy', disabled: false })
 
+      await flushBroadcast()
       expect(emitted).toEqual(['llm/adapters-updated'])
     })
 
@@ -2732,6 +2951,7 @@ describe('model.list / model.setDisabled 端点', () => {
         disabled: true,
       })
 
+      await flushBroadcast()
       expect(emitted).toEqual(['llm/adapters-updated'])
     })
 
@@ -3619,7 +3839,402 @@ describe('model.list / model.setDisabled 端点', () => {
       expect(warningsOf(result)).toEqual([])
     })
   })
+
+  /**
+   * ★ `promotion.candidates` 端点（方案 A：模型选择器那行悬停的数据来源）。
+   *
+   * ## 为什么必须有它
+   *
+   * 宿主徽标契约只有 `{ text, tone }`，装不下上游那句活动说明与有效期；
+   * `conversation.input.model.label` 是 single 槽，占位者要替所有 provider 画行,
+   * 所以必须**一次**拿到全部渠道的候选。
+   *
+   * ## 四条判据各自防的缺陷
+   *
+   * 1. 未实现该方法的适配器**整家跳过**（不占空键）—— 客户端据此区分
+   *    「这家不归我们管 ⇒ 照画宿主的 badge」与「我们查了但没有」。写成空数组
+   *    会让外来渠道的徽标被当成「我们的空结果」而消失。
+   * 2. 单家抛错**不许带走整批** —— 本调用跑在渲染路径上。
+   * 3. 交出去的是**未决候选**（原样 `ModelPromotion`），不是挑好的徽标 ——
+   *    在装配时刻挑定并缓存正是 issue #101 要修的形态。
+   * 4. 坏掉的那家必须**点名到 provider**，否则症状与「这家没活动」逐字同形。
+   */
+  describe('promotion.candidates 端点', () => {
+    it('★ 只收录实现了该方法的适配器；未实现的家不占键', async () => {
+      const rows = [
+        { modelId: 'hy4flash-free', promotion: { id: 'p1', badge: { label: '限时免费' } } },
+      ]
+      const { call } = registerEndpoints({
+        models: MODELS,
+        modelAdapters: {
+          buddy: { listAllModels: () => MODELS, promotionCandidates: () => rows },
+          // 只有 listAllModels、没有 promotionCandidates ⇒ 必须整家缺席。
+          cline: { listAllModels: () => MODELS },
+        },
+      })
+      const result = await call('promotion.candidates', {})
+      expect(result.ok).toBe(true)
+      expect(Object.keys((result.value as { providers: Record<string, unknown> }).providers))
+        .toEqual(['buddy'])
+    })
+
+    it('★★ 返回空数组的适配器也不占键（与「没实现」同形 ⇒ 客户端回落宿主）', async () => {
+      const { call } = registerEndpoints({
+        models: MODELS,
+        modelAdapters: {
+          buddy: { listAllModels: () => MODELS, promotionCandidates: () => [] },
+        },
+      })
+      const result = await call('promotion.candidates', {})
+      expect(Object.keys((result.value as { providers: Record<string, unknown> }).providers))
+        .toEqual([])
+    })
+
+    it('★★★ 一家抛错不许带走整批：其余家照常返回，并点名坏掉的那家', async () => {
+      const warns: string[] = []
+      const { call } = registerEndpoints({
+        models: MODELS,
+        modelAdapters: {
+          buddy: {
+            listAllModels: () => MODELS,
+            promotionCandidates: () => { throw new Error('目录还没落地') },
+          },
+          qodercn: {
+            listAllModels: () => MODELS,
+            promotionCandidates: () => [{ modelId: 'dfmodel', promotion: { id: 'q1' } }],
+          },
+        },
+        onWarn: (message: string) => { warns.push(message) },
+      })
+      const result = await call('promotion.candidates', {})
+      expect(result.ok).toBe(true)
+      const providers = (result.value as { providers: Record<string, unknown> }).providers
+      expect(Object.keys(providers)).toEqual(['qodercn'])
+      expect(warns.join('\n')).toContain('buddy')
+    })
+
+    it('★★★ 交出去的是未决候选原样，不是挑定的徽标（issue #101 的取舍 1）', async () => {
+      // 一条此刻**不成立**的活动（有效期已过）。若端点替客户端挑定,
+      // 这里就会得到空数组 ⇒ 客户端无法区分「没有活动」与「活动不在窗口内」,
+      // 而窗口是按渲染时刻算的（缓存目录里的徽标会过期）。
+      const stale = {
+        modelId: 'hy3',
+        promotion: {
+          id: 'hy3-free-trial-202608',
+          source: 'promotion',
+          modelIds: ['hy3'],
+          badge: { label: '限时免费', color: '#009273' },
+          hover: { zh: '7月6日–10月31日，每日赠送免费额度。' },
+          schedule: { timezone: 'Asia/Shanghai', validFrom: 1, validUntil: 2 },
+          timeDeclared: true,
+          standingEligible: true,
+          priority: 200,
+        },
+      }
+      const { call } = registerEndpoints({
+        models: MODELS,
+        modelAdapters: { buddy: { listAllModels: () => MODELS, promotionCandidates: () => [stale] } },
+      })
+      const result = await call('promotion.candidates', {})
+      const providers = (result.value as { providers: Record<string, unknown> }).providers
+      expect(providers.buddy).toEqual([stale])
+      // 长句必须**原样**在（那正是本端点存在的理由）。
+      expect(JSON.stringify(providers.buddy)).toContain('每日赠送免费额度')
+    })
+
+  // ── PR #270 双审补齐（2026-12-20）────────────────────────────────────────────
+
+  it('C：force 刷新降级（refreshForPanel=false）⇒ refreshMode=degraded，且不调用 updateProviderCatalog', async () => {
+    const models = [{ id: 'old-model', name: 'Old' }]
+    const refreshForPanel = vi.fn(async () => false)
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models,
+      modelAdapters: {
+        today: { listAllModels: () => models, refreshForPanel },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    const result = await call('model.list', { provider: 'today', force: true })
+    expect(result.ok).toBe(true)
+    expect(result.value, '刷新失败不得再谎报 catalog').toMatchObject({
+      refreshMode: 'degraded', models: [{ id: 'old-model' }],
+    })
+    expect(refreshForPanel).toHaveBeenCalledTimes(1)
+    expect(updateProviderCatalog, '上游 500 后绝不能把空/兜底子集写进聚合快照').not.toHaveBeenCalled()
+  })
+
+  it('C：刷新成功但目录为空 ⇒ degraded，不把空目录写进聚合', async () => {
+    const refreshForPanel = vi.fn(async () => true)
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models: [],
+      modelAdapters: {
+        agnescode: { listAllModels: () => [], refreshForPanel },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    const result = await call('model.list', { provider: 'agnescode', force: true })
+    expect(result.value).toMatchObject({ refreshMode: 'degraded', models: [] })
+    expect(updateProviderCatalog).not.toHaveBeenCalled()
+  })
+
+  it.each(['today', 'agnescode'])('%s：刷新成功映射 catalog、失败映射 degraded', async provider => {
+    let ok = true
+    const models = [{ id: 'm', name: 'M' }]
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models,
+      modelAdapters: {
+        [provider]: { listAllModels: () => models, refreshForPanel: async () => ok },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    expect((await call('model.list', { provider, force: true })).value).toMatchObject({ refreshMode: 'catalog' })
+    expect(updateProviderCatalog).toHaveBeenCalledTimes(1)
+    ok = false
+    expect((await call('model.list', { provider, force: true })).value).toMatchObject({ refreshMode: 'degraded' })
+    expect(updateProviderCatalog).toHaveBeenCalledTimes(1)
+  })
+
+  it('joiner：同渠道并发点击共享同一次失败，两者都 ok:false 且只调一次 refresh；失败后可重试', async () => {
+    let release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    const refresh = vi.fn()
+      .mockImplementationOnce(async () => { await wait; throw new Error('upstream 500') })
+      .mockResolvedValue(undefined)
+    const { call } = registerEndpoints({
+      models: [{ id: 'a', name: 'A' }],
+      modelAdapters: { trae: { listAllModels: () => [], refresh } },
+    })
+    const p1 = call('model.list', { provider: 'trae', force: true })
+    const p2 = call('model.list', { provider: 'trae', force: true })
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+    release()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.ok).toBe(false)
+    expect(r2.ok, '并发的第二个调用必须共享同一次失败（不是再发一次、也不是假成功）').toBe(false)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    // finally 清掉 map：下一次点击真的重试并成功。
+    expect((await call('model.list', { provider: 'trae', force: true })).ok).toBe(true)
+    expect(refresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('A4：invalidateCatalogCache 必须在 refreshForPanel 之前登记（TRAE auth 的 30s 内层缓存靠它）', async () => {
+    clearCatalogInvalidations()
+    try {
+      const seen: number[] = []
+      const refreshForPanel = vi.fn(async () => { seen.push(catalogInvalidatedAt('trae')); return true })
+      const { call } = registerEndpoints({
+        models: [{ id: 'm', name: 'M' }],
+        modelAdapters: { trae: { listAllModels: () => [], refreshForPanel } },
+      })
+      const result = await call('model.list', { provider: 'trae', force: true })
+      expect(result.ok).toBe(true)
+      expect(seen).toHaveLength(1)
+      expect(seen[0], 'x4：把 invalidate 挪到 refresh 之后 ⇒ 这里仍是 0，内层 30s 缓存不会被绕过').toBeGreaterThan(0)
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('M5/A4：无刷新钩子但吃失效表的 officeace：force 仍会让上游请求 +1', async () => {
+    clearCatalogInvalidations()
+    try {
+      let probes = 0
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/v2/models')) {
+          probes += 1
+          return new Response(JSON.stringify({ data: [{ id: 'glm-5.2' }] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }) as typeof fetch
+      const credential = {
+        modelAppKey: 'k', modelAppSecret: 's', maasBaseUrl: 'https://officeace.example',
+        access: 'ak', secret: 'sk', securityToken: 'tok', projectId: 'p',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        refreshToken: 'r', dpopPrivateJwk: {},
+      }
+      const adapter = new OfficeAceAdapter({
+        credentialProvider: async () => credential,
+        fetchImpl,
+        now: () => Date.now(),
+      } as never)
+      const { call } = registerEndpoints({
+        models: [],
+        llmListModels: provider => adapter.listModels(provider) as Promise<Array<{ id: string; name: string }>>,
+        modelAdapters: { officeace: adapter as never, aggregate: { listAllModels: () => [], updateProviderCatalog: async () => {} } },
+      })
+      expect((await call('model.list', { provider: 'officeace' })).ok).toBe(true)
+      expect(probes, '冷启动打一次上游').toBe(1)
+      expect((await call('model.list', { provider: 'officeace' })).ok).toBe(true)
+      expect(probes, '前置：20 分钟 TTL 内普通读取不重拉').toBe(1)
+      const forced = await call('model.list', { provider: 'officeace', force: true })
+      expect(forced.ok).toBe(true)
+      expect(probes, '删掉 refreshModels 的 invalidateCatalogCache 后这里仍是 1').toBe(2)
+      expect(forced.value).toMatchObject({ refreshMode: 'list' })
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('A5：aggregate 的 force 映射 aggregate 且不调用 updateProviderCatalog；aggregate 跳过 invalidate', async () => {
+    clearCatalogInvalidations()
+    try {
+      const refreshForPanel = vi.fn(async () => {})
+      const updateProviderCatalog = vi.fn(async () => {})
+      const { call } = registerEndpoints({
+        models: [{ id: 'a', name: 'A' }],
+        modelAdapters: { aggregate: { listAllModels: () => [], refreshForPanel, updateProviderCatalog } },
+      })
+      const result = await call('model.list', { provider: 'aggregate', force: true })
+      expect(result.ok).toBe(true)
+      expect(result.value, 'aggregate 必须映射 aggregate（不是 catalog/list）').toMatchObject({ refreshMode: 'aggregate' })
+      expect(refreshForPanel).toHaveBeenCalledTimes(1)
+      expect(updateProviderCatalog).not.toHaveBeenCalled()
+      expect(catalogInvalidatedAt('aggregate'), 'aggregate 跳过 invalidate（否则 catalogAt 同毫秒被判旧 → 多余全渠道刷新）').toBe(0)
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('C（集成）：Today 上游 500 的 force 刷新不清空聚合候选快照，且仍返回旧模型', async () => {
+    let phase = 1
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+    const todayAdapter = new TodayAdapter({
+      product: TODAY,
+      accountPool: { disabledModelsFor: () => new Set<string>(), providerClosedFor: () => false } as never,
+      slots: async () => [{
+        accountId: 'a',
+        credential: { cookie_raw: '__Secure-better-auth.session_token=x.sig', realm: TODAY.realm },
+      }],
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/token')) return json({ token: 't' })
+        if (new URL(url).pathname === '/v1/model-services/catalog') {
+          if (phase === 2) return new Response('upstream down', { status: 500 })
+          return json({ data: { official: { items: [{ optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }] } } })
+        }
+        throw new Error('unexpected ' + url)
+      }) as unknown as typeof fetch,
+    })
+    const aggregateAdapter = new AggregateAdapter({
+      logger: { warn: () => {}, info: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'today', name: 'today' }],
+        listModels: async (provider: string) => provider === 'today' ? [...await todayAdapter.listModels(provider)] : [],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => { throw new Error('不应调用 stream') },
+      },
+    } as never, {
+      accountPool: {
+        disabledModelsFor: () => new Set<string>(),
+        getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: {} }),
+      } as never,
+      expiryProbe: async () => Date.now() + 60_000,
+    } as never)
+    await aggregateAdapter.refreshCatalog()
+    const candidates = async () => (await (aggregateAdapter as unknown as {
+      candidatesFor(model: string): Promise<Array<{ provider: string }>>
+    }).candidatesFor('gemini-4-hydrogen')).map(t => t.provider)
+    expect(await candidates(), '前置：聚合快照里有 today 的候选').toEqual(['today'])
+
+    const { call } = registerEndpoints({
+      models: [],
+      llmListModels: async (provider) => (provider === 'today'
+        ? [...await todayAdapter.listModels(provider)]
+        : provider === 'aggregate'
+          ? [...await aggregateAdapter.listModels(provider)]
+          : []) as Array<{ id: string; name: string; description?: string }>,
+      modelAdapters: { today: todayAdapter as never, aggregate: aggregateAdapter as never },
+    })
+    phase = 2
+    const res = await call('model.list', { provider: 'today', force: true })
+    expect(res.ok).toBe(true)
+    expect(res.value, '上游 500 时 refreshMode 不得谎报 catalog').toMatchObject({ refreshMode: 'degraded' })
+    expect((res.value as { models: Array<{ id: string }> }).models.map(m => m.id),
+      'Today 失败必须保留旧模型').toContain('gemini-4-hydrogen')
+    expect(await candidates(), '上游 500 的 force 刷新把聚合快照清空了').toEqual(['today'])
+  })
+  })
+/**
+ * `provider.closed` —— **徽标专用**的极轻只读端点（Gitee issue IKWS0A，2026-11-21）。
+ *
+ * 报障：`workbuddy` 供应商关闭后，会话输入区右侧的积分徽标**仍显示该渠道并持续
+ * 查询额度**，且当同一 id 被另一个插件占用（**字面同名、上游不同**）时，
+ * 徽标显示的名称与实际消耗额度的渠道不一致。
+ *
+ * 该端点存在的唯一理由是**成本**：`provider.status` 内部有 `fullCatalogIds`
+ *（自述最长 2000ms），而徽标每 5 秒问一次 ⇒ 不能复用。故这里**必须**钉住
+ * 「判据与 `provider.status` 同源」与「任意 id 不报错」两件事。
+ */
+describe('provider.closed（徽标专用极轻端点）', () => {
+  const MODELS = [{ id: 'm1', name: 'M1' }]
+
+  it('★★ 关闭后 true / 未关闭 false（判据与 `provider.status` 同源）', async () => {
+    const { call } = registerEndpoints({ models: MODELS })
+    // 先真的关掉一家（走既有写端点，确保是**同一份**关闭意图）
+    const off = await call('provider.setEnabled', { provider: 'buddy', enabled: false })
+    expect(off.ok).toBe(true)
+
+    const r = await call('provider.closed', { providers: ['buddy', 'qoder'] })
+    expect(r.ok).toBe(true)
+    expect(r.value.closed.buddy, '关闭的渠道必须报 true（徽标据此不渲染）').toBe(true)
+    expect(r.value.closed.qoder, '没关的渠道必须报 false（徽标照常渲染）').toBe(false)
+    // ★ 与 provider.status 的 closed **必须逐格相同** —— 这是「同一份判据」的守卫
+    const st = await call('provider.status', { providers: ['buddy', 'qoder'] })
+    expect(st.ok).toBe(true)
+    expect(r.value.closed.buddy).toBe(st.value.statuses.buddy.closed)
+    expect(r.value.closed.qoder).toBe(st.value.statuses.qoder.closed)
+  })
+
+  it('★ 关闭后再打开 ⇒ 翻回 false（不留粘滞）', async () => {
+    const { call } = registerEndpoints({ models: MODELS })
+    await call('provider.setEnabled', { provider: 'buddy', enabled: false })
+    await call('provider.setEnabled', { provider: 'buddy', enabled: true })
+    const r = await call('provider.closed', { providers: ['buddy'] })
+    expect(r.value.closed.buddy).toBe(false)
+  })
+
+  it('★ 未知 provider ⇒ false（只读端点不加白名单，与 provider.status 契约一致）', async () => {
+    const { call } = registerEndpoints({ models: MODELS })
+    const r = await call('provider.closed', { providers: ['p0', 'not-a-provider'] })
+    expect(r.ok, '未知 id 不能报错 —— 徽标会对任意当前 provider 发这一问').toBe(true)
+    expect(r.value.closed.p0).toBe(false)
+    expect(r.value.closed['not-a-provider']).toBe(false)
+  })
+
+  it('★ 非法参数 ⇒ bad-request（缺省 / 非数组 / 元素非字符串）', async () => {
+    const { call } = registerEndpoints({ models: MODELS })
+    for (const bad of [{}, { providers: 'buddy' }, { providers: [1] }, { providers: [null] }]) {
+      const r = await call('provider.closed', bad as never)
+      expect(r.ok, `参数 ${JSON.stringify(bad)} 必须被拒`).toBe(false)
+      expect((r as { error?: { code?: string } }).error?.code).toBe('bad-request')
+    }
+  })
+
+  it('★★ 返回体**无原型**（`__proto__` 不得污染，Issue #84 P2-1 同因）', async () => {
+    const { call } = registerEndpoints({ models: MODELS })
+    const r = await call('provider.closed', { providers: ['__proto__'] })
+    expect(r.ok).toBe(true)
+    /**
+     * ⚠️ **不要断言 `getPrototypeOf(r.value.closed) === null`** —— 我第一版就是这么写的，
+     * 实测失败：RPC 会序列化返回体，无原型特性在传输后必然丢失。
+     *
+     * 那层 `Object.create(null)` 防的是**服务端**在
+     * `statuses['__proto__'] = …` 时走 setter 改掉进程内 `Object.prototype`
+     *（Issue #84 P2-1 的原形态：`Object.prototype` 被换成镜像对象、进程内全局污染），
+     * **不是**为了让客户端收到一个无原型对象。
+     *
+     * ⇒ 正确的可观测判据只有一条：**调用之后 `Object.prototype` 没被污染**。
+     *    （服务端那一行 `Object.create(null)` 由代码评审与这条判据共同守护。）
+     */
+    expect(({} as Record<string, unknown>).closed, 'Object.prototype 不得被污染').toBeUndefined()
+    expect(({} as Record<string, unknown>).statuses).toBeUndefined()
+  })
 })
+
+})
+
 
 /**
  * 三个积分端点的 provider 分派与能力边界（后端侧契约）。
@@ -3646,6 +4261,7 @@ describe('model.list / model.setDisabled 端点', () => {
  * 积分可查，永远查不出问题；让它抛异常 → 退化成 `jet-hub/handler-failed`，
  * 丢失「provider 不支持」这一原因。
  */
+
 describe('积分端点的 provider 能力边界', () => {
   /** 从 connection.fetch.register 捕获到的处理器。 */
   type Handler = (request: Request) => Promise<Response>
@@ -3731,6 +4347,11 @@ describe('积分端点的 provider 能力边界', () => {
    * 不维护第二份能力名单，只按 `claimAll` 返回的信封判跳过，所以宿主端必须
    * 对不支持的渠道**显式表态**。⇒ 拆成下面两条，**禁止一刀切**的意图完整保留：
    * `credits.status` / `credits.balances` 仍要求两者都被接受。
+   *
+   * ⚠️ **2026-11-15 再次更正**：上面那段「claimAll 对 workbuddy 不成立」的依据
+   * （README / AGENTS.md / 客户端能力表三处「国际版无签到」）**同源于一次误判**
+   * —— 三处都是「只搜 CLI 内核字面量」得出的。国际版与国内版签到端点逐字同形，
+   * 现已一并更正（见 `docs/agent-notes/providers-workbuddy-intl-checkin.md`），claimAll 对两者都成立。
    */
   it.each(['credits.status', 'credits.balances'])('%s 不会把 CodeBuddy 系一并误拒', async (method) => {
     const call = registerCreditsEndpoints()
@@ -3741,16 +4362,17 @@ describe('积分端点的 provider 能力边界', () => {
     }
   })
 
-  it('credits.claimAll 接受 buddy，但对 workbuddy 给出**明确**的「不支持每日签到」', async () => {
+  it('credits.claimAll 同时接受 buddy 与 workbuddy（国际版也有签到端点，2026-11-15 更正）', async () => {
     const call = registerCreditsEndpoints()
-    // CodeBuddy 中国版照旧被接受（它有签到端点）
-    const buddyResult = await call('credits.claimAll', { provider: 'buddy' })
-    expect(buddyResult.ok, 'claimAll/buddy').toBe(true)
-    // 国际版：拒绝，但**必须是可读的能力原因**，不是泛化的「provider 没注册」
-    const result = await call('credits.claimAll', { provider: 'workbuddy' })
-    expect(result.ok).toBe(false)
-    expect(result.error?.message).toContain('WorkBuddy 国际版不支持每日签到')
-    expect(result.error?.message, '不能退化成 unsupported provider').not.toContain('unsupported provider')
+    // ⚠️ 本用例 2026-11-15 由「对 workbuddy 断言拒绝」改为「两者都接受」：
+    //    国际版**有**签到端点（与国内版逐字同形，只有 baseURL 不同），原先那句
+    //    「国际版没有签到接口」来自只搜 CLI 内核字面量 —— 而签到端点是前端直接
+    //    调的，内核里从来不会有。实证见 `docs/agent-notes/providers-workbuddy-intl-checkin.md`。
+    //    ⚠️ 空账号池 ⇒ 仍不会发任何真实请求，这条只验证 provider 校验。
+    for (const provider of ['buddy', 'workbuddy']) {
+      const result = await call('credits.claimAll', { provider })
+      expect(result.ok, `claimAll/${provider}`).toBe(true)
+    }
   })
 
   /**
@@ -4689,6 +5311,73 @@ describe('provider.status / provider.setEnabled 端点', () => {
   })
 
   describe('provider.setEnabled（关闭方向）', () => {
+  describe('空目录渠道的关闭（PR #81：没有模型 ≠ 不能关闭）', () => {
+    it('★★★ channel:false 且无适配器（aggregate）关闭成功：只落关闭意图，不动黑名单', async () => {
+      const { call, storedDisabled } = setup({
+        withAdapter: false,
+        catalog: [{ id: 'unused', name: 'Unused' }],
+        accounts: [],
+      })
+      const result = await call('provider.setEnabled', { provider: 'aggregate', enabled: false })
+      // `models: 0` 是必须的（没有任何模型被写进黑名单），不能报成「关掉了 1 个」。
+      expect(result).toMatchObject({ ok: true, value: { provider: 'aggregate', enabled: false, models: 0 } })
+      // 黑名单必须**原样不动** —— 目录快照里根本没有它的模型，写进去就是凭空造数据。
+      expect(storedDisabled().aggregate ?? null).toBeNull()
+      const status = await call('provider.status', { providers: ['aggregate'] })
+      expect(status.value.statuses.aggregate.closed).toBe(true)
+    })
+
+    it('★★ 打开方向：清掉意图后渠道恢复可点', async () => {
+      const { call } = setup({
+        withAdapter: false,
+        catalog: [{ id: 'unused', name: 'Unused' }],
+        accounts: [],
+      })
+      await call('provider.setEnabled', { provider: 'aggregate', enabled: false })
+      expect((await call('provider.status', { providers: ['aggregate'] })).value.statuses.aggregate.closed).toBe(true)
+      const reopened = await call('provider.setEnabled', { provider: 'aggregate', enabled: true })
+      expect(reopened).toMatchObject({ ok: true, value: { provider: 'aggregate', enabled: true } })
+      expect((await call('provider.status', { providers: ['aggregate'] })).value.statuses.aggregate.closed).toBe(false)
+    })
+
+    it('★★★ 已接入模型目录的 channel:true 渠道（doubao）必须走目录核实，缺失适配器时拒绝', async () => {
+      const { call, storedDisabled } = setup({
+        providerId: 'doubao',
+        withAdapter: false,
+        catalog: [{ id: '0', name: '豆包 快速' }],
+        listModelsError: 'no adapter registered for provider "doubao"',
+        accounts: [{ id: 'd1', provider: 'doubao', enabled: true }],
+      })
+      const result = await call('provider.setEnabled', { provider: 'doubao', enabled: false })
+      expect(result.ok).toBe(false)
+      expect(storedDisabled().doubao ?? null).toBeNull()
+    })
+
+    it('★★★ 有适配器的 channel:false 渠道（codely）必须仍走远端核实，不许跳到短路腿', async () => {
+      const { call, storedDisabled } = setup({
+        providerId: 'codely',
+        catalog: [{ id: 'codely-m1', name: 'Codely M1' }],
+        listModelsError: 'no adapter registered for provider "codely"',
+        accounts: [{ id: 'a1', provider: 'codely', enabled: true }],
+      })
+      const result = await call('provider.setEnabled', { provider: 'codely', enabled: false })
+      // 目录读不到 ⇒ 保留原有的「读不到就拒绝」拒绝语义（IKJW33 的修法）。
+      expect(result.ok).toBe(false)
+      expect(storedDisabled().codely ?? null).toBeNull()
+    })
+
+    it('★★ channel:true 且无适配器（外部装机形态）也必须走远端核实', async () => {
+      const { call } = setup({
+        withAdapter: false,
+        catalog: [{ id: 'buddy-m1', name: 'Buddy M1' }],
+        listModelsError: 'no adapter registered for provider "buddy"',
+        accounts: [{ id: 'a1', provider: 'buddy', enabled: true }],
+      })
+      const result = await call('provider.setEnabled', { provider: 'buddy', enabled: false })
+      expect(result.ok).toBe(false)
+    })
+  })
+
     it('关闭：把全部模型写入黑名单，并停用全部账号', async () => {
       const { call, storedDisabled, storedAccounts } = setup({
         catalog: CATALOG,
@@ -4774,6 +5463,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
     it('关闭后广播 llm/adapters-updated（否则界面要重启才更新）', async () => {
       const { call, emitted } = setup({ catalog: CATALOG })
       await call('provider.setEnabled', { provider: 'buddy', enabled: false })
+      await flushBroadcast()
       expect(emitted).toContain('llm/adapters-updated')
     })
 
@@ -4806,24 +5496,34 @@ describe('provider.status / provider.setEnabled 端点', () => {
       expect(emitted).toEqual([])
     })
 
-    it('⚠️ 目录为空 → 拒绝且不落盘（「不关闭模型就不关闭供应商」的落点）', async () => {
+    /**
+     * ⚠️⚠️ **目录为空 ⇒ 仍可关闭**（2026-11-15 用户报障「豆包无法关闭」）。
+     *
+     * 「并集为空」的**第一条落点**：适配器在、远端读到也是空（例如还没登录任何账号）。
+     * 旧实现回「该供应商没有可关闭的模型，未做任何变更」，而客户端又按
+     * `models.total === 0` 把开关置灰（见 `tests/unit/provider-toggle.spec.ts`）
+     * ⇒ 「关闭供应商」在空目录渠道上**永远不可能成功**：用户连点都点不动。
+     *
+     * 关闭的语义是「停用账号 + 关掉目录里的模型 + 落关闭意图」：目录为空时中间那条腿
+     * 是**空操作**，账号与意图两件照样落盘 ⇒ 本用例锁定「停号 + status 报 closed」。
+     */
+    it('⚠️ 目录为空 → 仍可关闭（停用账号 + 落意图；不再是拒绝）', async () => {
       const { call, emitted, writeOrder, storedAccounts } = setup({
         catalog: [],
         accounts: [{ id: 'b1', provider: 'buddy', enabled: true }],
       })
       const result = await call('provider.setEnabled', { provider: 'buddy', enabled: false })
-      expect(result.ok).toBe(false)
-      const message = result.error?.message ?? ''
-      expect(message).toContain('没有可关闭的模型')
-      // ⚠️⚠️ **必须加这条反向断言**（真实缺口，独立对抗审计实测零守卫）：
-      // 只写 `toContain('没有可关闭的模型')` 时，文案退化成
-      // `没有可关闭的模型：undefined`（把 `remoteError` 的 undefined 拼进去）
-      // **也含该子串** ⇒ 断言恒真、变异无法察觉。
-      expect(message, '不得把 undefined 拼进用户可见文案').not.toContain('undefined')
-      // ⚠️ 关键：绝不能「关不掉模型就只停账号」——那会让它显示成已关闭而模型仍在。
-      expect(writeOrder).toEqual([])
-      expect(emitted).toEqual([])
-      expect(storedAccounts()[0].enabled).toBe(true)
+      expect(result.ok, '空目录不得再拒绝关闭（那正是「豆包无法关闭」）').toBe(true)
+      expect((result.value as { models?: number }).models).toBe(0)
+      // 账号确实被停用 + 必须广播（否则界面开关不刷新）。
+      expect(writeOrder).toContain('accounts')
+      await flushBroadcast()
+      expect(emitted).toContain('llm/adapters-updated')
+      expect(storedAccounts()[0].enabled).toBe(false)
+      // 判据联动：`provider.status` 必须靠「关闭意图」腿报 closed:true。
+      const status = await call('provider.status', { providers: ['buddy'] })
+      const entry = (status.value as { statuses: Record<string, { closed: boolean }> }).statuses.buddy
+      expect(entry.closed).toBe(true)
     })
 
     /**
@@ -4955,6 +5655,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
       // 先关模型、后停账号（无账号 ⇒ accounts 写入为 0 条）。
       expect(writeOrder).toEqual(['models'])
       // 必须广播（前端开关状态靠它刷新）。
+      await flushBroadcast()
       expect(emitted).toContain('llm/adapters-updated')
     })
 
@@ -4976,26 +5677,73 @@ describe('provider.status / provider.setEnabled 端点', () => {
     })
 
     /**
-     * ⚠️ 远端门控为空**且**适配器缺失（旧版外部适配器）⇒ 并集为空，
-     * 真没东西可关 → 拒绝且不落盘。这是 `remoteError` 判据收紧后的
-     * 「目录为空」落点（原判据把这种形态与「远端读失败」合并拒绝）。
+     * ⚠️⚠️ **远端门控为空「且」适配器缺失（并集为空）⇒ 仍可关闭**（2026-11-15
+     * 用户报障「豆包无法关闭」）。
+     *
+     * 这正是 `doubao` 的真实形态：`src/provider-registry.ts` 里 `channel: false`、
+     * `modelAdapters` 里没有它 ⇒ `provider.status` 恒报 `models.total === 0`。
+     * 旧实现这里回「没有可关闭的模型」并**一个字节都不落**，于是这个渠道的
+     *「关闭供应商」**永远不可能成功**（客户端还按 `total === 0` 置灰开关，
+     * 用户连点都点不动）—— 账号停不掉、分组永远留在「已打开」。
+     *
+     * 关闭的语义是「停用账号 + 关掉目录里的模型 + 落关闭意图」；目录为空时
+     * 中间那条腿是空操作，账号与意图照样该落盘。本用例同时锁定
+     * `provider.status` 的**意图腿**跟着翻（否则开关会弹回「已打开」）。
+     * ⚠️ `remoteError` / `notReady` 两条拒绝不在本用例范围内，另有用例守着。
      */
-    it('⚠️ 远端为空且适配器缺失 → 拒绝「没有可关闭的模型」且不落盘', async () => {
+    it('⚠️ 远端为空且适配器缺失 → 仍可关闭（落意图 + 停用账号，status 联动报 closed）', async () => {
       const { call, emitted, writeOrder, storedAccounts } = setup({
         catalog: [],
         withAdapter: false,
         accounts: [{ id: 'b1', provider: 'buddy', enabled: true }],
       })
       const result = await call('provider.setEnabled', { provider: 'buddy', enabled: false })
-      expect(result.ok).toBe(false)
-      const message = result.error?.message ?? ''
-      expect(message).toContain('没有可关闭的模型')
-      // ⚠️ 反向断言：不得把 `remoteError` 的 undefined 拼进用户可见文案。
-      expect(message, '不得把 undefined 拼进用户可见文案').not.toContain('undefined')
-      // 不落盘、不停账号、不广播。
-      expect(writeOrder).toEqual([])
-      expect(emitted).toEqual([])
-      expect(storedAccounts()[0].enabled).toBe(true)
+      expect(result.ok, '空目录不得再拒绝关闭（那正是「豆包无法关闭」）').toBe(true)
+      const value = result.value as { models?: number, accounts?: number }
+      expect(value.models, '没有模型可写 ⇒ models 必须照实报 0').toBe(0)
+      expect(value.accounts).toBe(1)
+      // 停账号 + 广播都发生了。
+      // ⚠️ `writeOrder` **不记**「只写意图」的那次落盘（该 fixture 只在黑名单/
+      // 账号集合真的变化时才 push），空目录时它只剩 `accounts` —— 意图是否落下
+      // 由下面 `provider.status` 的 `closed` 反向证明。
+      expect(writeOrder).toContain('accounts')
+      await flushBroadcast()
+      expect(emitted).toContain('llm/adapters-updated')
+      expect(storedAccounts()[0].enabled).toBe(false)
+
+      // 判据联动：`provider.status` 必须靠「关闭意图」腿报 closed:true，
+      // 否则客户端开关会弹回「已打开」（又是「关不掉」）。
+      const status = await call('provider.status', { providers: ['buddy'] })
+      const entry = (status.value as { statuses: Record<string, { models: { total: number, disabled: number }, closed: boolean }> }).statuses.buddy
+      expect(entry.models).toEqual({ total: 0, disabled: 0 })
+      expect(entry.closed, '空目录关闭后 status 必须报 closed:true（意图腿）').toBe(true)
+    })
+
+    /**
+     * ⚠️⚠️ **真机第二轮报障（2026-11-15）**：豆包点「关闭」弹的是
+     * `没有可关闭的模型：读取模型列表失败：no adapter registered for provider "doubao"`。
+     *
+     * 因果：`fullCatalogIds` 会 `ctx.llm.listModels('doubao')`，而豆包是**纯签到渠道**
+     *（`provider-registry` 的 `channel: false`、`modelAdapters` 里没有它）⇒ dsh 的 llm
+     * 没有它的 adapter，读一次抛一次，于是命中 **`remoteError` 拒绝**（第一条落点）。
+     *
+     * 这不是「读失败」，是「没有可读的东西」：模型腿对这类渠道根本不存在 ⇒ 应当
+     * **压根不去读**（`noModelLeg` 短路），只落关闭意图 + 停账号。
+     * 本用例把 llm 设成「一读就抛」，用来锁死「没有调用 listModels」这条行为。
+     */
+    it('⚠️ channel:false 且无适配器（aggregate）→ 不读目录，关闭成功', async () => {
+      const { call } = setup({
+        listModelsError: 'no adapter registered for provider "aggregate"',
+        accounts: [],
+      })
+      const result = await call('provider.setEnabled', { provider: 'aggregate', enabled: false })
+      expect(result.ok, 'noModelLeg 渠道关闭不得走远端 listModels').toBe(true)
+      const value = result.value as { models?: number, accounts?: number }
+      expect(value.models, '没有模型可关 ⇒ 照实报 0').toBe(0)
+      const status = await call('provider.status', { providers: ['aggregate'] })
+      const entry = (status.value as { statuses: Record<string, { models: { total: number, disabled: number }, closed: boolean }> }).statuses.aggregate
+      expect(entry.models).toEqual({ total: 0, disabled: 0 })
+      expect(entry.closed, '关闭意图腿必须报 closed:true（否则开关弹回已打开）').toBe(true)
     })
   })
 
@@ -5051,11 +5799,23 @@ describe('provider.status / provider.setEnabled 端点', () => {
         after.statuses.buddy.closed,
         '★★ 目录变长后 closed 翻回 false ⇒ 供应商静默回到「已打开」（本 issue 的原症状）',
       ).toBe(true)
-      // ★ 计数也必须自洽：否则设置页「分组说已关闭、每条开关都说已打开」。
+      /**
+       * ⚠️⚠️ **`disabled` 必须是真实黑名单计数，不得跟着意图报满**（Issue #84 的 P0）。
+       *
+       * 上一版这里断言 `{ total: 4, disabled: 4 }`，理由是「否则设置页自相矛盾」。
+       * 动机合理，**但那是谎报**：目录里新长出来的 `late-model`
+       * **不在黑名单里**，它仍可选；把它报成已关闭只会让后人据此写错逻辑。
+       *
+       * 「已关闭」这件事由独立字段 `closed` / `closedByIntent` 表达
+       * —— 它们已经在返回值里，前端用 `closed` 开关、用 `closedByIntent` 说「意图」。
+       *
+       * ⚠️ 实测：`provider.status` 的 `models.disabled` 在客户端**零消费者**（界面上的
+       * 「已关闭 N 个模型」走的是 `setEnabled` 的返回值）。
+       */
       expect(
         after.statuses.buddy.models,
-        '★ disabled 必须跟着意图报满（否则设置页自相矛盾）',
-      ).toEqual({ total: 4, disabled: 4 })
+        '★ disabled 只数真实黑名单（late-model 不在里面⇒ 3）',
+      ).toEqual({ total: 4, disabled: 3 })
     })
 
     /**
@@ -5448,6 +6208,79 @@ describe('provider.status / provider.setEnabled 端点', () => {
   })
 
   /**
+   * ★★★ **Issue #84：`provider` 必须在注册表里**。
+   *
+   * 旧实现只校验「非空字符串」⇒ 任意顶层键都能落盘、且 `__proto__` 会假成功。
+   */
+  describe('★★★ Issue #84：provider 白名单与安全取值', () => {
+    it('★★★ `__proto__` 不得假成功（黑名单一个字没写却报 ok）', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      const res = await call('provider.setEnabled', { provider: '__proto__', enabled: false })
+      expect(res).toMatchObject({ ok: false, error: { code: 'bad-request' } })
+    })
+
+    it('★★★ `constructor` / `toString` 不得把任意顶层键写进 state.json', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      for (const provider of ['constructor', 'toString', 'hasOwnProperty']) {
+        expect(await call('provider.setEnabled', { provider, enabled: false }))
+          .toMatchObject({ ok: false, error: { code: 'bad-request' } })
+      }
+    })
+
+    it('★★ 大小写 / 尾部空白 / 纯空白 都是 bad-request（不得走到远端核实才报 no adapter registered）', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      for (const provider of ['DOUBAO', 'buddy\n', '   ']) {
+        expect(await call('provider.setEnabled', { provider, enabled: false }))
+          .toMatchObject({ ok: false, error: { code: 'bad-request' } })
+      }
+    })
+
+    it('★★★ `provider.status([\'__proto__\'])` 不得抛裸 TypeError', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      const res = await call('provider.status', { providers: ['__proto__'] })
+      // 旧实现：`modelAdapters?.['__proto__']` 返回 Object.prototype ⇒ 取 .listAllModels 得 undefined
+      // ⇒ 抛 `TypeError: ... is not a function`，且原样直出给用户。
+      expect(res.ok).toBe(true)
+      const statuses = (res.value as { statuses: Record<string, unknown> }).statuses
+      // 关键：不得在 statuses 上落下  自有键（那会污染原型链），
+      // 也不得因为读到 Object.prototype 而抛 TypeError。
+      // ⚠️ 上一版这两条在正常态恒真（`statuses` 是普通对象时前者恒 false、后者恒 true），
+      // 真正承重的只有 `res.ok`。现在与实现的 `Object.create(null)` 配套：
+      // ① 原型必须是 `null`（只有无原型对象才能让 `['__proto__'] = x` 变自有键）；
+      // ② `__proto__` 必须作为**自有键存在**（代表那家确实被探测过，不是静默消失）；
+      // ③ `Object.prototype` 的自有键不得变化（防「换回 `{}` 但另开一条写法」绕过）。
+      //
+      // 注：这里**不能**断言 `Object.getPrototypeOf(statuses) === null` —— `statuses`
+      // 跨了 RPC 边界（JSON 序列化 → `JSON.parse`），反序列化必然重建普通对象。
+      // 能验的是它的**后果**：`__proto__` 必须是自有键（`JSON.parse` 用
+      // `CreateDataProperty`，所以服务端把它写成自有键后这里读得到），且全局原型没被换掉。
+      const prototypeKeysBefore = Reflect.ownKeys(Object.prototype)
+      expect(Object.hasOwn(statuses, '__proto__'), '该 provider 必须作为自有键出现（不得静默消失）').toBe(true)
+      expect(Reflect.ownKeys(Object.prototype), 'Object.prototype 的自有键不得变化').toEqual(prototypeKeysBefore)
+    })
+
+    it('★★★ `model.list` 对 `__proto__` 必须给 `bad-request`（不得 `handler-failed`）', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      const res = await call('model.list', { provider: '__proto__' })
+      // 旧实现：`modelAdapters?.['__proto__']` = `Object.prototype` ⇒
+      // `.listAllModels` 不是函数 ⇒ 抛 `TypeError` ⇒ 被 RPC 层包成 `handler-failed`。
+      // 新实现：先 `Object.hasOwn` 判定，取不到就是「这个 provider 没有适配器」��—
+      // **不抛错**是本条的唯一承重判据；返回哪份目录由 `model.list` 既有的默认
+      // provider 归一化逻辑决定（不是本次改动面）。
+      //
+      // ⚠️ **不能**用 `try/catch` 兜底代替 `Object.hasOwn`：那会把「provider 不存在」
+      // 混成「读取目录失败」，错误归因就丢了。
+      expect(res.ok, '不得再抛 TypeError（会被 RPC 层包成 handler-failed）').toBe(true)
+    })
+
+    it('★★ `model.list` 对合法 provider 仍正常（`Object.hasOwn` 不得误杀）', async () => {
+      const { call } = setup({ catalog: [...CATALOG] })
+      const res = await call('model.list', { provider: 'buddy' })
+      expect(res.ok).toBe(true)
+    })
+  })
+
+  /**
    * ★★ **C2/C3 的共同根因**：适配器自报「目录尚未就绪」时的两个端点行为。
    *
    * ## 同一个根因，两种用户后果（所以两个端点都要有守卫）
@@ -5563,6 +6396,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
       expect(result.value).toMatchObject({ models: 2, accounts: 1 })
       expect(storedDisabled().buddy).toBeUndefined()
       expect(storedAccounts()[0].enabled).toBe(true)
+      await flushBroadcast()
       expect(emitted).toContain('llm/adapters-updated')
     })
 
@@ -5590,6 +6424,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
     it('⚠️ 打开也要广播（两个方向都改变 listModels 结果）', async () => {
       const { call, emitted } = setup({ catalog: CATALOG })
       await call('provider.setEnabled', { provider: 'buddy', enabled: true })
+      await flushBroadcast()
       expect(emitted).toEqual(['llm/adapters-updated'])
     })
   })
@@ -5647,7 +6482,7 @@ describe('account.test 端点（**无条件**真发一次请求）', () => {
     access_token: 'AT-gemini',
     refresh_token: 'RT-gemini',
     expiry: '2099-01-01T00:00:00Z',
-    email: 'yinghaolin12@gmail.com',
+    email: 'user2@example.com',
   })
 
   /**
@@ -6007,9 +6842,9 @@ describe('cline.quota / cline.requestLog 端点', () => {
   /** 凭据形态与实测一致（`account_id` 是 `usr-…`）。 */
   const CLINE_CREDENTIAL = {
     access_token: 'workos:eyJhbGciOiJSUzI1NiIs',
-    refresh_token: 'tmgEeM2rd9ybYoWpXl8JqUfvK',
-    account_id: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-    email: 'ijetlee@163.com',
+    refresh_token: '<REDACTED-cline-workos-refresh-token>',
+    account_id: 'usr-example-0001',
+    email: 'user@example.com',
   }
 
   const LIMITS_RESPONSE = {
@@ -6467,6 +7302,32 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
     return { call, pool, storedValue: () => stored }
   }
 
+  it.each(['createGroup', 'renameGroup', 'moveCandidates', 'mergeGroup', 'deleteGroup', 'clearName'])(
+    'aggregate.%s 复用管理端点并透传原子操作与错误', async action => {
+      const editAliases = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('目标冲突'))
+      const { call } = setup({ aggregate: { editAliases } })
+      const payload = { from: 'pool', to: 'target' }
+      expect((await call('aggregate.' + action, payload)).ok).toBe(true)
+      expect(editAliases).toHaveBeenCalledWith(action, payload)
+      expect((await call('aggregate.' + action, payload)).error?.message).toBe('目标冲突')
+    },
+  )
+
+  it('aggregate.setAlias 透传修改和冲突，映射后的开关仍写回原分组', async () => {
+    const payload = { provider: 'buddy', realId: 'm', target: 'new', expected: null }
+    const setAlias = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('映射冲突'))
+    const { call, pool } = setup({ aggregate: { setAlias, gateKey: () => 'old' } })
+    expect((await call('aggregate.setAlias', payload)).ok).toBe(true)
+    expect(setAlias).toHaveBeenCalledWith(payload)
+    expect((await call('aggregate.setAlias', payload)).error?.message).toBe('映射冲突')
+    expect((await setup().call('aggregate.setAlias', payload)).ok).toBe(false)
+    const row = { canonicalId: 'new', provider: 'buddy', realId: 'm' }
+    await call('aggregate.setAllowed', { ...row, allowed: true })
+    expect(pool.listAggregateAllowed()).toEqual({ old: { buddy: { m: true } } })
+    await call('aggregate.setRejected', { ...row, rejected: true })
+    expect(pool.listAggregateRejections()).toEqual({ old: { buddy: { m: true } } })
+  })
+
   it('aggregate.setAllowed：三字段必填，缺一即 bad-request', async () => {
     const { call } = setup()
     for (const bad of [
@@ -6576,19 +7437,20 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
   })
 
   it('★★ aggregate.rejectNonExpiring：只清**未接入**渠道的白名单（keep 集合必须来自权威常量）', async () => {
-    // ⚠️⚠️ 判据必须**行为化**：在**已接入**渠道（buddy）与**未接入**渠道（raccoon）上
+    // ⚠️⚠️ 判据必须**行为化**：在**已接入**渠道（buddy）与**未接入**渠道（cline）上
     //    各播一条白名单，然后断言「只掉了未接入的那条」。
     //    若实现把 `WIRED_EXPIRY_PROVIDERS` 写死成一份副本（或写错方向），
     //    已接入渠道的手工打开会被**静默清掉** —— 而那是用户有意义的设置。
+    //    ⚠️ raccoon 已于 2026-12-19 接入折算，不再是「未接入」样本。
     const { call, pool } = setup()
     await call('aggregate.setAllowed', {
       canonicalId: 'a', provider: 'buddy', realId: 'keep-me', allowed: true,
     })
     await call('aggregate.setAllowed', {
-      canonicalId: 'a', provider: 'raccoon', realId: 'drop-me-1', allowed: true,
+      canonicalId: 'a', provider: 'cline', realId: 'drop-me-1', allowed: true,
     })
     await call('aggregate.setAllowed', {
-      canonicalId: 'b', provider: 'raccoon', realId: 'drop-me-2', allowed: true,
+      canonicalId: 'b', provider: 'cline', realId: 'drop-me-2', allowed: true,
     })
 
     const result = await call('aggregate.rejectNonExpiring', {})
@@ -6604,7 +7466,7 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
   it('★ 幂等：再点一次 cleared === 0 且仍回 ok:true（不是错误）', async () => {
     const { call } = setup()
     await call('aggregate.setAllowed', {
-      canonicalId: 'a', provider: 'raccoon', realId: 'r', allowed: true,
+      canonicalId: 'a', provider: 'cline', realId: 'r', allowed: true,
     })
     expect((await call('aggregate.rejectNonExpiring', {})).value).toMatchObject({ cleared: 1 })
     const again = await call('aggregate.rejectNonExpiring', {})
@@ -7394,6 +8256,12 @@ describe('strictManualOrder 端点接线', () => {
     const pool = {
       listAccountsByProvider: () => [],
       strictManualOrder: () => state.enabled,
+      qoderTrafficGuardEnabled: (provider: string) => provider === 'qoder' ? state.enabled : true,
+      setQoderTrafficGuardEnabled: async (provider: string, enabled: boolean) => {
+        state.setCalls.push({ provider, enabled })
+        if (state.rejectWrites) throw new Error('状态写入失败')
+        state.enabled = enabled
+      },
       setStrictManualOrder: async (provider: string, enabled: boolean) => {
         state.setCalls.push({ provider, enabled })
         if (!state.rejectWrites) state.enabled = enabled
@@ -7428,6 +8296,22 @@ describe('strictManualOrder 端点接线', () => {
     const result = await call(handler, 'strictManualOrder.getEnabled', { provider: 'buddy' })
     expect(result.ok).toBe(true)
     expect(result.value).toEqual({ enabled: true })
+  })
+
+  it('Qoder 限流可通过面板接口读写，拒绝不适用的渠道和非布尔值', async () => {
+    const state: StrictPoolStub = { enabled: true, rejectWrites: false, setCalls: [] }
+    const handler = makeHandler(state)
+    expect(await call(handler, 'qoderTrafficGuard.getEnabled', { provider: 'qoder' }))
+      .toMatchObject({ ok: true, value: { enabled: true } })
+    expect(await call(handler, 'qoderTrafficGuard.setEnabled', { provider: 'qoder', enabled: false }))
+      .toMatchObject({ ok: true, value: { enabled: false } })
+    expect(await call(handler, 'qoderTrafficGuard.getEnabled', { provider: 'qodercn' }))
+      .toMatchObject({ ok: true, value: { enabled: true } })
+    expect(await call(handler, 'qoderTrafficGuard.setEnabled', { provider: 'buddy', enabled: false }))
+      .toMatchObject({ ok: false, error: { code: 'bad-request' } })
+    expect(await call(handler, 'qoderTrafficGuard.setEnabled', { provider: 'qoder', enabled: 'false' }))
+      .toMatchObject({ ok: false, error: { code: 'bad-request' } })
+    expect(state.setCalls).toEqual([{ provider: 'qoder', enabled: false }])
   })
 
   it('getEnabled 缺 provider ⇒ bad-request（不静默当成空渠道）', async () => {
@@ -7469,5 +8353,704 @@ describe('strictManualOrder 端点接线', () => {
       expect(result.error?.code, String(bad)).toBe('bad-request')
     }
     expect(state.setCalls).toEqual([])
+  })
+})
+
+/**
+ * ★★★ **qoder 特例分支的磁盘缓存**（2026-11-21，真实漏洞修复）。
+ *
+ * ## 它守的是什么（用户实测发现）
+ *
+ * `credits.balances` 端点有**两条取数路径**：
+ *
+ *     if (isQoderFamily(provider))  → Promise.all(... fetchQoderBalanceDetailed)  ← 直连上游
+ *     其余 provider                  → collectCreditBalances → readCachedBalance
+ *
+ * 我先前只在**后者**接了磁盘缓存 ⇒ 对 qoder / qodercn **完全无效**。
+ * 而用户恰有 14 个账号（qoder 7 + qodercn 7）全在这条特例分支里
+ * ⇒ 表现就是「积分完全没有缓存」。
+ *
+ * 实测证据：探针只看到 `primeFromDisk`，而 `readStale` / `noteDiskReading` /
+ * `flushDisk` 一次都没触发。
+ *
+ * ## ⚠️ 为什么用源码文本断言
+ *
+ * 该分支在 `registerJetHubRpc` 的巨型 switch 里，真跑一次 `credits.balances`
+ * 需要构造十几层替身（ctx.credentials / pool / qoderFetchForAccount /
+ * fetchQoderBalanceDetailed / loadQoderWebStore …）。而本缺陷的形态是
+ * 「**这两行根本不存在**」⇒ 文本断言足以抓住它。
+ *
+ * ⚠️ 文本断言挡不住「留着但失效」，故其中两条断言**顺序与条件**
+ * （force 在前、只记非 null），而不只是「有没有这个词」。
+ */
+describe('qoder 特例分支的磁盘缓存接线', () => {
+  // ⚠️ 自包含路径解析：本文件里 `here` 是另一个 describe 的块级变量，末尾取不到。
+  const rpcSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '../../src/jet-hub-rpc.ts'),
+    'utf8',
+  )
+
+  /** 取出 `credits.balances` 的 qoder 分支那段源码（到下一个 case 为止）。 */
+  const qoderBranch = (): string => {
+    const start = rpcSource.indexOf("case 'credits.balances'")
+    if (start < 0) throw new Error('找不到 credits.balances')
+    const qoder = rpcSource.indexOf('if (isQoderFamily(req.provider))', start)
+    if (qoder < 0) throw new Error('找不到 qoder 分支')
+    const next = rpcSource.indexOf("case '", qoder)
+    return rpcSource.slice(qoder, next < 0 ? undefined : next)
+  }
+
+  it('★★★ qoder 分支必须读磁盘缓存（readDiskReading）', () => {
+    expect(qoderBranch(), 'qoder 是特例分支，不经过 readCachedBalance ⇒ 必须自己读盘')
+      .toContain('readDiskReading(')
+  })
+
+  it('★★★ qoder 分支成功取数后必须记盘（noteDiskReading）', () => {
+    expect(qoderBranch(), '不记盘 ⇒ 磁盘文件永不生成')
+      .toContain('noteDiskReading(')
+  })
+
+  it('★★★ 读盘必须被 `!qoderForce` 真实守卫（刷新按钮不能变假）', () => {
+    const branch = qoderBranch()
+    /**
+     * ⚠️⚠️ **不能只断言「qoderForce 在 readDiskReading 之前」**（变异 M3 实测无牙）：
+     * 把 `if (!qoderForce)` 改成 `if (true)` 时，那个变量声明**仍在**、
+     * 位置也不变 ⇒ 顺序断言照样通过，而 force 守卫已经**完全失效**
+     * （面板点「刷新积分」会返回磁盘旧值 = 假按钮）。
+     *
+     * ⇒ 必须断言**守卫表达式本身**出现在 `if (...)` 里。
+     */
+    expect(branch, '必须有 `if (!qoderForce)` 守卫').toMatch(/if\s*\(\s*!qoderForce\s*\)/)
+    // 且读盘真的在那个 if 块内（取 if 与 readDiskReading 之间的片段，不得闭合）
+    const guardIdx = branch.indexOf('if (!qoderForce)')
+    const readIdx = branch.indexOf('readDiskReading(')
+    expect(readIdx, '读盘必须在守卫之后').toBeGreaterThan(guardIdx)
+    const between = branch.slice(guardIdx, readIdx)
+    expect(between, '守卫与读盘之间不得有闭合大括号（否则不在同一块内）')
+      .not.toContain('\n            }')
+  })
+
+  it('★★ 每一处记盘都必须有 null 守卫（失败不落盘）', () => {
+    const branch = qoderBranch()
+    /**
+     * ⚠️ 2026-11-21 修订：本分支现在有**两处** `noteDiskReading`
+     *（主路径 + 命中磁盘后的后台刷新），故判据从「第一处」改为「**每一处**」。
+     *
+     * 两处的守卫变量名不同（主路径 `detailed.balance`、后台刷新 `fresh.balance`），
+     * 但语义相同：**余额为 null（查询失败）时不落盘**。
+     */
+    const indices: number[] = []
+    let from = 0
+    for (;;) {
+      const i = branch.indexOf('noteDiskReading(', from)
+      if (i < 0) break
+      indices.push(i)
+      from = i + 1
+    }
+    expect(indices.length, '至少要有记盘调用').toBeGreaterThan(0)
+
+    for (const i of indices) {
+      const around = branch.slice(Math.max(0, i - 400), i)
+      expect(
+        around,
+        `第 ${i} 处的记盘必须有 null 守卫（detailed.balance !== null 或 fresh.balance === null 早退）`,
+      ).toMatch(/\.balance !== null|\.balance === null/)
+    }
+  })
+
+  /**
+   * ★★ **qoder 余额查询失败必须留日志**（2026-11-21）。
+   *
+   * ## 为什么（用户实测发现）
+   *
+   * `qoder` 与 `qodercn` 走**完全相同**的代码路径（同一个 `isQoderFamily`
+   * 分支、同一个 `fetchQoderBalanceDetailed`），而磁盘缓存里 `qodercn` 有数据、
+   * `qoder`（国际版，7 个账号）**一条都没有** ⇒ 国际版查询全部失败。
+   *
+   * 但失败分支此前**完全静默** —— 只把 `error` 塞进响应，服务端日志一个字都没有
+   * ⇒ 无法判断是网络 / 凭据 / 上游报文变形 / 企业版无数字中的哪一种。
+   *
+   * ⚠️ 实测已排除的两条：网络正常（TLS 184ms、HTTP 401 是缺凭据的正常响应）、
+   * 凭据未过期（`expiresAt` 还剩 577 小时）⇒ 真因只能靠这条日志定位。
+   */
+  it('★★★ 命中磁盘后必须触发后台刷新（否则余额冻结在首次落盘值）', () => {
+    const branch = qoderBranch()
+    /**
+     * ⚠️⚠️ **这条守的是「余额不冻结」**（2026-11-21 真实缺陷）。
+     *
+     * 上一版命中磁盘后**直接 return** ⇒ 后面的 `noteDiskReading` 走不到
+     * ⇒ 磁盘上的 qoder 余额永远不会被新值替换 ⇒ 用户看到的数字越来越旧。
+     *
+     * ⚠️ 判据必须落在「**命中分支内部真的发起了取数**」，而不只是
+     * 「有个 void (async …)」—— 后者可以被 `if (true) return` 短路
+     *（变异 M4 实测：那样改仍然全绿）。
+     *
+     * ⇒ 断言：命中分支里必须出现 `fetchQoderBalanceDetailed` 调用，
+     *   且它与 `readDiskReading` 之间**不得有提前的无条件 return**。
+     */
+    const readIdx = branch.indexOf('readDiskReading(')
+    expect(readIdx, '必须有读盘').toBeGreaterThan(-1)
+
+    // 命中分支的范围：从读盘到主路径的凭据解析（`const resolved =`）
+    const mainPathIdx = branch.indexOf('const resolved = await ctx.credentials.resolve', readIdx)
+    expect(mainPathIdx, '必须能定位主路径起点').toBeGreaterThan(readIdx)
+    const hitBranch = branch.slice(readIdx, mainPathIdx)
+
+    expect(hitBranch, '命中分支内必须发起后台取数（否则余额永不更新）')
+      .toContain('fetchQoderBalanceDetailed')
+    expect(hitBranch, '命中分支内必须记盘')
+      .toContain('noteDiskReading(')
+    // ⚠️ 不得有「无条件早退」把后台刷新短路掉
+    expect(hitBranch, '不得有 if (true) return 这类无条件短路')
+      .not.toMatch(/if\s*\(\s*true\s*\)\s*return/)
+  })
+
+  it('★★ qoder 分支：查询失败必须打 warn 日志（否则真因无从定位）', () => {
+    const branch = qoderBranch()
+
+    expect(branch, '失败分支必须有 logger.warn').toMatch(/ctx\.logger\?\.warn\?\.\(/)
+    expect(branch, 'warn 文案必须说明是余额查询失败')
+      .toContain('余额查询失败')
+    expect(branch, '必须带 detailed.error 作为原因').toContain('detailed.error')
+  })
+
+  /**
+   * ★★★ **缓存命中时绝不给积分行附 `error`**（2026-11-21 真实回归）。
+   *
+   * ## 回归现象（用户截图实测）
+   *
+   * 7 个 qodercn 账号的积分行全部显示成
+   * 「积分  显示的是 2026/11/21 20:16:10 的缓存读数」。
+   *
+   * 用户原话：「**我要求的是显示积分，而不是积分的来源**」。
+   *
+   * ## 机理
+   *
+   * 客户端 `CreditBalanceRow` 是**二选一**渲染：
+   * `if (error || !balance) return <dd>{error}</dd>` ⇒ 只要 `error` 有值，
+   * **积分数字根本不渲染**。
+   *
+   * ⚠️ 本处用源码文本断言：真跑 `credits.balances` 需要十几层替身
+   *（ctx.credentials / pool / qoderFetchForAccount / fetchQoderBalanceDetailed /
+   * loadQoderWebStore …），成本远超收益。而缺陷形态是「**多了一行 error**」，
+   * 文本断言足以抓住。
+   */
+  it('★★★ qoder 缓存命中分支不得带 error（否则积分数字被顶掉）', () => {
+    const branch = qoderBranch()
+    // 定位「命中磁盘 ⇒ 返回」那个块：从 readDiskReading 到主路径凭据解析之间
+    const readIdx = branch.indexOf('readDiskReading(')
+    expect(readIdx).toBeGreaterThan(-1)
+    const mainIdx = branch.indexOf('const resolved = await ctx.credentials.resolve', readIdx)
+    expect(mainIdx).toBeGreaterThan(readIdx)
+    const hitBlock = branch.slice(readIdx, mainIdx)
+
+    // 必须返回 balance
+    expect(hitBlock, '必须回传 balance').toContain('balance: cachedBalance')
+    /**
+     * ⚠️⚠️ **不得出现 `error:` 赋值**（只看**代码行**，排除注释）。
+     *
+     * 去掉这一行后，客户端才会渲染积分数字。
+     *
+     * ⚠️ 必须剥注释：修复点的说明里**故意引用了错误写法**作为对照
+     *（`error: \`显示的是 ... 的缓存读数\``），不剥会把注释当成代码。
+     */
+    const codeOnly = hitBlock
+      .split('\n')
+      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join('\n')
+    expect(codeOnly, '★★★ 缓存命中不得设 error（用户要积分，不要来源说明）')
+      .not.toMatch(/\berror\s*:\s*[`'"]/)
+  })
+})
+
+/**
+ * ★★★ **正常路径（非 qoder）的 `stale → error` 转换必须判 `cached.error`**
+ *（2026-11-21 真实回归）。
+ *
+ * 见 `qoder 缓存命中分支不得带 error` 那条的说明。
+ *
+ * 本处守的是 `collectCreditBalances` 里那段：
+ *
+ * ```ts
+ * if (cached.stale && cached.error !== undefined) {   // ← 必须两个条件
+ *   error = `本次查询失败，显示的是 ...`
+ * }
+ * ```
+ *
+ * ⚠️ 若退化成只判 `cached.stale`，则**磁盘缓存命中**（stale 但无 error）
+ * 也会被当成失败 ⇒ 所有 provider 的积分行都变成「显示的是…的缓存读数」
+ * ⇒ 用户看到的不是积分。这正是本次回归的形态。
+ */
+describe('credits.balances 的 stale → error 转换判据', () => {
+  const rpcSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '../../src/jet-hub-rpc.ts'),
+    'utf8',
+  )
+
+  it('★★★ 必须同时判 `stale` 与 `error !== undefined`（只判 stale 会让缓存命中被当失败）', () => {
+    // 定位 collectCreditBalances 里那段转换
+    const marker = 'if (cached.stale'
+    const idx = rpcSource.indexOf(marker)
+    expect(idx, '找不到 stale → error 转换').toBeGreaterThan(-1)
+
+    // 取该行完整内容
+    const lineStart = rpcSource.lastIndexOf('\n', idx) + 1
+    const lineEnd = rpcSource.indexOf('\n', idx)
+    const line = rpcSource.slice(lineStart, lineEnd).trim()
+
+    expect(line, '★★★ 必须判 cached.error !== undefined（否则缓存命中被当失败）')
+      .toMatch(/cached\.error\s*!==\s*undefined/)
+    expect(line, '且必须判 cached.stale').toMatch(/cached\.stale/)
+  })
+})
+
+/**
+ * ★★ **强刷失败只打一次上游**（2026-12-12 独立对抗审计 P1-3）。
+ *
+ * ## 缺陷
+ *
+ * `readStale` 在 `value === undefined` 时被端点折成 `undefined` ⇒
+ * `collectCreditBalances` 把它读成「**缓存未命中**」⇒ 回退 `fetchBalance`
+ * 再查一次上游 ⇒ 探针实测 `fetchCount = 2/账号`。而 `force` 下 `readStale`
+ * **已经回源过一次**（它绕开内存与磁盘，直接 `cache.get({ force: true })`），
+ * 所以那次「再查一遍」纯属重复；上游抖动时请求直接翻倍，而 PR #242 之后
+ * **每次签到**都会走到这条强刷路径。
+ *
+ * ## 判据为什么分两条（force / 非 force）
+ *
+ * 修法**只改 `force`**：非 force 下 `undefined` 仍可能意味着「上游失败且无旧值」，
+ * 那里保持「回源重试一次」的既有语义（那条腿不在本次修法范围内，且改它会
+ * 波及所有普通读取）。两条用例各自锁一侧，防「顺手全改」。
+ */
+describe('★★ credits.balances 强刷失败的上游请求次数（审计 P1-3）', () => {
+  /** 真实共享缓存 + 真实 `readStale` + 真实投影，只把「上游」换成计数桩。 */
+  async function collectWithFailingUpstream(force: boolean): Promise<{
+    cacheFetches: number
+    providerFetches: number
+    results: Awaited<ReturnType<typeof collectCreditBalances>>
+  }> {
+    const { createBalanceCache } = await import('../../src/balance-cache.js')
+    const { cachedBalanceOf } = await import('../../src/jet-hub-rpc.js')
+    let cacheFetches = 0
+    let providerFetches = 0
+    const cache = createBalanceCache({
+      ttlMs: 120_000,
+      fetch: async () => {
+        cacheFetches += 1
+        throw new Error('HTTP 503')
+      },
+    })
+    const results = await collectCreditBalances(
+      [makeEntry({ id: 'a1' })],
+      undefined as never,
+      makeDeps({
+        force,
+        resolve: async () => ({ value: VALID_CREDENTIAL_JSON }),
+        // ⚠️ 这一腿在修好后**不该被调用**（缓存层已给出确定失败）。
+        fetchBalance: async () => { providerFetches += 1; return null },
+        readCachedBalance: async (accountId, options) => cachedBalanceOf(
+          await cache.readStale('workbuddy', accountId, { credential: {} }, { force: options.force === true }),
+          options.force === true,
+        ),
+        warn: () => {},
+      }),
+    )
+    return { cacheFetches, providerFetches, results }
+  }
+
+  it('★★ force 下上游 503 ⇒ 上游总请求数必须是 1（不是 2）', async () => {
+    const { cacheFetches, providerFetches, results } = await collectWithFailingUpstream(true)
+    expect(cacheFetches, '强刷本身就是一次上游请求').toBe(1)
+    expect(providerFetches, '★ 同一个失败不得再回源一次（缺陷形态：2/账号）').toBe(0)
+    expect(cacheFetches + providerFetches, '★ 上游总请求数').toBe(1)
+    expect(results[0]?.balance).toBeNull()
+    expect(results[0]?.error, '失败原因要如实带回').toContain('HTTP 503')
+    // ⚠️ 文案不得说「显示的是 HH:MM 的数据」——`force` 失败时没有旧值可展示。
+    expect(results[0]?.error).not.toContain('显示的是')
+  })
+
+  it('★ 非 force 路径保持原样：失败读数仍由调用方回源一次（不得顺手改坏）', async () => {
+    const { cacheFetches, providerFetches, results } = await collectWithFailingUpstream(false)
+    expect(cacheFetches).toBe(1)
+    expect(providerFetches, '非 force 的「未命中 ⇒ 回源」是既有语义，保留').toBe(1)
+    expect(results[0]?.balance).toBeNull()
+  })
+})
+
+/**
+ * ★★ **自动签到后的余额强刷**（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+ *
+ * 自动签到是**宿主侧**执行体、余额缓存也在同一进程 ⇒ 装配层直接调**同一个**
+ * `credits.balances` 端点 + 与手动一键签到**逐字相同**的载荷。本组锁三件事：
+ * ① 载荷真的是 `force: true + afterMutation: true`（与手动路径同源）；
+ * ② 失败只记日志、不上抛（余额是只读刷新，绝不能影响签到结果与水位线）；
+ * ③ 装配层真的把它接进了 `createAutoCheckin`（漏接 = 自动签到路径零刷新）。
+ */
+describe('★★ 自动签到后的余额强刷（审计 P2）', () => {
+  it('★ 载荷与手动路径逐字相同：credits.balances + force + afterMutation', async () => {
+    const { createCheckinBalanceRefresh } = await import('../../src/jet-hub-rpc.js')
+    const calls: Array<{ method: string; payload: unknown }> = []
+    const warnings: string[] = []
+    const refresh = createCheckinBalanceRefresh(
+      async (method, payload) => { calls.push({ method, payload }) },
+      (message) => warnings.push(message),
+    )
+    await refresh('buddy')
+    expect(calls).toEqual([{
+      method: 'credits.balances',
+      payload: { provider: 'buddy', force: true, afterMutation: true },
+    }])
+    expect(warnings).toEqual([])
+  })
+
+  it('★ 失败只记日志、不上抛（否则会把签到结果一起带崩）', async () => {
+    const { createCheckinBalanceRefresh } = await import('../../src/jet-hub-rpc.js')
+    const warnings: string[] = []
+    const refresh = createCheckinBalanceRefresh(
+      async () => { throw new Error('HTTP 503') },
+      (message) => warnings.push(message),
+    )
+    await expect(refresh('buddy')).resolves.toBeUndefined()
+    expect(warnings.join('\n')).toContain('HTTP 503')
+  })
+
+  it('★★ 装配层必须把它接进 createAutoCheckin（漏接 = 自动签到路径零刷新）', () => {
+    const rpcSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '../../src/jet-hub-rpc.ts'),
+      'utf8',
+    )
+    const idx = rpcSource.indexOf('const autoCheckin = createAutoCheckin({')
+    expect(idx, '找不到 createAutoCheckin 的装配点').toBeGreaterThan(-1)
+    const block = rpcSource.slice(idx, idx + 4000)
+    expect(block, '★★ createAutoCheckin 必须拿到 refreshBalances').toMatch(
+      /refreshBalances:\s*createCheckinBalanceRefresh\(/,
+    )
+  })
+})
+
+/**
+ * ★★ `account.retestAll` 的目录模型注入（D 变异点）。
+ *
+ * 纯 policy 账号（有 `policyBlockedAtMs`、**没有** `modelRateLimits`，如 raccoon
+ * [200109]）若不在 RPC 侧注入目录模型，`retestAccount` 会直接短路：
+ * tested=0、一发都不发、封禁永远清不掉。
+ *
+ * ⚠️ 判据打在**行为**上：真跑 RPC → 真发探测请求 → 全通过后池里的
+ * `policyBlockedAtMs` 被清掉，且 `clearedCount` 不把探测样本算成「清除的限流」。
+ */
+describe('★★ account.retestAll：纯 policy 账号必须用目录模型补测', () => {
+  type Handler = (request: Request) => Promise<Response>
+  const GEMINI_CREDENTIAL = JSON.stringify({
+    access_token: 'AT-gemini', refresh_token: 'RT-gemini',
+    expiry: '2099-01-01T00:00:00Z', email: 'user@example.com',
+  })
+
+  function setup(options: {
+    accounts: Array<Record<string, unknown>>
+    catalog: Array<{ id: string; name: string }>
+    probeOk?: boolean
+  }) {
+    let stored: Record<string, unknown> = { accounts: options.accounts }
+    let handler: Handler | undefined
+    let listModelsCalls = 0
+    let adapterCalls = 0
+    const pool = new AccountPool({
+      get: (key: string) => key === 'settings'
+        ? {
+            register: () => ({
+              get: () => stored,
+              replace: async (value: Record<string, unknown>) => { stored = value },
+            }),
+          }
+        : undefined,
+      logger: { warn: () => {}, info: () => {} },
+      credentials: {
+        describe: async () => ({ configured: true, writable: true }),
+        resolve: async () => ({ value: GEMINI_CREDENTIAL }),
+        set: async () => {},
+        unset: async () => {},
+      },
+    } as never)
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'connection') {
+          return { fetch: { register: (config: { path: string; fetch: Handler }) => { if (config.path === JET_HUB_API_PATH) handler = config.fetch } } }
+        }
+        if (key === 'llm') {
+          return {
+            listModels: async (provider: string) => {
+              listModelsCalls += 1
+              return options.catalog.map((m) => ({ ...m, provider }))
+            },
+          }
+        }
+        return undefined
+      },
+      inject: (_deps: string[], callback: (ctx: unknown) => void) => { callback(ctx) },
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => undefined },
+    }
+    const adapter = {
+      listAllModels: () => { adapterCalls += 1; return options.catalog },
+    }
+    registerJetHubRpc(ctx as never, pool, authsStub(), { gemini: adapter } as never)
+    if (handler === undefined) throw new Error('endpoint handler was not registered')
+    const call = async (method: string, payload: unknown) => {
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          type: 'client-request', rpcId: 'rpc-1', method: 'jet-hub',
+          payload: { method, payload },
+        }),
+      }))
+      return (await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }).result
+    }
+    registerProbeRuntimesForTests()
+    return {
+      call, pool,
+      account: (id: string) => (stored.accounts as Array<Record<string, unknown>>).find((a) => a.id === id),
+      listModelsCalls: () => listModelsCalls,
+      adapterCalls: () => adapterCalls,
+    }
+  }
+
+  function stubGemini(ok: boolean): string[] {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      calls.push(String(input))
+      if (!ok) {
+        return new Response('{"error":{"code":429,"message":"rate limit exceeded"}}', {
+          status: 429, headers: { 'content-type': 'application/json' },
+        })
+      }
+      const frame = JSON.stringify({
+        response: {
+          candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 },
+        },
+      })
+      return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`, {
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    return calls
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    return import('../../src/provider-runtime.js').then(({ clearProviderRuntimes }) => { clearProviderRuntimes() })
+  })
+
+  it('★★ 仅 policyBlockedAtMs、无 modelRateLimits：补测目录前 3 个模型，全通过才清封禁', async () => {
+    const calls = stubGemini(true)
+    const blockedAt = Date.now() - 60_000
+    const { call, account, listModelsCalls } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        policyBlockedAtMs: blockedAt,
+        policyBlockedMessage: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+      }],
+      // ⚠️ gemini 只有一条真实模型（gemini-3.8-flash），另外三个 md 用**档位后缀**
+      //    的 id（适配器会归一化到同一个裸模型并通过目录校验），这样「前 3 个」的
+      //    截断才是真的可观察的：第 4 个不得被探测。
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+        { id: 'gemini-3.8-flash-tiered', name: 'Gemini 3.8 Flash · tiered' },
+      ],
+    })
+
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ accountId: string; tested: number; cleared: string[]; stillLimited: unknown[]; probeOnly?: boolean }>
+      clearedCount: number
+    }
+    const row = value.accounts[0]!
+    expect(row.accountId).toBe('gemini-1')
+    expect(row.tested, '纯 policy 账号必须用目录模型补测（不注入则 tested=0）').toBe(3)
+    expect(row.probeOnly).toBe(true)
+    // 真的发了 3 次探测（目录前 3 个，第 4 个不得打到上游）。
+    expect(calls).toHaveLength(3)
+    // 全部通过 ⇒ 账号级封禁被清。
+    expect(account('gemini-1')?.policyBlockedAtMs, '全通过必须清账号级封禁').toBeUndefined()
+    // 没有任何 modelRateLimits（补测路径绝不写逐模型冷却）。
+    expect(account('gemini-1')?.modelRateLimits).toBeUndefined()
+    // 清除数是「清掉的模型限流标记数」：纯 policy 账号没有任何模型标记被清 ⇒ 0。
+    expect(value.clearedCount, '探测样本不是清除的限流标记').toBe(0)
+    // 目录只读一次（同 provider 的纯 policy 账号复用同一份样本）。
+    expect(listModelsCalls()).toBe(1)
+  })
+
+  it('★ 仍受限（429）：保留封禁标记、不写 modelRateLimits、不虚报清除', async () => {
+    stubGemini(false)
+    const blockedAt = Date.now() - 60_000
+    const { call, account } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        policyBlockedAtMs: blockedAt,
+      }],
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+      ],
+    })
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ tested: number; cleared: string[]; stillLimited: unknown[] }>
+      clearedCount: number
+    }
+    expect(value.accounts[0]!.tested).toBe(3)
+    expect(value.accounts[0]!.stillLimited).toHaveLength(3)
+    expect(account('gemini-1')?.policyBlockedAtMs, '未全通过不得洗白账号级封禁').toBe(blockedAt)
+    expect(account('gemini-1')?.modelRateLimits, '补测不得往纯 policy 账号写逐模型冷却').toBeUndefined()
+    expect(value.clearedCount).toBe(0)
+  })
+
+  it('★ 有 modelRateLimits 的普通账号：只测标记里的模型，不读目录', async () => {
+    stubGemini(true)
+    const { call, listModelsCalls, account } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '普通限流号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        modelRateLimits: { 'gemini-3.8-flash': Date.now() + 3_600_000 },
+      }],
+      catalog: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+    })
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ tested: number; probeOnly?: boolean }>
+      clearedCount: number
+    }
+    expect(value.accounts[0]!.tested).toBe(1)
+    expect(value.accounts[0]!.probeOnly).toBeUndefined()
+    expect(value.clearedCount, '真有模型限流标记被清 ⇒ 计 1').toBe(1)
+    expect(listModelsCalls(), '普通重测不得白等目录 I/O').toBe(0)
+    // 池的 clearModelRateLimits 把清空的字段整个删掉（不是留下 `{}`）。
+    expect(account('gemini-1')?.modelRateLimits).toBeUndefined()
+  })
+})
+
+/**
+ * ★★ `account.retest`（单账号）的目录注入：纯 policy 账号必须补测、权限检查。
+ *
+ * 判据两点：① 注入的是**该账号自己 provider** 的目录前 3 个模型（注入错家会
+ * 拿别家的模型名去发请求，必然 404 并永不洗白）；② 没有 `modelRateLimits` 的
+ * policy 账号不注入就一发都不发（tested=0）。
+ */
+describe('★★ account.retest（单账号）：纯 policy 账号必须用本 provider 目录补测', () => {
+  type Handler = (request: Request) => Promise<Response>
+  const GEMINI_CREDENTIAL = JSON.stringify({
+    access_token: 'AT-gemini', refresh_token: 'RT-gemini',
+    expiry: '2099-01-01T00:00:00Z', email: 'user@example.com',
+  })
+  function setup(options: { accounts: Array<Record<string, unknown>>; catalog: Array<{ id: string; name: string }> }) {
+    let stored: Record<string, unknown> = { accounts: options.accounts }
+    let handler: Handler | undefined
+    const providersAsked: string[] = []
+    const pool = new AccountPool({
+      get: (key: string) => key === 'settings'
+        ? { register: () => ({ get: () => stored, replace: async (v: Record<string, unknown>) => { stored = v } }) }
+        : undefined,
+      logger: { warn: () => {}, info: () => {} },
+      credentials: {
+        describe: async () => ({ configured: true, writable: true }),
+        resolve: async () => ({ value: GEMINI_CREDENTIAL }),
+        set: async () => {}, unset: async () => {},
+      },
+    } as never)
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'connection') {
+          return { fetch: { register: (c: { path: string; fetch: Handler }) => { if (c.path === JET_HUB_API_PATH) handler = c.fetch } } }
+        }
+        if (key === 'llm') {
+          return {
+            listModels: async (provider: string) => {
+              providersAsked.push(provider)
+              return options.catalog.map((m) => ({ ...m, provider }))
+            },
+          }
+        }
+        return undefined
+      },
+      inject: (_deps: string[], cb: (ctx: unknown) => void) => { cb(ctx) },
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => undefined },
+    }
+    registerJetHubRpc(ctx as never, pool, authsStub(), { gemini: { listAllModels: () => options.catalog } } as never)
+    if (handler === undefined) throw new Error('endpoint handler was not registered')
+    const call = async (method: string, payload: unknown) => {
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'rpc-1', method: 'jet-hub', payload: { method, payload } }),
+      }))
+      return (await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }).result
+    }
+    registerProbeRuntimesForTests()
+    return { call, account: (id: string) => (stored.accounts as Array<Record<string, unknown>>).find((a) => a.id === id), providersAsked }
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    return import('../../src/provider-runtime.js').then(({ clearProviderRuntimes }) => { clearProviderRuntimes() })
+  })
+  it('★★ 纯 policy 账号：注入本 provider 的目录前 3 个模型；全通过才清封禁、clearedCount=0', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      calls.push(String(input))
+      const frame = JSON.stringify({
+        response: { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 } },
+      })
+      return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+    const blockedAt = Date.now() - 60_000
+    const { call, account, providersAsked } = setup({
+      accounts: [
+        { id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true, policyBlockedAtMs: blockedAt },
+        // 同一 provider 的第二个账号：不得因为读目录而被重复列两次
+        { id: 'gemini-2', provider: 'gemini', nickname: '另一个', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST2', createdAt: 2, refreshable: true, policyBlockedAtMs: blockedAt },
+      ],
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+        { id: 'gemini-3.8-flash-tiered', name: 'Gemini 3.8 Flash · tiered' },
+      ],
+    })
+    const result = await call('account.retest', { accountId: 'gemini-1' })
+    expect(result.ok).toBe(true)
+    const value = result.value as { accounts: Array<{ accountId: string; tested: number; cleared: string[]; stillLimited: unknown[]; probeOnly?: boolean }>; clearedCount: number }
+    expect(value.accounts).toHaveLength(1)
+    expect(value.accounts[0]!.accountId).toBe('gemini-1')
+    expect(value.accounts[0]!.tested, '纯 policy 账号必须补测（不注入则 tested=0）').toBe(3)
+    expect(value.accounts[0]!.probeOnly).toBe(true)
+    expect(value.accounts[0]!.stillLimited).toEqual([])
+    expect(calls, '只打补测的 3 个模型（第 4 个不得打）').toHaveLength(3)
+    expect(providersAsked, '目录必须问账号自己的 provider（问错家 = 拿别家模型名发请求）').toEqual(['gemini'])
+    expect(account('gemini-1')?.policyBlockedAtMs, '全通过才清账号级封禁').toBeUndefined()
+    expect(account('gemini-1')?.modelRateLimits, '补测不得写逐模型冷却').toBeUndefined()
+    expect(account('gemini-2')?.policyBlockedAtMs, '只重测指定账号，别号不受影响').toBe(blockedAt)
+    expect(value.clearedCount, '探测样本不是清除的模型限流标记').toBe(0)
+  })
+
+  it('★ 有 modelRateLimits 的账号：不读目录、只测标记模型、clearedCount 照实计', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 429, message: 'rate limit exceeded' } }), { status: 429, headers: { 'content-type': 'application/json' } }))
+    const { call, providersAsked } = setup({
+      accounts: [{ id: 'gemini-1', provider: 'gemini', nickname: '普通号', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true, modelRateLimits: { 'gemini-3.8-flash-low': Date.now() + 3_600_000 } }],
+      catalog: [{ id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' }, { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' }],
+    })
+    const result = await call('account.retest', { accountId: 'gemini-1' })
+    expect(result.ok).toBe(true)
+    const value = result.value as { accounts: Array<{ tested: number; probeOnly?: boolean }>; clearedCount: number }
+    expect(value.accounts[0]!.tested).toBe(1)
+    expect(value.accounts[0]!.probeOnly).toBeUndefined()
+    expect(value.clearedCount).toBe(0)
+    expect(providersAsked, '普通账号重测不得读目录').toEqual([])
   })
 })

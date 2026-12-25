@@ -92,6 +92,7 @@ export const REFRESH_PROVIDERS = [
   //    —— 没有 refresh 端点，但 `refreshAccountCredential` 仍按统一接口做
   //    有效性对账并回写池内 `expiresAt`）。
   'modelscope',
+  'qwenwork', 'qwenworkintl',
   // ⚠️ **Codely**（Unity，2026-10-22 A6）：有真实 refresh 端点（`POST /auth/refresh`，
   //    实测 200 且 `refresh_token` 不轮换），`refreshAccountCredential` 续期并回写凭据 +
   //    池内 `expiresAt` ⇒ 不属 loomy / zcode 那类豁免。
@@ -130,6 +131,24 @@ export const REFRESH_PROVIDERS = [
   //    续期并回写池内 `expiresAt` ⇒ 不属 loomy / zcode 那类豁免。
   //    漏了它这一家的 `account.refresh` 行为覆盖就降为零。
   'marvis',
+  // ⚠️ AgnesCode（两站，2026-11-19）：与 qiniu / modelscope 同型 —— **没有续期端点**
+  //（凭据是桌面客户端导出的 `accessToken`，约 28 天的 JWT，过期只能重新导入登录态），
+  // 但 `AgnescodeAuth.refreshAccountCredential` 仍按统一接口用凭据自值重算
+  // `expiresAt` 并回写池 ⇒ **留在本表里**：
+  // 漏了这两家，它们的 `account.refresh` 行为覆盖就降为零（且**零报错**）。
+  // ⚠️ 两站各占一项：账池不互通、凭据 ref 前缀不同（`agnescode:` / `agnescodeintl:`）。
+  'agnescode',
+  'agnescodeintl',
+  'today',
+  'todayintl',
+  // QuWork（2026-12-08）：`llm_token` 无换发端点，但 `refreshAccountCredential`
+  // 仍按统一接口做有效期对账并回写池内 `expiresAt`（与 qiniu / baizhi 同型）⇒
+  // 必须登记，否则 account.refresh 的行为覆盖为零。
+  'qurwork',
+  // ⚠️ DevEco Code（2026-12-12）：`channel: true` 且 `refreshAccountCredential`
+  // 有**真实**实现（长期 JWT → 新 access + 回写 `expiresAt`）⇒ 必须登记；
+  // 漏了它这一家的 `account.refresh` 行为覆盖就降为零。
+  'deveco',
 ] as const
 
 /**

@@ -265,11 +265,11 @@ describe('★ Magicrew：`index.ts` 的接线（源码级，按站切片）', ()
     expect(
       selectorBlock('magicrewBalanceSelector'),
       '国内版的 balance.selector 必须指向 magicrewBalanceSelector',
-    ).toContain("lockedError: magicrewLockedError('超级麦吉'),")
+    ).toContain("lockedError: magicrewLockedError('超级麦吉', 'magicrew'),")
     expect(
       selectorBlock('magicrewIntlBalanceSelector'),
       '国际版的 balance.selector 必须指向 magicrewIntlBalanceSelector',
-    ).toContain("lockedError: magicrewLockedError('MagiCrew (国际版)'),")
+    ).toContain("lockedError: magicrewLockedError('MagiCrew (国际版)', 'magicrewintl'),")
   })
 
   it('★★ 两个 `balance` 段都必须带 `isFreeModel: NO_FREE_MODEL`（不得省略）', () => {
@@ -303,7 +303,7 @@ describe('★ Magicrew：`index.ts` 的接线（源码级，按站切片）', ()
       expect(
         ctor,
         `${name} 必须把 product 形参传给 fetchMagicrewBalance`,
-      ).toMatch(/fetchBalance: async \(credential, product\) => await fetchMagicrewBalance\(\{/)
+      ).toMatch(/fetchBalance: async \(credential, product[^)]*\) => await fetchMagicrewBalance\(\{/)
       expect(ctor, `${name} 的 fetchBalance 必须把 product 传下去`).toContain('product,')
       expect(
         ctor,
@@ -338,7 +338,7 @@ describe('★ Magicrew：`index.ts` 的接线（源码级，按站切片）', ()
       expect(
         ctor,
         `${name} 的 fetchBalanceDetailed 必须透传 product 形参`,
-      ).toMatch(/fetchBalanceDetailed: async \(credential, product\) => await fetchMagicrewBalanceDetailed\(\{/)
+      ).toMatch(/fetchBalanceDetailed: async \(credential, product[^)]*\) => await fetchMagicrewBalanceDetailed\(\{/)
       /**
        * ⚠️⚠️ **上面两条都抓不到「漏传 product,」**（2026-11-04 四审实测）：
        * 正则只吃到 `({` 为止，把 `product,` 从国际站那一腿删掉后
@@ -350,7 +350,12 @@ describe('★ Magicrew：`index.ts` 的接线（源码级，按站切片）', ()
        * 用 `\bproduct,` 而不是 `product:`：前者是**实参**，后者是对象键（那格另有计数）。
        */
       expect(
-        (ctor.match(/\bproduct,/g) ?? []).length,
+        // ⚠️ 只数**独立成行的属性** `product,`（`^\s*product,$`），不数形参列表里的
+        // `product,`。PR #205 给两条腿都加了第三个形参（`selCtx`，用于按账号取出口
+        // 代理），于是 `(credential, product, selCtx)` 里也出现了 `product,` ——
+        // 旧写法 `\bproduct,/g` 会把形参一起数进去，得到 4 而不是 2 **假红**。
+        // 判据本意不变：每个取数腿必须各自把 `product` 传进取数函数（2 条腿 = 2 次）。
+        (ctor.match(/^\s*product,$/gm) ?? []).length,
         `${name} 的两条取数腿都必须透传 product 实参（少一次就有一腿打到默认站点）`,
       ).toBe(2)
     }
@@ -466,7 +471,7 @@ describe('★ Magicrew：`index.ts` 的接线（源码级，按站切片）', ()
     expect(block, '必须明确写「不用重新登录」').toContain('不用重新登录')
     /**
      * ⚠️ **两个码都要点**（2026-11-04 四审建议 ③(1)）：本档是**两站共用**的
-     * （`magicrewLockedError('超级麦吉')` 与 `…('MagiCrew (国际版)')`），而真机上
+     * （`magicrewLockedError('超级麦吉', 'magicrew')` 与 `…('MagiCrew (国际版)')`），而真机上
      * **国内站回 403、国际站回 405**。只写 403 时，国际站用户在锁定态
      * 看到的码与卡片上「HTTP 405」不符 ⇒ 以为是两件事，反而不信这条文案。
      *

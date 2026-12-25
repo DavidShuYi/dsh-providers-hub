@@ -27,13 +27,32 @@
   // IKLUME 的**唯一行为守卫**，值得列。
   "include": [
     "src",
+    // ⚠️ 2026-11-15 补：PR #185 的三条行为级守卫（messages[] 里的 system 必须改写 /
+    //    大小写与空白变体 / 多条 system）都在这份 spec 里，而它原先**不在** include 白名单
+    //    ⇒ `typecheck:tests` 从没检查过它（正向审计 P3）。加进来守住「改写只作用于 system」。
+    "tests/unit/marvis-adapter.spec.ts",
+    // ⚠️ 2026-11-16 补（Gitee IKVRNK）：`rewriteMarvisBlockedIdentities` 的替换表与
+    //    接线级守卫（两处 system 位置都过表）都在这里。纳入类型检查是因为它断言
+    //    `wireOf()` 交出的**请求体形状**（`payload.messages` 是 `{role, content}[]`、
+    //    `payload.system` 是字符串）—— 这类形状错误在 esbuild 转译下完全看不见。
+    "tests/unit/marvis-identity.spec.ts",
+    "tests/unit/system-prompt-fold.spec.ts",
+    "tests/unit/provider-system-fold-wiring.spec.ts",
     "tests/unit/jet-hub-rpc-signature.spec.ts",
     "tests/unit/astudio-errors.spec.ts",
     "tests/unit/astudio-auth.spec.ts",
+    "tests/unit/astudio-responses.spec.ts",
     "tests/unit/astudio-stream.spec.ts",
     "tests/unit/astudio-login-credits.spec.ts",
     "tests/unit/client-registration-id.spec.ts",
+    "tests/unit/qoder-traffic-guard.spec.ts",
     "tests/unit/dsh-host-client.ts",
+    // ⚠️ 2026-12-13 补（评审 #194）：本文件断言 `evaluatePluginCompatibility()` 的
+    //    **返回值形状**（`PluginCompatibility | undefined`）与 `requirements` 的
+    //    键类型 —— 这类形状错误在 esbuild 转译下完全看不见，纳入前 `typecheck:tests`
+    //    对它恒为「0 错」。
+    "tests/unit/dsh-version-admission.spec.ts",
+    "tests/unit/repo-files.ts",
     "tests/unit/openai-gateway-lifecycle.spec.ts",
     // ⚠️ 2026-10-31 审计补：本文件此前**不在任何 tsconfig 的 include 里**，
     // 于是 `typecheck:tests` 对它恒为「0 错」—— 而它恰好是「把日聚合表当账号
@@ -43,6 +62,21 @@
     // 初版 commit message 声称「fixture 型缺陷会被类型签名拦住」，但当时这道签名
     // 根本没被启用 —— 该错误在两条用例里活了下来。现在它真的会被拦住。
     "tests/unit/session-balance.spec.ts",
+    // ⚠️ 2026-11-17 补（PR #190 双审计返工）：`orderMarvisSlots` 是**行为级**门控，
+    //    它断言 `SlotOrderingPool` 的**接口形状**（`sessionBalanceEnabled()` /
+    //    泛型 `orderAccountsForSession`）—— 这类形状错误在 esbuild 转译下完全看不见，
+    //    而它是「把判定搬出 `src/index.ts`」的承重件。
+    "tests/unit/marvis-slot-ordering.spec.ts",
+    // ⚠️ 2026-11-18 补（PR #119 正向审计 P2-1）：本 spec 断言 `promotion` 的**形状**
+    //    —— `badgeZh`/`badgeEn`/`descriptionZh`/`descriptionEn` 都是 `string | undefined`，
+    //    且 `hover` 缺席时字段真的是 `undefined`。这类形状错误在 esbuild
+    //    转译下完全看不见，纳入前 `typecheck:tests` 对它恒为「0 错」。
+    // ⚠️ 同批审计也要求纳入 `tests/unit/model-promotions.spec.ts`，实测**纳入即 6 处既有类型债**：
+    //    5× `TS2345`（`:563-567` 的 fixture 缺必填字段 `standingEligible`）
+    //    + 1× `TS2532 Object is possibly 'undefined'`（`:722`）。那些与本 PR 无关（是
+    //    `standingEligible` 变必填时的遗留），修它们属于另一件事 ⇒ 本轮只纳入本文件，
+    //    那 6 处债如实登记在 `docs/agent-notes/providers-qoder.md`。
+    "tests/unit/qoder-catalog.spec.ts",
     // ⚠️ 2026-11-02 二审 C🟢 补、四审 H-4 **更正归因**：这里是 monkeycode /
     // monkeycodeintl / baizhi 三个 provider 新增 spec 中**需要类型层检查**的那部分。
     // 二审时本段写成「下面这批是**全部** spec」，实际 13 份只点名了 7 份 —— 措辞已更正。
@@ -73,6 +107,24 @@
     "tests/unit/monkeycode-browser-login.spec.ts",
     "tests/unit/monkeycode-credits.spec.ts",
     "tests/unit/baizhi-rpc.spec.ts",
+    // ⚠️ 2026-11-17 补（PR #114 自审实测）：`tests/e2e/**` 此前**不在任何 tsconfig
+    // 的 include 里**，而 e2e spec 由 vitest/esbuild 转译 ⇒ 类型层完全看不见。
+    // 结果：本 PR 的限免探针里 `lobsteraiModelsHeaders` **忘了 import**，
+    // `typecheck` / `typecheck:tests` 双绿、`vitest run tests/unit/**` 也绿，
+    // 只有真跑 `DSH_LOBSTERAI_E2E=1` 时才 `ReferenceError: ... is not defined`。
+    // 而这份 spec 恰好是本 PR 的**契约漂移探针**（上游改布尔形态时唯一的报警器）
+    // ⇒ 它长期跑不起来等于探针不存在。纳入后立刻暴露该错误。
+    //
+    // 只纳入这一份（不把整个 `tests/e2e/**` 塞进来）：其余 e2e 未做类型检查，
+    // 一次性纳入会冒出与本文任务无关的诊断，属独立任务。
+    "tests/e2e/lobsterai-probe.e2e.spec.ts",
+    // ⚠️ 2026-12-12 补（deveco 接线审计 S4）：同 PR #114 那条「忘了 import、只有真跑
+    // e2e 才炸」的坑 —— 本探针此前**不在任何 tsconfig 的 include 里**，而它由
+    // vitest/esbuild 转译 ⇒ 类型层完全看不见。它恰是 deveco 的**真实端到端报警器**
+    //（目录漂移 / 续期链 / 会话复用），默认 `describe.skip`、只有 `DSH_DEVECO_E2E=1`
+    // 才跑 ⇒ 一个 ReferenceError 可以长期潜伏到有人打开闸门那一刻。只纳入这一份
+    //（不把整个 `tests/e2e/**` 塞进来），理由与上面 lobsterai 那条相同。
+    "tests/e2e/deveco-chat-probe.e2e.spec.ts",
     // ⚠️ 2026-11-02 三审新增的两份**刻意不纳入**（同一条判据：不碰生产类型的细节）：
     //   · `monkeycode-client-wiring.spec.ts` 是**源码字符串断言** —— 读
     //     `plugin-src/client/jet-hub.js` 与两个弹窗文件后做 `indexOf` / `slice`，
@@ -82,5 +134,41 @@
     //     纳入会冒出与该替身写法同源的 `TS2322`。
     // 若将来把替身换成真实类型（`import type { … } from '../../src/…'`），
     // 再一并纳入 —— 不要在这里半途而废地只纳一半。
-  ]
+    // ⚠️ 2026-11-17 补（PR #110 双审计返工）：`promotion-tooltip.spec.ts` 断言
+    //    `ModelPromotion['schedule']` 的**形状**（`validFrom` / `validUntil` 是 number、
+    //    `timezone` 是 string）以及 `promotionLifetimeText` 的返回是 `string | undefined`
+    //    —— 这些在 esbuild 转译下完全看不见，而这两条正是该模块存在的理由（时区腿 /
+    //    端点不含腿）。纳入后若有人把 `validUntil` 改成 `string` 立刻红。
+    "tests/unit/promotion-tooltip.spec.ts",
+    // ⚠️ 2026-11-18 补（GitHub PR #115 正向审计 P2-1）：纳入 `models.spec.ts` ——
+    //    它断言 `RemoteModel.description` 的**三态**（缺失 / 空串 / 非字符串一律
+    //    不落键）与 `model_desc` 的读取口径，esbuild 转译下这些形状完全看不见。
+    "tests/unit/models.spec.ts",
+    // #234 同一套换号流程用于日常离线回归和显式授权的付费实测。
+    "tests/buddy-flash-conversation.ts",
+    "tests/unit/buddy-flash-conversation.spec.ts",
+    "tests/unit/trae-agent-task.spec.ts",
+    "tests/e2e/trae-agent-task-probe.e2e.spec.ts",
+    "tests/e2e/buddy-flash-conversation.e2e.spec.ts",
+    // ⚠️⚠️ **`model-desc-row.spec.ts` 刻意不纳入**（同 PR，另一条判据）：
+    //    它 `await import('../../plugin-src/client/jet-hub.js')` —— 那是**无类型
+    //    声明的纯 JS 客户端源码** ⇒ 纳入立刻 `TS7016`（实测），与本 PR 的改动无关。
+    //    仓内同型的真渲染守卫（`jet-hub-panel-wiring.spec.ts`、`jet-hub-tdz.spec.ts`）
+    //    也都不在 include 里，理由相同。要纳入必须先给 `jet-hub.js` 补 `.d.ts`，
+    //    那是独立任务；在此之前它的守卫力靠「真渲染断言」而不是编译器。
+      // issue #292：403 access_rejected 分类与快速失败的行为级守卫（替身均带显式类型，零 TS 诊断）。
+    "tests/unit/trae-access-rejected.spec.ts",
+    // issue #295：DevEco QuotaExhausted 分类 / resetAt / 写标记 + 换号 + 重取会话。
+    "tests/unit/deveco-quota-rotation.spec.ts",
+    // 千问办公（QwenWork 国内/国际）新增模块单测：替身均带显式类型，严格检查零诊断。
+    "tests/unit/qwenwork-models.spec.ts",
+    "tests/unit/qwenwork-wiring.spec.ts",
+    "tests/unit/qwenwork-maas.spec.ts",
+    "tests/unit/qwenwork-oauth.spec.ts",
+    "tests/unit/qwenwork-auth.spec.ts",
+    "tests/unit/qwenwork-credits.spec.ts",
+    "tests/unit/qwenwork-tasks.spec.ts",
+    "tests/unit/qwenwork-protocol.spec.ts",
+    "tests/unit/qwenwork-adapter.spec.ts",
+]
 }

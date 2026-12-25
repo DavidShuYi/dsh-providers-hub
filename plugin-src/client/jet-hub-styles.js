@@ -91,6 +91,7 @@ const STYLES = `
 /* 腾讯 Marvis：占位图标自带蓝底 ⇒ 容器底色用白，避免与蓝底叠加偏色。 */
 .dim-jh-providerIcon.marvis { background: white; }
 .dim-jh-providerIcon.baizhi { background: white; }
+.dim-jh-providerIcon.qurwork { background: white; }
 .dim-jh-providerIcon.buddy { background: white; }
 .dim-jh-providerIcon.workbuddy { background: white; }
 .dim-jh-providerIcon.lobsterai { background: white; }
@@ -131,6 +132,7 @@ const STYLES = `
    ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
 .dim-jh-providerIcon.magicrew { background: transparent; }
 .dim-jh-providerIcon.doubao { background: transparent; }
+.dim-jh-providerIcon.today { background: white; }
 /* 聚合 provider：内联 SVG（三渠道汇聚），白底容器中显示清晰。
    ⚠️ 加这一条是必要的 —— 上面每家的 logoClass 都各自声明了背景，
       没有兜底规则，缺了会让聚合的图标容器**没有背景**（与其它行不一致）。 */
@@ -139,10 +141,23 @@ const STYLES = `
    故容器保持透明（与 zcode / officeace 同因：图标自己不透明，再叠白底是多余的）。
    ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
 .dim-jh-providerIcon.codely { background: transparent; }
+/* DevEco Code（华为开发者账号的内置模型通道）：**手绘内联 SVG**（华为蓝圆角方块 +
+   白色尖括号，见 provider-icons.js 的 DEVECO_ICON 注释），容器用白底，与 qurwork /
+   codearts 同款 —— 该 SVG 是 24 方图，在 30px 容器里居中留白，白底让它在深浅两种
+   主题下都保持同一块「白砖」外观、与相邻行一致。
+   ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
+.dim-jh-providerIcon.deveco { background: white; }
+/* 千问办公（国内 / 国际共用同一图标）：内联 SVG 自带蓝紫渐变圆角底 + Q 与星芒，
+   本身即完整图形，容器保持透明（与 zcode / officeace / codely 同因）。 */
+.dim-jh-providerIcon.qwenwork { background: transparent; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }
 .dim-jh-providerLabel strong { overflow: hidden; color: inherit; font-size: 14px; line-height: 20px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
+.dim-jh-provider[data-proxy-inherited='true'], .dim-jh-provider[data-proxy-tier] { grid-template-columns: 30px minmax(0, 1fr) auto; }
+.dim-jh-globalProxyMark { padding: 0 4px; border-radius: 4px; font-size: 10px; line-height: 16px; white-space: nowrap; color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, currentColor 10%, transparent); }
+.dim-jh-globalProxyMark[data-proxy-tier='channel'] { color: #0f766e; }
+.dim-jh-globalProxyMark[data-proxy-tier='direct'] { color: var(--dsw-alias-label-tertiary, #8f959e); }
 
 /* ── 供应商级一键开关（左侧 rail 的分组 + 行尾开关）── */
 /* 分组：与 rail 同为 grid，组之间留出间隔。分组只是展示分组，不改变声明顺序。 */
@@ -229,6 +244,11 @@ const STYLES = `
 .dim-jh-accountTag[data-tone="off"] { color: var(--dsw-alias-label-tertiary, #8f959e); background: rgb(143 149 158 / 12%); }
 /* 「限额中」标记：与 metaRow 的 warn 同色系，让「沉到底部的原因」一眼可辨。 */
 .dim-jh-accountTag[data-tone="warn"] { color: #b45309; background: rgb(227 116 0 / 12%); }
+/* 账号卡代理模式与层级徽章（注释内严禁出现反引号） */
+.dim-jh-accountProxyTag[data-proxy-tier='direct'] { color: var(--dsw-alias-label-secondary, #646a73); background: rgb(143 149 158 / 12%); }
+.dim-jh-accountProxyTag[data-proxy-tier='global'] { color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, currentColor 10%, transparent); }
+.dim-jh-accountProxyTag[data-proxy-tier='channel'] { color: #0f766e; background: rgb(15 118 110 / 12%); }
+.dim-jh-accountProxyTag[data-proxy-tier='account'] { color: #7c3aed; background: rgb(124 58 237 / 12%); }
 /* 状态徽章兼作启停开关（用户 2026-10-26：把底部「停用」按钮的功能合并进来）。
    ⚠️ 只加「可点」的观感，不动 data-tone 的配色 —— 绿 / 灰两态与合并前逐字一致。 */
 /* 用户反馈「不明显」（2026-10-26）：只给 cursor 不够 —— 胶囊本身太像一个
@@ -305,6 +325,26 @@ const STYLES = `
    ⚠️ 与 .dim-jh-badgeNotePart 同一套 tone 变量（深浅主题各自有定义）。 */
 .dim-jh-creditPoolPart { font-size: 11px; font-variant-numeric: tabular-nums; }
 .dim-jh-creditPoolPart[data-tone="ok"] { color: var(--dsw-alias-state-success-primary, #15803d); }
+/* ↑ 深绿 = 「永久」（服务端未给到期时间，永不按时间作废）。
+   ↓ 浅绿 = 「长期」（有到期日但 ≥15 天，还早）。两者**刻意不同深浅**：
+     本仓库 2026-10-12 的硬要求是「永久与长期必须能分辨」，否则用户分不出
+     哪些积分是永远不会作废的。⚠️ 与 .dim-jh-badgeNotePart 那份必须同改。
+   ⚠️ 混色比例 78% 是**对比度算出来的**（2026-11-18 用真实主题值实测，WCAG）：
+
+      | 主题 | 永久(ok) | 长期(okSoft@78%) | 短期(warn) | 临期(error) |
+      |---|---|---|---|---|
+      | 深色（实测 token） | **4.14** | 4.38 | 5.61 | 3.56 |
+      | 浅色（白底） | 5.02 | 4.56 | 5.02 | 4.77 |
+
+   ⚠️ **深色下「永久」4.14 与「临期」3.56 不达正文级，但那是既有值、不是本次引入**
+      （ok / error 这两行从 origin/master 起就一模一样，实测主题
+      --dsw-alias-state-success-primary = #2e8e52 是**填充亮色**而这里当 10px
+      文字色用）。本次只保证**新加的「长期」不比既有的「永久」更差**（4.38 > 4.14），
+      不顺手改既有配色 —— 那会让本 PR 混入无关的视觉变更。
+      如需彻底解决，应统一给四档换成「深色主题专用的文字色变量」（另开 issue）。
+   ⚠️ 78% 的选择：低于它则浅色跌破 4.5（55% 时仅 4.13）；高于它则与「永久」色距
+      缩到 25 以下、两档分不清。78% 是两侧都满足的唯一窗口。 */
+.dim-jh-creditPoolPart[data-tone="okSoft"] { color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 78%, var(--dsw-alias-label-tertiary, #8f959e)); }
 .dim-jh-creditPoolPart[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary, #b45309); }
 .dim-jh-creditPoolPart[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #d93025); }
 .dim-jh-creditPoolPart[data-tone="muted"] { color: var(--dsw-alias-label-tertiary, #8f959e); }
@@ -345,6 +385,8 @@ const STYLES = `
    别单独占一行」）。⚠️ 只有传了 actions 的调用方才带这个类名 —— 其余
    provider 的 .dim-jh-metaRow 仍是两列，逐字不变。 */
 .dim-jh-metaRow--actions { grid-template-columns: 52px minmax(0, 1fr) auto; }
+.dim-jh-accountMeta--modelscope > .dim-jh-metaRow { grid-template-columns: 64px minmax(0, 1fr); }
+.dim-jh-accountMeta--modelscope > .dim-jh-metaRow--actions { grid-template-columns: 64px minmax(0, 1fr) auto; }
 /* 挂进积分行后就不再需要「独立成行」的那些装饰（上边距 / 分隔线），
    否则会在按钮上方多出一条线并撑高行距。
    align-self: center 覆盖 metaRow 的 baseline —— 按钮是 flex 容器，
@@ -376,6 +418,7 @@ const STYLES = `
      ⚠️ grid-template-areas 比数格子稳：三列变两行时不用重算列宽。
      ⚠️ align-items: start 覆盖基础规则的 baseline —— 窄容器下 dt / dd /
      按钮组各自独占一格，baseline 会让空标签把行高撑歪。 */
+  .dim-jh-accountMeta--modelscope > .dim-jh-metaRow--actions,
   .dim-jh-metaRow--actions {
     grid-template-columns: 52px minmax(0, 1fr);
     grid-template-areas:
@@ -420,15 +463,10 @@ const STYLES = `
    ⚠️ 2026-11-05 之前它是页头下方的**下拉卡片**（.dim-jh-checkinPanel，
    配 .dim-jh-checkinWrap 做定位锚点）；页头整个删掉、四个按钮搬进侧边栏
    底部之后，那五条规则全部失去 DOM 对应，已删除。 */
-.dim-jh-settingsSection { display: flex; flex-direction: column; gap: 8px; }
-.dim-jh-settingsSectionTitle { font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
-/* 分区之间的分隔线：设置弹窗现在有 5 个分区（供应商 / 定时签到 / 备份恢复 /
-   渠道原生搜索 / 思考强度），只靠 gap 已经分不清边界（用户 2026-11-11 报障
-   「设置界面怎么出现下拉条了」时，视觉上也正是一整片挤在一起）。
-   ⚠️ 用 border-top 而不是加 margin：margin 会让「内容超限」更早发生，
-   而这里要的恰恰是把同样的内容**排得更紧、更清晰**。
-   首个分区不画线（:first-child），否则顶部多一条悬空横线。 */
-.dim-jh-settingsSection + .dim-jh-settingsSection { padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-settingsSection { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-settingsSectionTitle { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+/* 分区之间的分隔：每个分区使用独立圆角边框卡片，卡片间留 12px 间距（注释内严禁出现反引号）。 */
+.dim-jh-settingsSection + .dim-jh-settingsSection { margin-top: 12px; }
 /* 开关 + 文字的一行（可点区只包开关与文字，不包整行 —— 同 .dim-jh-checkinToggle
    的既有口径：包整行会让行尾空白也变成命中区）。 */
 /* ⚠️ 允许换行：文案较长，窄弹窗下必须能折到第二行，否则会把弹窗撑出横向滚动条
@@ -475,6 +513,10 @@ const STYLES = `
    ⚠️ 本文件整体是 JS 模板字符串，注释里绝不能出现反引号（本行因此红过多次）。 */
 .dim-jh-iconTextBtn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .dim-jh-iconTextBtn svg { display: block; flex: none; }
+/* 渠道代理与模型相邻；与其余页头按钮统一边框、圆角、间距和悬停效果。 */
+.dim-jh-channelModelActions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
+.dim-jh-proxyModeDot { box-sizing: border-box; width: 6px; height: 6px; flex: none; border: 1px solid currentColor; border-radius: 50%; }
+.dim-jh-channelProxyBtn[data-proxy-mode='proxy'] .dim-jh-proxyModeDot { color: var(--dsw-alias-brand-primary, #1677ff); background: currentColor; }
 /* 加载态：图标自转（「刷新积分」换图标后没有文字可换，只能靠动效表达进行中）。
    ⚠️ 必须尊重 prefers-reduced-motion —— 前庭功能敏感的用户会被旋转动画伤到，
    这是无障碍硬要求，不是可选项。降级后仍有 .dim-jh-btn:disabled 的 .5 透明度可辨识。
@@ -748,8 +790,24 @@ const STYLES = `
    于是列表区开始滚动。这里只改设置弹窗这一处，**不动 .dim-jh-modal 的通用上限**
    —— 其它弹窗（模型中心等）内容本来就少，抬高它们会让空弹窗显得突兀。
    ⚠️ 仍保留滚动能力（overflow 在 .dim-jh-modalBody 上不变）：窗口很矮时
-   （笔记本 768p）必须还能滚，否则底部按钮会被裁掉、用户点不到「完成」。 */
-.dim-jh-settingsModal { max-height: min(760px, calc(100vh - 48px)); }
+   （笔记本 768p）必须还能滚，否则底部按钮会被裁掉、用户点不到「完成」。
+   2026-11-23 第一次：新增「登录授权」分区后又出现下拉条 ⇒ 高度上限 760 → 940。
+   2026-11-23 第二次（用户要求）：宽度 780 → **840**；并给弹窗加一个**明显的边界**，
+   直接参考「档次窗口」（.dim-jh-windowModal）那两条 ——
+   ① 实边框 1px border-l2（暗色主题下最可靠的「窗口边界」）；
+   ② 内描边 inset 半透明白（浅色主题下 border-l2 太淡，第二道保险）。
+   ⚠️ 只加在设置弹窗上，**不动通用 .dim-jh-modal** —— 其它弹窗没报障，
+      统一改会扩大回归面（与 .dim-jh-windowModal 的注释同一取向）。
+   ⚠️ 分区间距**保持 8/10**（用户明确要求，不做紧凑化）。
+   ⚠️ 840 是宽度上限，不是固定宽：窄窗口仍按 min(840px, 100%) 收缩。 */
+.dim-jh-settingsModal {
+  width: min(840px, 100%);
+  max-height: min(940px, calc(100vh - 48px));
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent),
+    0 16px 48px rgba(0, 0, 0, 0.38);
+}
 /* 列表区独立滚动：头部与说明固定，模型多时只滚中间 */
 /* ⚠️ overflow-x: hidden 是**兜底**，不是主修复（主修复见下方 grid 的 minmax）。
    没有它时，任何一行的偶然溢出都会让整个弹窗出现横向滚动条，而横向滚动条会把
@@ -758,6 +816,8 @@ const STYLES = `
    本次就因此构建失败过一次）—— 说明 CSS 属性时一律不加反引号。 */
 .dim-jh-modalBody { flex: 1 1 auto; min-height: 0; margin-top: 10px; overflow-y: auto; overflow-x: hidden; }
 .dim-jh-modalBody .dim-jh-empty { padding: 24px; }
+.dim-jh-settingsModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-settingsModal .dim-jh-modalBody { padding-right: 4px; }
 
 /* 每行一个模型：左侧名称 + id，右侧开关 */
 /* ⚠️ grid-template-columns: minmax(0, 1fr) 是**必须的**，不能省。
@@ -803,6 +863,20 @@ const STYLES = `
    16px 宽的柄会顶着模型名，缩到 14px 并把 gap 让出来。 */
 .dim-jh-modal .dim-jh-modelRow .dim-jh-dragHandle { width: 14px; }
 .dim-jh-modelInfo { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+/* 模型介绍（2026-11-17）：独占第二行。
+   ⚠️ flex-wrap **只在有介绍的行上开**（.dim-jh-modelInfo[data-desc="true"]）：
+   这个类是共享的，网关弹窗与供应商开关弹窗的每一行也用，它们没有第二行子元素，
+   不该被本家需求顺带改变换行行为（远场风险为零才是零）。
+   ⚠️ flex: 0 0 100% 是**承重**的 —— 父容器允许换行 + 本元素占满一行 ⇒ 自然换行。
+   这样不需要给 .dim-jh-modelInfo 改成列方向、也不需要包一层容器（包裹会把
+   name/id 从**直接子元素**变成孙元素，而 model-benefit-hint.spec.ts 的
+   「角标在 id 之前」读的正是直接子元素顺序）。
+   ⚠️ 没有介绍的模型这一格根本不存在（客户端判 undefined 不渲染）⇒ 行高与旧版一致。
+   颜色/字号用行尾灰字口径，与 .dim-jh-modelId 拉开层级。
+   ⚠️ 注释里**不许**出现反引号：本文件是内联在 JS 模板字符串里的，一个反引号
+   就会终止字符串，esbuild 会报 "Expected \";\" but found ..."（已踩过一次）。 */
+.dim-jh-modelInfo[data-desc="true"] { flex-wrap: wrap; }
+.dim-jh-modelDesc { flex: 0 0 100%; min-width: 0; overflow: hidden; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); text-overflow: ellipsis; white-space: nowrap; }
 /* 名称与 id 都必须能收缩（min-width: 0 + 可收缩的 flex-basis），否则长内容会
    顶宽整行。展示名优先保留，故 id 另加 max-width 上限。
    ⚠️ id 早期是 flex: none（拒绝收缩）—— 那正是「开关被挤出可视区」最直接的成因。 */
@@ -1184,31 +1258,54 @@ const STYLES = `
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   统计组（2026-11-11 用户第三次修正：「统计信息放在行中间」）
+   统计组（2026-11-11 用户第三次修正：「统计信息放在行中间」；
+            2026-11-16 第四次修正：「统计信息往右移，给左边腾空间」）
 
    账号行与模型行**共用同一个组**，保证「次数 / 首字 / 总处理」三列在整棵树里
    纵向对齐。
 
+   ## 2026-11-11 那版的取舍（已废）
+
    改前：每个统计格各自 margin-left: auto ⇒ 被推成「各自最右」，
         而每组内容宽度不同 ⇒ 「次数」起始位置参差不齐（实测 4 种位置：
         714 / 720 / 726 / 732），账号名后面留一大片空白。
+    ⇒ 改成「整组固定 460px + margin-left: auto 推右 + 组内左对齐」。
 
-   改后：整组固定 460px、margin-left: auto 推到右边、**组内左对齐**
-        ⇒ 所有行的「次数」从同一条竖线开始（实测全部 510px）。
-        组内的「总处理」再用 margin-left: auto 顶到组尾，保持右缘也齐。
+   ## ⚠️⚠️ 为什么现在去掉固定 460px（用户 2026-11-16 报障）
 
-   ⚠️ 460px 是实测出来的：最长的「首字 10.76s · P50 233.2 tok/s」约 175px +
-      「338 次」约 45px + 「总处理 106.35M」约 100px + 两个 8px 间隙 ≈ 336px，
-      给到 460px 是为了**长文本不折行**且组不贴边。
-   ⚠️ 窄屏（<700px）会把组宽收窄，见媒体查询。
+   460px 是**写死**的，而实测三格内容只需约 336px
+   （最长的「首字 10.76s · P50 233.2 tok/s」约 175px + 「338 次」约 45px
+    + 「总处理 106.35M」约 100px + 两个 8px 间隙）⇒ **白占 124px**。
+   这 124px 本可以给左边的「账号 → 模型」信息区。
+   面板越窄，这 124px 的浪费越致命（右侧栏 400px 时占了 31% 宽度）。
+
+   ## 现在怎么做
+
+   - flex: 0 1 auto：宽度由**内容**决定，且**允许收缩**（原来 flex: none 不让步）；
+   - margin-left: auto：整组仍然推到右侧（保持原设计的「组整体靠右」）；
+   - **三格的完整性分优先级**（用户 2026-11-16 明确要求）：
+     「次数」与「总处理」**永远完整**，「首字·速率」在空间不足时才省略
+     —— 前两个是扫一眼要的，第三个是细节。
+
+   ⚠️ 窄屏（<700px）与右侧栏（@container）另有收窄规则，见下方媒体查询。
    ══════════════════════════════════════════════════════════════════════════ */
 .dim-jh-ledgerStatGroup {
   display: flex; align-items: baseline; gap: 8px;
-  flex: none; margin-left: auto; width: 460px;
+  /* ⚠️ 从 flex: none + width: 460px 改成内容自适应 + 可收缩。 */
+  flex: 0 1 auto; margin-left: auto; min-width: 0;
 }
-/* 组内最后一格（总处理）顶到组尾 ⇒ 各行的「总处理」右缘仍然对齐。 */
+/* ⚠️⚠️ 「总处理」与它左边那格之间**必须留出视觉间距**（用户 2026-11-16 两次报障：
+   「统计信息太靠近总处理」「再左移一点，让它跟总处理间隔多一些」）。
+   根因：margin-left: auto 会把剩余空间全吸到左侧，于是 gap: 8px 在视觉上等于
+   「贴着」—— auto margin 吸走了本该是 gap 的空间。
+   ⇒ 给一个**最小**左间距，同时保留 auto（组够宽时仍顶到组尾、右缘对齐）。
+   ⚠️ 用户第二次要求「再左移一点」⇒ 由 20px 加到 32px。 */
 .dim-jh-ledgerStatGroup > .dim-jh-ledgerModelTokens,
-.dim-jh-ledgerStatGroup > .dim-jh-ledgerAccountSum { margin-left: auto; }
+.dim-jh-ledgerStatGroup > .dim-jh-ledgerAccountSum {
+  margin-left: auto;
+  /* 左侧至少留 32px：视觉上「首字·速率」与「总处理」明确分开。 */
+  padding-left: 32px;
+}
 
 /* ── 第三层：模型（内容）—— 缩进 54px，最暗最小，带 ↳ 前导 ──
    ⚠️ ↳ 用 ::before 而不是塞进文本节点：它是纯装饰，不该被复制/导出/读屏念出来
@@ -1228,8 +1325,27 @@ const STYLES = `
 .dim-jh-ledgerModelName { flex: 1 1 auto; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); overflow-wrap: anywhere; }
 .dim-jh-ledgerModelReq { flex: none; font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-tertiary, #8f959e); white-space: nowrap; }
 .dim-jh-ledgerModelTokens { flex: none; font-size: 11.5px; line-height: 17px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-primary, #1f2329); white-space: nowrap; }
-/* 均值格（首字 · 速率）：三级汇总行（渠道/账号/模型）共用，等宽数字对齐。 */
-.dim-jh-ledgerPerf { flex: none; font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-tertiary, #8f959e); white-space: nowrap; }
+/* 均值格（首字 · 速率）：三级汇总行（渠道/账号/模型）共用，等宽数字对齐。
+   ⚠️⚠️ **它是统计组里唯一可收缩的一格**（用户 2026-11-16 定案）。
+   优先级从高到低：**总处理 > 次数 > 首字·速率**。
+   - 空间够时：按内容自然宽度完整显示（上限 200px，实测最长 175px ⇒ 放得下）；
+   - 空间不够时：**只有它收缩**（flex-shrink: 1 + min-width: 0），
+     「总处理」与「次数」都是 flex: none ⇒ **永远不会被挤出容器**。
+
+   ⚠️⚠️ 这里踩过两次**方向相反**的坑，都记下来：
+   ① 最初 flex: none + max-width: 132px：132px 小于内容所需（175px）
+      ⇒ 明明有空间也被省略（用户报障「怎么就省略不显示完整了」）。
+   ② 我一度改成 flex: none + max-width: 200px：perf 不再省略了，
+      但**统计组整体无法收缩** ⇒ 整组溢出容器 ⇒ **最右边的「总处理」被裁掉**
+      （用户报障「总处理怎么会被顶走了」）。
+   ⇒ 正确组合是「perf 可收缩（0 1 auto）+ 200px 上限」：
+      空间够就完整、不够就它让位，总处理始终保住。 */
+.dim-jh-ledgerPerf {
+  flex: 0 1 auto; min-width: 0; max-width: 200px;
+  font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary, #8f959e);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 /* ── 历史视图（第 4 期）：GitHub 风格每日用量格 + 展开的日聚合树 ── */
 .dim-jh-ledgerSection { margin-bottom: 14px; }
 .dim-jh-ledgerSectionTitle { font-size: 13px; line-height: 19px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); margin-bottom: 6px; }
@@ -1256,9 +1372,27 @@ const STYLES = `
 /* 明细表：紧凑小字；模型列允许换行（长 wire 名不能截断 —— 网关弹窗同一条教训）。
    账号列（9 列版新增）**截断而不是换行**：账号名是给人认人的标签，
    换行会把整张表的行高撑乱；完整值靠 title 悬停（用户决策 Q2-A）。
-   ⚠️ max-width 与列宽（LEDGER_ENTRY_COLUMNS 里 account 的 172px）是两回事：
+   ⚠️ max-width 与列宽（LEDGER_ENTRY_COLUMNS 里 account 的 12.68% + @container 上下限
+   88px / 172px）是两回事：
    列宽由 colgroup 决定，这里只是**兜底不让它撑破**（colgroup 缺失或旧产物时）。 */
 .dim-jh-ledgerTable .dim-jh-ledgerEntryAccount { max-width: 172px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ⚠️⚠️ 账号列的**基础宽度**必须在本文件里，不能挂在 col 元素的内联 style 上
+   （PR #94 正向审计 P1-1）：内联 style 的层叠权重恒压过下面的 @container /
+   @media 覆盖（它们没有 !important）⇒ 88px / 172px 的上下限会**全部失效**。
+   col 只负责挂类名；宽度这里给基础值、下面按容器分段覆盖。
+   ⚠️ 选择器**不要**加 .dim-jh-ledgerTable 前缀 —— 那会把特异性抬到 (0,2,1)，
+   反过来压过下面 (0,1,1) 的分段覆盖，上下限照样失效。
+   ⚠️ 本文件是 JS 模板字符串：注释里**禁止反引号**（会提前闭合模板）。 */
+col.dim-jh-ledgerColAccount { width: 12.68%; }
+/* ⚠️⚠️ **模型格必须单行 + 省略号**（用户 2026-11-16 报障：窄面板下模型名断成 4 行）。
+   原先这一格**没有 white-space: nowrap** ⇒ 宽度不够时浏览器自由换行，
+   trae/deepseek-v4.1-flash 被折成 trae/deep / seek-v4. / 1-flash 三行。
+   配合 LEDGER_ENTRY_COLUMNS 里账号列的**纯百分比 12.68%** + @container 上下限
+   （88px / 172px；⚠️ clamp/calc 在 col 上会被静默忽略，别改回去），
+   到下限后不再缩、改由省略号截尾部 —— 悬停 title 看完整值。
+   ⚠️ 本文件是 JS 模板字符串：注释里**禁止反引号**（会提前闭合模板，
+   esbuild 报 Expected ";" but found ... 并把指针指到注释那一行）。本轮又踩了一次。 */
+.dim-jh-ledgerTable .dim-jh-ledgerEntryModel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dim-jh-ledgerEntryTools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 12px 0 5px; }
 .dim-jh-ledgerEntryTools strong { margin-right: 2px; font-size: 13px; color: var(--dsw-alias-label-primary, #1f2329); }
 .dim-jh-ledgerEntryCount { margin-right: auto; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -1319,6 +1453,16 @@ const STYLES = `
   .dim-jh-ledgerPaneBody .dim-jh-ledgerSearch { flex-basis: 100%; }
   .dim-jh-ledgerPaneBody .dim-jh-ledgerSelect { flex: 1 1 30%; max-width: none; }
   .dim-jh-ledgerPaneBody .dim-jh-ledgerHeatmapWrap { overflow-x: auto; }
+  /* ⚠️⚠️ 账号列的**下限**（用户 2026-11-16 明确要求：
+     「要给帐号增加最大宽度限制呀，模型列就不需要了」）。
+     colgroup 里写的是纯百分比 12.68%（clamp/calc 在 col 上会被静默忽略，
+     详见 jet-hub.js 的 LEDGER_ENTRY_COLUMNS 注释），百分比本身没有上下限，
+     故在这里按容器宽度分段锁死：
+       - 窄容器（<720px）：12.68% 会掉到 90px 以下，账号名开始不可读 ⇒ 锁 88px
+       - 宽容器：交给 12.68% 自然计算，上限 172px 由下面的 @container 覆盖
+     ⚠️ **只约束账号列**：模型列必须继续吃掉全部剩余宽度（不设 max-width），
+        否则长模型名会被无谓截断。 */
+  .dim-jh-ledgerPaneBody .dim-jh-ledgerTable col.dim-jh-ledgerColAccount { width: 88px; }
   /* ══════════════════════════════════════════════════════════════════════════
      以下四条是给**本 PR 新增的「账号」列**配套的窄屏规则。
 
@@ -1339,11 +1483,20 @@ const STYLES = `
      tests/unit/ledger-pane-chrome.spec.ts:405 的既有契约（8 列定宽明细表靠它裁），
      改成 auto 会让那条契约红 —— 而且明细表本来就有自己的
      .dim-jh-ledgerTableScroll 横向滚动容器。 */
-  .dim-jh-ledgerPaneBody .dim-jh-ledgerStatGroup { width: 300px; max-width: 100%; gap: 6px; }
-  .dim-jh-ledgerPaneBody .dim-jh-ledgerStatGroup .dim-jh-ledgerPerf { max-width: 132px; overflow: hidden; text-overflow: ellipsis; }
+  /* ⚠️ 2026-11-16：统计组已从「写死 460px」改成**内容自适应 + 可收缩**
+   * （见上方 .dim-jh-ledgerStatGroup 的注释），故这里**不再需要** width: 300px
+   * 的覆盖 —— 组宽天然跟着内容走、且不会再超出容器。
+   * 只保留 gap 收窄（窄面板里 8px 间隙相对更显眼）。
+   * ⚠️ 但要显式 max-width: 100% 兜底：三格内容在极窄时仍可能超宽。 */
+  .dim-jh-ledgerPaneBody .dim-jh-ledgerStatGroup { max-width: 100%; gap: 6px; }
+  .dim-jh-ledgerPaneBody .dim-jh-ledgerStatGroup .dim-jh-ledgerPerf { max-width: 200px; }
   .dim-jh-ledgerPaneBody .dim-jh-ledgerAccount { margin-left: 14px; }
   .dim-jh-ledgerPaneBody .dim-jh-ledgerModel { padding: 2px 0 2px 26px; }
-  .dim-jh-ledgerPaneBody .dim-jh-ledgerTable .dim-jh-ledgerEntryAccount { max-width: 72px; }
+  /* ⚠️ 账号列宽度由 colgroup 的**纯百分比 12.68%** 决定（+ @container 上下限，
+     见下方 col.dim-jh-ledgerColAccount），这里**不再压到 72px**：
+     72px 低于 88px 下限 ⇒ 账号名会被截成 abc***…。
+     与列宽方案的「两列一起收缩、到下限就停」保持一致。 */
+  .dim-jh-ledgerPaneBody .dim-jh-ledgerTable .dim-jh-ledgerEntryAccount { max-width: 172px; }
   /* 9 列定宽必然超宽 ⇒ 横向滚动，而不是压缩各列（压缩会让数字列对不齐）。 */
   .dim-jh-ledgerPaneBody .dim-jh-ledgerTableScroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 }
@@ -1356,22 +1509,57 @@ const STYLES = `
   .dim-jh-ledgerSelect { flex: 1 1 30%; max-width: none; }
   .dim-jh-ledgerTable { font-size: 10px; }
   .dim-jh-ledgerTable th, .dim-jh-ledgerTable td { padding: 3px 2px; overflow-wrap: anywhere; }
-  /* 窄屏 9 列：账号列再收窄，其余列让位（模型列本来就允许换行）。 */
-  .dim-jh-ledgerTable .dim-jh-ledgerEntryAccount { max-width: 72px; }
+  /* 窄屏 9 列：账号列宽度由 colgroup 的**纯百分比 12.68%** 决定
+     （clamp/calc 在 col 上会被浏览器静默忽略，详见 jet-hub.js 的列定义注释）。
+     ⚠️ 这里**不能**再写 max-width: 72px —— 72px 低于 88px 下限，
+     会把账号名截成 abc***…，与「到下限就停」的方案冲突。 */
+  .dim-jh-ledgerTable .dim-jh-ledgerEntryAccount { max-width: 172px; }
   /* ⚠️ 窄屏必须收窄三层缩进：宽屏的 30/54px 在 <700px 时会把模型名
      （deepseek-v4.1-flash 这类长名）挤成三行、把行高撑乱。
      缩进减半后层级仍然看得出来（14/26px 相对 0 仍然错开），只是不再浪费宽度。 */
   .dim-jh-ledgerAccount { margin-left: 14px; }
   .dim-jh-ledgerModel { padding: 2px 0 2px 26px; }
-  /* ⚠️ 窄屏统计组必须收窄：460px 在 <700px 会把账号名挤没（甚至撑出横向滚动）。
-     收窄到 300px 并允许组内「首字」格省略 —— 数字仍对齐，长文本靠 title 悬停看全。 */
-  .dim-jh-ledgerStatGroup { width: 300px; max-width: 100%; gap: 6px; }
-  .dim-jh-ledgerStatGroup .dim-jh-ledgerPerf { max-width: 132px; overflow: hidden; text-overflow: ellipsis; }
+  /* ⚠️ 2026-11-16：统计组改成内容自适应后，这里**不再需要** width: 300px
+     （那会把组强行拉到 300px、与「按内容收缩」冲突）。只收窄 gap 并兜底 max-width。 */
+  .dim-jh-ledgerStatGroup { max-width: 100%; gap: 6px; }
+  /* 窄屏下「首字·速率」格最多 200px（用户 2026-11-16：「怎么就省略不显示完整了」
+     ⇒ 由 132px 放宽到 200px，实测最长的「首字 10.76s · P50 233.2 tok/s」约 175px，
+     200px 足够完整显示）。
+     ⚠️ 「次数」「总处理」两格**不加 max-width** —— 用户要求它们永远完整。 */
+  .dim-jh-ledgerStatGroup .dim-jh-ledgerPerf { max-width: 200px; }
   /* ⚠️ 窄屏 9 列 + 固定像素列宽必然超宽：**横向滚动**而不是压缩各列。
      压缩会把 9 列一起挤变形（数字列对不齐、模型名断成三行），比横向滚动更糟。
      只给明细表加滚动容器，不影响上面的汇总卡。 */
   .dim-jh-ledgerTableScroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 }
+
+/* ⚠️⚠️ 账号列的**上限 172px**（用户 2026-11-16 要求「给帐号增加最大宽度限制」）。
+   账号列宽度是纯百分比 12.68%（clamp/calc 在 col 上会被静默忽略，
+   详见 jet-hub.js 的 LEDGER_ENTRY_COLUMNS 注释），百分比会随容器无限增长：
+   820px 弹窗时 12.68% ≈ 104px（还算合理），但 1400px 宽屏时会到 177px、
+   1600px 时到 203px —— 账号名最多 25 字符，再宽就是浪费。
+   ⇒ 用 @container 在容器够宽时锁死 172px（与改前的固定值一致）。
+   ⚠️ 只锁账号列：模型列**刻意不设上限**（它要吃满剩余宽度）。 */
+@container (min-width: 1360px) {
+  .dim-jh-ledgerPaneBody .dim-jh-ledgerTable col.dim-jh-ledgerColAccount { width: 172px; }
+}
+/* ⚠️⚠️ 这里**刻意没有** 那条「@media (min-width: 1400px) 锁 172px」的规则
+   （PR #94 对抗审计 P2-2。旧版长成两行：媒体查询 + col 选择器。）两个问题都必须
+   记下来，否则将来有人会「顺手加回来」：
+
+   1. **弹窗根本用不到这个上限**：弹窗外壳是 .dim-jh-modal--ledger，
+      宽度是 min(960px, 100%) ⇒ 12.68% 最多 121.7px，**永远够不到 172px**。
+      那条媒体查询按**视口**宽（≥1400）触发，与弹窗宽度无关 ⇒
+      在 1600px 视口的机器上会把 960px 弹窗里的账号列从 122px 顶到 172px，
+      **比按比例还宽 41%**，白吃模型列的空间。
+   2. **视口宽不是面板宽的代理**：右侧栏是视口的 45%，1600px 视口下
+      栏宽约 720px ⇒ 12.68% ≈ 91px，而那条媒体查询会把它顶到 172px
+      （占栏宽 24%）。面板的真实宽度只有容器自己知道 ⇒
+      上限只能由 @container 表达。
+
+   ⇒ 结论：**pane 外壳靠上面那条 @container（min-width: 1360px），
+   弹窗靠 min(960px, 100%) 这个上限本身**，两条路径都不需要按视口的
+   媒体查询。⚠️ 本文件是 JS 模板字符串：注释里**禁止反引号**。 */
 
 /* ── 模型列表的「计费/来源」分组（订阅 / 免费 / Cline Cloud / 按量计费）──
    分组由 model-groups.js 的纯函数决定（判据见其模块注释）；这里只管观感。
@@ -1410,7 +1598,8 @@ const STYLES = `
    token **不报错**，静默取 fallback #fff，于是深色模式下变成「浅色文字 + 白底」，
    文字完全看不见（用户报障）。这里对齐官方 Input 原语用的 bg-layer-1，
    并去掉 fallback 以免再次掩盖 token 拼错。 */
-.dim-jh-input { box-sizing: border-box; width: 100%; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; color: var(--dsw-alias-label-primary); }
+.dim-jh-input { box-sizing: border-box; width: 100%; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; color: var(--dsw-alias-label-primary); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, var(--dsw-alias-border-l2, #d0d3d9)); }
 .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 20%, transparent); }
 /* placeholder 用官方 Input 的 dimmed 色：默认色在深色模式下对比度不足。 */
 .dim-jh-input::placeholder { color: var(--dsw-alias-label-dimmed); }
@@ -1433,7 +1622,313 @@ const STYLES = `
 .dim-jh-modePick { display: flex; flex-direction: column; margin: 4px 0 8px; }
 .dim-jh-modePick input[type="radio"] { margin: 0; accent-color: var(--dsw-alias-brand-primary, #1677ff); }
 /* 弹窗底部动作区：右对齐（生成/确认按钮） */
+
+/* ===== 分档窗口弹窗（2026-11-19）===== */
+/**
+ * 弹窗宽度 560px（与通用弹窗一致）：两行输入 + 三行预览 + 徽标，
+ * 需要足够宽度让「输入框 + 天 + 覆盖 N 个账号」在一行里排开。
+ * ⚠️ min-height 压回 0：通用弹窗的 300px 是为「列表变短防跳动」设的，
+ *    本弹窗内容固定，压回 0 可让高度随内容自适应（不留大片空白）。
+ */
+/**
+ * ★ **弹窗与背景的视觉区分**（用户 2026-11-20 报障：
+ * 「档次窗口跟背景颜色没有什么区分，需要给窗口加一个边界边框，显眼区分一下」）。
+ *
+ * ## 为什么原来分不清
+ *
+ * .dim-jh-modal 的底色是 --dsw-alias-bg-layer-1，而宿主面板背景也接近这个色
+ * ⇒ 深色主题下两者**几乎同色**；它唯一的区分手段是 box-shadow: 0 16px 48px，
+ * 而阴影在暗背景上**几乎看不见**（黑色阴影叠在近黑底上）。
+ *
+ * ## 三条加固（缺任一条在暗色主题下都不够）
+ *
+ * 1. **实边框** 1px solid --dsw-alias-border-l2：最直接的「窗口边界」；
+ * 2. **更深的遮罩**（rgba(0,0,0,.32) → .5）：让弹窗外的区域明显压暗，
+ *    这是「弹窗浮起」最强的视觉信号；
+ * 3. **内描边** inset 0 0 0 1px 半透明白：让边框在**浅色主题**下也看得见
+ *    （浅色下 border-l2 本身已经很淡）。
+ *
+ * ⚠️ 只加在 .dim-jh-windowModal 上，**不动通用 .dim-jh-modal** ——
+ *    其它弹窗（模型列表 / 备份 / 额度）用户没报障，统一改会扩大回归面。
+ */
+.dim-jh-windowModal {
+  min-height: 0;
+  /* ① 实边框：暗色主题下最可靠的「窗口边界」 */
+  border: 1px solid var(--dsw-alias-border-l2);
+  /* ② 内描边：浅色主题下的第二道保险（border-l2 在浅色下太淡） */
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent),
+    0 16px 48px rgba(0, 0, 0, 0.38);
+}
+/* ③ 该弹窗的遮罩再压暗一档（与上面同一条需求） */
+.dim-jh-modalOverlay:has(> .dim-jh-windowModal) {
+  background: rgba(0, 0, 0, 0.5);
+}
+/**
+ * 单个输入行：色点 + 标签 + 输入框 + 单位 + 覆盖徽标，**全部同一行**。
+ * ⚠️ flex-wrap: nowrap：徽标掉到下一行会让两行的对齐关系变乱
+ *    （用户要求「在红色框里面分别用红色和黄色写明覆盖多少个帐号」= 紧贴输入）。
+ */
+.dim-jh-windowField { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+
+/* ===== 子代理设置（2026-11-23）===== */
+/*
+ * 与「分档窗口」同一视觉体系：金色分区标题 + 虚线分隔。
+ * ⚠️ 注释里不写反引号与尖括号：本文件整体是模板字符串，
+ *    反引号会提前闭合字符串（真实构建失败，本仓踩过）。
+ */
+.dim-jh-subagentSection {
+  border-top: 1px dashed var(--dsw-alias-border-l2);
+  margin: 12px 0 10px;
+  padding-top: 10px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.dim-jh-subagentTitle {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11px; font-weight: 700;
+  color: #b8860b;
+}
+.dim-jh-subagentNew {
+  padding: 0 5px; border-radius: 4px;
+  font-size: 9px; font-weight: 600;
+  color: var(--dsw-alias-brand-primary, #1677ff);
+  background: rgba(76, 141, 255, 0.16);
+}
+.dim-jh-subagentLabel { font-size: 11px; font-weight: 600; }
+/* 五按钮分段控件：等宽，紧贴一行 */
+.dim-jh-subagentSeg {
+  display: flex;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.dim-jh-subagentSegBtn {
+  flex: 1; min-width: 0;
+  padding: 5px 2px;
+  font: inherit; font-size: 10.5px;
+  border: 0;
+  border-right: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dim-jh-subagentSegBtn:last-child { border-right: 0; }
+.dim-jh-subagentSegBtn[data-on="true"] {
+  background: var(--dsw-alias-brand-primary, #1677ff);
+  color: var(--dsw-alias-label-primary-foreground, #fff);
+  font-weight: 600;
+}
+.dim-jh-subagentSegBtn:disabled { opacity: 0.45; cursor: default; }
+/* 提示：一行，超长省略（用户要求「不要超过一行」） */
+.dim-jh-subagentHint {
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 「固定帐号」的账号选择行 */
+.dim-jh-subagentFixed {
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+.dim-jh-subagentFixedLabel {
+  flex: none; font-size: 10.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dim-jh-subagentSelect {
+  flex: 1; min-width: 0;
+  padding: 4px 6px;
+  font: inherit; font-size: 11px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-layer-3);
+  color: var(--dsw-alias-label-primary);
+}
+/* 模型 + 思考强度 同一行 */
+.dim-jh-subagentModelRow { display: flex; gap: 7px; align-items: center; }
+.dim-jh-subagentSelectWide { flex: 1; }
+.dim-jh-subagentEffort { flex: 0 0 112px; }
+/*
+ * 「该模型无思考档位」的提示（2026-11-24）。
+ *
+ * ⚠️ 用 warn 色（不是 tertiary 灰）：这是**用户需要知道的信息**
+ *    （他选了模型却没有强度可选，会以为功能坏了）。
+ * ⚠️ 不写回退值：本仓纪律 —— 回退值只允许 baseline 表里那 6 个。
+ */
+.dim-jh-subagentNoEffort {
+  flex: none;
+  font-size: 10px;
+  color: var(--dsw-alias-state-warn-primary);
+  white-space: nowrap;
+  cursor: help;
+}
+
+/* ★★★ 2026-11-27：flex-wrap 从 nowrap 改成 **wrap**（用户定稿第 5 条）。
+ * 原因：这一行现在多了「剩余< [阈值] 积分」三段，窄屏（400px）下放不下。
+ * 定稿要求：**徽标降第二行，输入框不压缩**。
+ * ⚠️ 不能改成「压缩输入框」—— 52px 已是「36500」的下限（内容区 38px），
+ *   再压会把数字截断成「3650」，用户看不出自己设的是什么。 */
+.dim-jh-windowLabel { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dim-jh-windowDot { width: 8px; height: 8px; flex: none; border-radius: 999px; }
+.dim-jh-windowDot[data-tone="imminent"] { background: var(--dsw-alias-state-error-primary, #d93025); }
+.dim-jh-windowDot[data-tone="short"] { background: var(--dsw-alias-state-warn-primary, #b45309); }
+.dim-jh-windowDot[data-tone="permanent"] { background: var(--dsw-alias-state-success-primary, #15803d); }
+/* ★★★ 2026-11-27：92px → 52px（窗口框与新增的阈值框**统一**宽度）。
+ * 实测依据（浏览器量过，见 PR 说明）：
+ *   「36500」在 12px 字号下文本宽 **33px**，52px 框内容区 **38px** ⇒ 余 5px ✅
+ *   text-align 改 center：短数字（1 / 20）居中比右对齐更整齐。
+ * ⚠️ 不要为「看起来更宽」改回 92px —— 那一行还要容下「剩余< [20] 积分 覆盖 N 个账号」，
+ *   实测整行自然宽 371px，弹窗内容区 520px；92px 两个框会把徽标挤到第二行。 */
+.dim-jh-windowInput { width: 52px; flex: none; box-sizing: border-box; padding: 4px 6px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
+.dim-jh-windowInput:focus { outline: none; border-color: var(--dsw-alias-brand-primary); }
+.dim-jh-windowInput[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary, #d93025); }
+/* ★ 阈值**关闭态**（空串）：虚线边框 + 灰字。
+ * ⚠️ 不用「实线 + 空白」—— 那会被读成「正在加载」或「读取失败」。 */
+.dim-jh-windowInputOff { border-style: dashed; color: var(--dsw-alias-label-tertiary); }
+.dim-jh-windowInputOff::placeholder { color: var(--dsw-alias-label-tertiary); opacity: .55; }
+.dim-jh-windowUnit { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+/* ★★★ 2026-11-27：覆盖徽标**紧跟阈值**，不再靠右。
+ * 定稿实测：margin-left 用 auto 会把它推到整行最右（v4），
+ * 而用户要求「紧跟阈值」（v5）⇒ 固定 4px。
+ * ⚠️ 不要为了「对齐好看」改回 auto —— 那样徽标会离它描述的阈值很远，
+ *   用户会以为是「整行总数」而不是「这一档的覆盖数」。 */
+.dim-jh-windowCover { flex: none; display: inline-flex; align-items: center; gap: 3px; margin-left: 4px; padding: 1px 8px; border-radius: 999px; font-size: 10.5px; line-height: 1.7; white-space: nowrap; }
+.dim-jh-windowCover b { font-weight: 700; font-variant-numeric: tabular-nums; }
+.dim-jh-windowCover[data-tone="imminent"] { color: var(--dsw-alias-state-error-primary, #d93025); background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 12%, transparent); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 25%, transparent); }
+.dim-jh-windowCover[data-tone="short"] { color: var(--dsw-alias-state-warn-primary, #b45309); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 12%, transparent); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 25%, transparent); }
+.dim-jh-windowHint { padding-left: 15px; font-size: 10px; line-height: 1.6; color: var(--dsw-alias-label-tertiary); }
+.dim-jh-windowWarn { padding-left: 15px; font-size: 10px; line-height: 1.6; color: var(--dsw-alias-state-warn-primary, #b45309); }
+.dim-jh-windowInvalid { color: var(--dsw-alias-state-error-primary, #d93025); }
+.dim-jh-windowPreview { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; padding: 9px 11px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
+.dim-jh-windowPreviewTitle { margin-bottom: 1px; font-size: 10px; font-weight: 600; color: var(--dsw-alias-label-tertiary); letter-spacing: .03em; }
+/**
+ * ★★ **预览行布局**（2026-11-20 二次修订）。
+ *
+ * ## 为什么改成两行
+ *
+ * 第一版是**一行四格**：色点 + 区间(128px) + 条 + 金额(76px)。
+ * 但弹窗内容区只有约 340px ⇒ 减去区间与金额后，**条只剩 38px**。
+ * 于是「临期占 1.4%」这种真实数据算出来的条宽只有 **0.5px**、加最小宽度后
+ * 也才 **0.8px** —— 用户依然看不见，会以为「进度条坏了」。
+ *
+ * ⇒ 改成**两行**：
+ * 
+ * ● 临期 < 1 天                    393.37
+ *   [██░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]   ← 条独占整行（约 300px）
+ * 
+ * 条宽从 38px → ~300px，**1.4% 也能有 4px+**，肉眼可见。
+ *
+ * ⚠️ 用 flex-wrap: wrap + 条 flex-basis: 100% 实现，不新增 DOM 层级。
+ */
+.dim-jh-windowPreviewRow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  /* 档与档之间留呼吸（条属于上一行，组间距要明显大于行内间距） */
+  margin-bottom: 2px;
+}
+/* 第一行：色点 + 区间 + 金额（同一行，金额靠右） */
+.dim-jh-windowPreviewHead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.dim-jh-windowPreviewRange { flex: none; min-width: 128px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+/**
+ * ★★ **预览进度条 / 色柱条**（用户 2026-11-20 报障「不是应该有进度条吗？怎么没有」）。
+ *
+ * ## ⚠️ 这是我第一版的遗漏
+ *
+ * 方案图里画了色条，但代码只渲染了「色点 + 区间 + 金额」三格，**没有条**。
+ * 用户看到金额变了、却看不到柱状分布。
+ *
+ * ## 布局：条在中间，吃掉剩余宽度
+ *
+ * 
+ * ● 临期 < 1 天   [████████░░░░░░░░░░]   393.37
+ * ● 短期 1~2 天   [████████████░░░░░░]   607.10
+ * ● 永久 ≥ 2 天   [██████████████████]   27263.00
+ * 
+ *
+ * - 预览条 flex: 1：吃掉「区间」与「金额」之间的全部空间
+ * - 区间 min-width: 128px（已有）：三条的起点对齐，不会因文字长短参差
+ * - 金额 min-width: 76px：右对齐，数字位数变化时**不推挤进度条**
+ *   （⚠️ 原来是 flex: 1，会把条挤没 —— 这也是「看不到条」的一部分原因）
+ */
+.dim-jh-windowPreviewBar {
+  /* ★ 独占一行：父级是 column，故块级元素天然占满整行（~300px） */
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  /* ⚠️ 缩进对齐到文字，让条看起来属于这一档而不是独立一块 */
+  margin-left: 15px;
+  /* 7px 而不是 5px：小档位（3%）在 228px 上是 6.8px 宽，
+     5px 高时看起来只是个点，7px 才能读成一小段 */
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-3);
+  overflow: hidden;
+}
+.dim-jh-windowPreviewFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  /* ⚠️ 宽度由内联 style 给（取决于实时金额），这里只给过渡动画 */
+  transition: width .18s ease;
+}
+.dim-jh-windowPreviewFill[data-tone="imminent"] { background: var(--dsw-alias-state-error-primary, #d93025); }
+.dim-jh-windowPreviewFill[data-tone="short"] { background: var(--dsw-alias-state-warn-primary, #b45309); }
+.dim-jh-windowPreviewFill[data-tone="permanent"] { background: var(--dsw-alias-state-success-primary, #15803d); }
+/* ⚠️ 金额改成固定宽度：原 flex: 1 会把进度条挤到 0 宽（真实原因之一） */
+/**
+ * ⚠️ 金额**留在第一行**（与区间同行）：margin-left: auto 会把它推到最右，
+ * 但若它排在条之后就会被 flex-wrap 换到第二行（实测截图里金额单独占一行，
+ * 与区间分离，很难读）。
+ * ⇒ 用 order 让金额**排在条之前**（视觉顺序仍是「区间 … 金额」，因为金额靠右）。
+ */
+.dim-jh-windowPreviewAmount { flex: none; margin-left: auto; min-width: 76px; text-align: right; font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dim-jh-windowSpacer { flex: 1; }
+
 .dim-jh-modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+/* 渠道与账号代理弹窗（注释内严禁出现反引号） */
+.dim-jh-proxyModal { width: min(580px, 100%); }
+.dim-jh-proxyHead { align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-proxyCloseBtn { flex: none; width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; font-size: 16px; line-height: 1; }
+.dim-jh-proxyBody { display: flex; flex-direction: column; gap: 12px; }
+.dim-jh-proxyStatusCard { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-proxyStatusLine { font-size: 13px; line-height: 19px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); word-break: break-all; }
+.dim-jh-proxyFallback { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); word-break: break-all; }
+.dim-jh-proxyHint { margin: 0; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-proxyFormBlock { display: flex; flex-direction: column; gap: 10px; }
+.dim-jh-proxyModeGroup { display: inline-flex; align-self: flex-start; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-proxyModeTab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 7px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); cursor: pointer; user-select: none; transition: background .15s ease, color .15s ease, box-shadow .15s ease; }
+.dim-jh-proxyModeTab > input { margin: 0; accent-color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-proxyModeTab[data-active='true'] { background: var(--dsw-alias-bg-layer-3, #fff); color: var(--dsw-alias-brand-primary, #1677ff); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
+.dim-jh-presetRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-presetLabel { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-presetBtn { padding: 3px 10px; font-size: 12px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.dim-jh-presetBtn[data-active='true'] { border-color: var(--dsw-alias-brand-primary, #1677ff); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 8%, var(--dsw-alias-bg-layer-3, #fff)); font-weight: 600; }
+.dim-jh-proxyField { display: flex; flex-direction: column; gap: 6px; }
+.dim-jh-proxyFieldHead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.dim-jh-proxyFieldLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-proxyFieldHint { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-proxyInput { padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-proxyInput:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-proxyInput:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.02), 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-proxyResult { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 18px; background: rgb(34 197 94 / 10%); color: #15803d; }
+.dim-jh-proxyResult[data-tone='warn'] { background: rgb(227 116 0 / 10%); color: #b45309; }
+.dim-jh-proxyError { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 18px; background: rgb(217 48 37 / 8%); color: var(--dsw-alias-label-danger, #b3261e); }
+.dim-jh-proxyFooter { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-proxyFooterTools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-proxyFooterMain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
 /* ── 备份 / 恢复弹窗的方向切换条（2026-10-27 合并两个入口后新增）──
    ⚠️ 这是「换一页」不是「选项」：两个按钮互斥、点即生效，故用按钮 + data-active
    而不是 radio（radio 的语义是随表单一起提交，这里没有提交动作）。
@@ -1635,11 +2130,74 @@ const STYLES = `
    它会连同右侧模型选择器一起溢出。允许收缩后，空间不足时胶囊与选择器一起让位，
    且胶囊内部退化是有序的（先名字出省略号，数字最后才动）。 */
 .dim-jh-badge { position: relative; display: flex; align-items: center; flex: 0 1 auto; min-width: 0; }
+/*
+ * ★★★ 子代理页面的「模型 + 思考强度」pill（2026-11-24 用户需求）。
+ *
+ * ## 为什么需要（本插件自己画）
+ *
+ * 宿主**只在主对话页**渲染模型选择器；子代理对话页宿主不渲染
+ * ⇒ 用户看不出子代理在用哪个模型/哪档强度。
+ *
+ * ## ⚠️ 视觉必须模仿宿主（用户逐字要求）
+ *
+ * 「要注意到思考强度字体是比模型名要暗一点的，要模仿到位，然后是没有下拉的」
+ *
+ * | 元素 | 样式 | 理由 |
+ * |---|---|---|
+ * | 模型名 | label-primary + 11px | 宿主主色 |
+ * | 思考强度 | **label-tertiary（更暗）** | 用户明确要求 |
+ * | 下拉箭头 | **不画** | 用户明确要求；它不可点，画了会误导 |
+ *
+ * ⚠️ 与胶囊之间留 8px：宿主主代理页面就是这个间距感。
+ * ⚠️ 不写回退值：本仓纪律 —— 回退值只允许 baseline 表里那 6 个。
+ */
+.dim-jh-badgeModelPill {
+  display: flex; align-items: center; gap: 5px;
+  margin-left: 10px;
+  font-size: 14px; line-height: 1.5;
+  white-space: nowrap;
+  flex: none;
+}
+/* 模型名：亮色（与宿主的模型选择器同色阶） */
+.dim-jh-badgeModelName {
+  color: var(--dsw-alias-label-primary);
+  font-variant-numeric: tabular-nums;
+}
+/*
+ * 思考强度：**更暗一档**（用户逐字要求）。
+ * 用 tertiary 而不是 secondary —— secondary 与胶囊内文字同色，
+ * 视觉上会和模型名拉不开差距（实测对比度差只有一档）。
+ */
+.dim-jh-badgeModelEffort {
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
 /* ⚠️ box-sizing 是**显式写出**的，不是修复：button 的 UA 默认样式表本就是
    border-box（实测 offsetWidth 与 max-width 相等）。写上它只为在元素类型被改
    （span/div 默认是 content-box）时语义不悄悄漂移 —— 那种情况下 max-width 会从
    「占位宽度」变成「内容宽度」，胶囊会突然变宽 19px 而这行代码看着毫无变化。 */
-.dim-jh-badgeBtn { box-sizing: border-box; display: flex; align-items: center; gap: 5px; max-width: 216px; min-width: 0; padding: 2px 9px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; line-height: 1.5; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; transition: background .15s ease, color .15s ease, border-color .15s ease; }
+/* ⚠️⚠️ **胶囊不限宽**（用户 2026-11-18 明确：「胶囊宽度不要限制长度，让它自适应，
+ * 不然会有截断」）。
+ *
+ * ## 与旧约束的冲突及取舍
+ *
+ * 2026-10-02 曾因「徽标把模型选择器挤到只剩几十 px、图标被挤没」而加了
+ * max-width: 240px 上限（实测 130 组渠道名×读数最宽 209.34px）。
+ * 用户现在要求**优先保证胶囊自身内容完整**（否则「位次 2 · 共 7 帐号」被截断）。
+ *
+ * ## 怎么同时不搞坏宿主布局
+ *
+ * 1. 去掉 max-width（自适应）—— 满足用户要求
+ * 2. 胶囊外层 .dim-jh-badge 仍是 flex: 0 1 auto + min-width: 0
+ *    ⇒ 它**可以收缩**，不会把 composer 撑爆
+ * 3. 内部各段保留自己的省略规则（渠道名先让位、读数最后）
+ *    ⇒ 极窄容器下退化成「名字… • 读数」，不溢出
+ * 4. 窄屏（< 720px）本来只显示状态点，不受影响
+ *
+ * ⚠️ 真机验证必须确认：400px 宽 composer 下模型选择器仍可见可点。
+ * ⚠️ 若将来又出现「模型选择器被挤没」，应改**断点**（窄屏更早降级为只显点），
+ *    而不是回到限制 max-width —— 那样会重新引入用户明确反对的截断。 */
+.dim-jh-badgeBtn { box-sizing: border-box; display: flex; align-items: center; gap: 5px; min-width: 0; padding: 2px 9px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; line-height: 1.5; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; transition: background .15s ease, color .15s ease, border-color .15s ease; }
 .dim-jh-badgeBtn:hover { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); }
 .dim-jh-badgeBtn[aria-expanded="true"] { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, var(--dsw-alias-border-l2)); }
 /* 聚合「待首次请求」占位胶囊（用户报障 2026-10-08：「也没胶囊了？」）。
@@ -1648,7 +2206,7 @@ const STYLES = `
    给一个点了没反应的按钮比没有按钮更糟。
    ⚠️ 宽度口径与 .dim-jh-badgeBtn 同步（gap 5px / padding 2px 9px / 字号 11px）：
    两者会在同一位置交替出现（首次请求成功后换成真胶囊），尺寸不一致会看到跳动。 */
-.dim-jh-badgePending { display: inline-flex; align-items: center; gap: 5px; max-width: 216px; min-width: 0; padding: 2px 9px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 1.5; white-space: nowrap; }
+.dim-jh-badgePending { display: inline-flex; align-items: center; gap: 5px; min-width: 0; padding: 2px 9px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 1.5; white-space: nowrap; }
 .dim-jh-badgePending > span:last-child { overflow: hidden; text-overflow: ellipsis; }
 /* 三段式文本容器：渠道名 + 分隔符 + 读数。
    ⚠️ 必须是 flex 容器，两个文本子项才能各自独立收缩（这正是「数字不被截」的前提）。 */
@@ -1711,11 +2269,36 @@ const STYLES = `
 .dim-jh-badgeDot[data-tone="warn"] { background: var(--dsw-alias-state-warn-primary); }
 .dim-jh-badgeDot[data-tone="error"] { background: var(--dsw-alias-state-error-primary); }
 .dim-jh-badgeDot[data-tone="muted"] { background: var(--dsw-alias-label-tertiary); }
-.dim-jh-badgePop { position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 40; width: 280px; max-width: min(280px, 86vw); max-height: 58vh; overflow-y: auto; display: flex; flex-direction: column; padding: 9px 10px 10px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 11px; background: var(--dsw-alias-bg-layer-1); box-shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 8px 24px rgba(0, 0, 0, .14); text-align: left; white-space: normal; }
+/**
+ * 弹窗宽度 280 → **400px**（2026-11-18 用户要求）。
+ *
+ * ## 为什么要加宽（用户原话：「积分界面可能两行显示不全，那就把积分界面
+ * 改宽度增加，反正就是不能再让积分界面高度增加了」）
+ *
+ * 分档从两段（永久/长期 + 临期）变成**四段**（永久/长期/短期/临期）后，
+ * 每条账号的积分行在 280px 里放不下 ⇒ 换行 ⇒ **每个账号多占一行**，
+ * 而弹窗里有 4~6 个账号 ⇒ 整体高度暴涨、max-height: 58vh 一截就要滚动。
+ *
+ * 用户的取舍很明确：**宁可加宽，不许加高**。故这里只放宽宽度，
+ * 并让积分行 nowrap 保持单行（见 .dim-jh-badgeRowNote 的说明）。
+ *
+ * ⚠️ 400px 是量出来的：四段最坏形态
+ * 永久 1234 · 长期 1234 · 短期 1234 · 临期 1234（2 天 0 小时）
+ * 在 10px 字号下约 340px，加左右 padding（10×2）与边框 ≈ 362px
+ * ⇒ 取 400 留约 10% 余量。
+ * ⚠️ 上限仍用 min() 收在 86vw 内：弹窗是 absolute，窗口本身可能很窄
+ * （窄屏还会被下面的媒体查询降到 300px）。
+ */
+/* ⚠️ 2026-11-18：right: 0（右对齐）→ left: 0（左对齐胶囊，用户要求）。
+ * 居中后右侧必然溢出（胶囊贴输入区最右）⇒ 由 useLayoutEffect 做视口收敛。
+ * ⚠️ 必须与内联的 POPOVER_ANCHOR_STYLE 逐字对拍：两处任一处写反都会错位。 */
+.dim-jh-badgePop { position: absolute; bottom: calc(100% + 8px); left: 50%; right: auto; transform: translateX(-50%); z-index: 40; width: 530px; max-width: min(530px, 92vw); max-height: 58vh; overflow-y: auto; display: flex; flex-direction: column; padding: 9px 10px 10px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 11px; background: var(--dsw-alias-bg-layer-1); box-shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 8px 24px rgba(0, 0, 0, .14); text-align: left; white-space: normal; }
 /* 窄屏时徽标只留状态点，弹窗也随之收窄（否则它会盖住模型选择器）。
  * 宽度写 min() 而非媒体查询覆盖：弹窗是 absolute，媒体查询命中时按钮虽已
- * 收窄，但弹窗仍按 280px 渲染会显得与触发点不匹配。 */
-@media (max-width: 720px) { .dim-jh-badgePop { width: 220px; max-width: min(220px, 76vw); } }
+ * 收窄，但弹窗仍按 400px 渲染会显得与触发点不匹配。
+ * ⚠️ 窄屏降到 300px（原 220px）：四段分档在 220px 里必然换行 ⇒ 每个账号多一行
+ *    ⇒ 高度暴涨。宁可窄屏也保留 300px 的单行能力，超出部分由 86vw/76vw 兜底。 */
+@media (max-width: 720px) { .dim-jh-badgePop { width: 400px; max-width: min(400px, 88vw); } }
 .dim-jh-badgeHead { display: flex; align-items: center; gap: 5px; padding-bottom: 7px; }
 .dim-jh-badgeTitle { flex: none; max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .dim-jh-badgeAt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
@@ -1751,15 +2334,57 @@ const STYLES = `
 .dim-jh-badgeAutoClose { width: 14px; height: 14px; display: grid; place-items: center; border: .5px solid var(--dsw-alias-border-l2); border-radius: 4px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 10px; line-height: 1; cursor: pointer; transition: color .15s ease, background .15s ease, border-color .15s ease; }
 .dim-jh-badgeAutoClose:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, var(--dsw-alias-border-l2)); background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-brand-primary); }
 .dim-jh-badgeAutoStatusHead { font-size: 10.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
-.dim-jh-badgeAutoChannels { display: flex; flex-wrap: wrap; gap: 2px 5px; margin-top: 3px; font-size: 10px; line-height: 1.6; color: var(--dsw-alias-label-tertiary); }
-/* 分隔符跟在条目**后面**（不是用 ::before 加在下一个前面）：十余个渠道在 280px 里必然
-   换行，::before 的写法会让换行处那一行**以孤立的点开头**（预览里实测到了）；
-   ::after 则表现为行尾的「·」，与行内文本的分隔习惯一致。
-   ⚠️ 刻意不写死渠道数：原文写「9 个」，加 minimaxintl 后已是 10 个（2026-10-16 审计）。 */
-.dim-jh-badgeAutoChannel:not(:last-child)::after { content: " ·"; opacity: .6; }
+/**
+ * ★★ **签到日志：每个渠道独占一行**（用户 2026-11-18：「签到日志不同 providers
+ * 结果换行显示」）。
+ *
+ * ## 改动前后
+ *
+ * | 改前 | 改后 |
+ * |---|---|
+ * | flex-wrap: wrap + 行内 span ⇒ 十余个渠道挤成一两行，靠点号分隔 |
+ * | **每个渠道一行**，读起来像日志列表 |
+ *
+ * ⚠️ 改前那种「挤一行 + 省略号」的形态在窄弹窗里**读不全**：
+ *    实测十余个渠道会折成 2~3 行、且每项都可能被截断，
+ *    用户根本看不出「哪个渠道出错了」。
+ */
+.dim-jh-badgeAutoChannels {
+  display: flex;
+  /* ⚠️ 改成竖向单列：每个渠道一行 */
+  flex-direction: column;
+  /* ⚠️ 行间距 3px 而不是 2px：竖向排列时 2px 太挤，看着像一段糊住的文字 */
+  gap: 3px;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-tertiary);
+}
+/* ⚠️ 每个渠道一行 ⇒ 允许自动换行（渠道名 + 结果可能超过一行宽），
+   且不再用 ellipsis（截断会让「出错原因」这半句消失，而那正是用户要看的）。 */
+.dim-jh-badgeAutoChannel {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* ⚠️ 2026-11-18：**已删除行尾分隔符**（原 :not(:last-child)::after { content: " ·" }）。
+   该分隔符是为「横向挤一行」设计的；用户要求「每个 provider 一行」后，
+   每行末尾再挂一个点号就是纯噪音。
+   —— 保留此注释是为了说明「消失的那条规则去哪了」，避免以后有人以为是误删。 */
 /* 偏好：分段控件（未选中透明、选中浮起），比三个独立胶囊更紧凑整齐 */
-.dim-jh-badgePref { display: flex; gap: 2px; padding: 2px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); }
-.dim-jh-badgePrefBtn { flex: 1; min-width: 0; padding: 2px; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 10px; line-height: 1.5; white-space: nowrap; cursor: pointer; transition: background .15s ease, color .15s ease; }
+/* ⚠️ gap 2 → 3：选中态的背景块与相邻按钮之间需要能看出空隙（用户报障「看不出来是三个开关」）。 */
+.dim-jh-badgePref { display: flex; gap: 3px; padding: 2px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); }
+/* ⚠️ 三个页签必须**看得出是三个独立的开关**（用户 2026-11-18 报障「太挤」）：
+   原值是 flex: 1; padding: 2px，在贴右且宽度被轮换起点吃掉后，每个按钮
+   压缩到 ~30px、彼此只隔 2px 的 gap ⇒ 视觉上糊成一整条。
+   ⇒ 改法：flex: none + 明确的左右内边距（6px）+ 容器 gap 保持 2px。
+     三个按钮因此保持各自的最小可识别宽度，选中态的背景块也看得清。 */
+/* ⚠️ 三个页签必须**看得出是三个独立开关**（用户 2026-11-18 报障「太挤」）：
+   - flex: none（不被压缩；空间不足时先让轮换起点那份收缩）
+   - padding 2px 8px（左右各 8px，按钮之间才有明确的视觉边界）
+   - font-size 11px（与胶囊读数同号，10px 时「自动」只有 34px 宽，像一小截）
+   - min-width 46px（保证最短的「自动」也不塌陷） */
+.dim-jh-badgePrefBtn { flex: none; min-width: 46px; padding: 2px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; line-height: 1.5; white-space: nowrap; cursor: pointer; transition: background .15s ease, color .15s ease; }
 .dim-jh-badgePrefBtn:hover { color: var(--dsw-alias-label-primary); }
 /* 选中项自带描边：浅色下只靠白色底与底色区分太弱 */
 .dim-jh-badgePrefBtn[aria-pressed="true"] { border: .5px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l2)); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-brand-primary); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
@@ -1793,7 +2418,547 @@ const STYLES = `
 /* 一行放下「名字 …… 数值」（名字可省略号，数值不换行） */
 .dim-jh-badgeRowHead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--dsw-alias-label-primary); }
 .dim-jh-badgeRowName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dim-jh-badgeRowNote { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); }
+/**
+ * 该账号的**分档说明行**（永久 X · 长期 Y · 短期 Z · 临期 W + 倒计时）。
+ *
+ * ## ⚠️ 必须**单行不换行**（2026-11-18 用户要求）
+ *
+ * 用户原话：「反正就是不能再让积分界面高度增加了」。
+ * 四段分档在窄弹窗里会自动折成两行 ⇒ **每个账号多占一行** ⇒
+ * 4~6 个账号的弹窗高度直接翻倍、max-height: 58vh 立刻就要滚动。
+ *
+ * ⇒ 这里 nowrap，装不下就**由省略号收尾**（title 里是全文，hover 可读）。
+ * 与此同时弹窗本身放宽到 400px（见 .dim-jh-badgePop），
+ * 两者配合才能既单行又不被截太狠。
+ *
+ * ⚠️ text-overflow: ellipsis 要生效，必须同时有 overflow: hidden +
+ *    white-space: nowrap，三条缺一不可（本仓踩过只写后两条的坑）。
+ * ⚠️ 段间分隔符是独立的 span（.dim-jh-badgeNoteSep），它随父级一起
+ *    被省略号截断 —— 这是可接受的：被截掉的那几段本来也读不完整，
+ *    hover 有全文。
+ */
+.dim-jh-badgeRowNote { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/**
+ * ★★ **单行账号行**（2026-11-18 用户要求「两行合并成一行」）。
+ *
+ * ## 高度账（用户明确「不能再让积分界面高度增加」）
+ *
+ * | 形态 | 每号高度 |
+ * |---|---|
+ * | 原：'RowHead'（名字+读数）一行 + 'RowNote'（分档）一行 | **29px** |
+ * | 新：一行内 flex 排 '名字 读数 · 长… · 短… · 临…（…）' | **14px** |
+ *
+ * ⇒ 每号省 15px；15 个号省 225px。「默认显示 15 个」全靠这一条 + 工具行合并。
+ *
+ * ## 结构
+ *
+ * 'html
+ * <div class="dim-jh-badgeRow dim-jh-badgeRowInline">   ← flex 行
+ *   <span class="dim-jh-badgeRowName">…</span>
+ *   <span class="dim-jh-badgeValue">…</span>
+ *   <span class="dim-jh-badgeNoteInlineWrap">           ← display: contents！
+ *     <div class="dim-jh-badgeRowNote dim-jh-badgeRowNoteInline">…</div>
+ *   </span>
+ * </div>
+ * '
+ *
+ * ⚠️⚠️ **'.dim-jh-badgeNoteInlineWrap' 必须是 'display: contents'**：
+ *    分档说明在 DOM 里是 'renderSplitNote()' 返回的 '<div>'（块级），
+ *    若不用 'contents' 把它自身盒模型抹平，它会自成一块 ⇒ 行高立刻回到两行，
+ *    等于**白改了**（这个坑在实测里出现过：改完还是 29px）。
+ *    'display: contents' 让它的**子元素**（那些带色 span）直接参与父级 flex 流。
+ *    ⚠️ 副作用：该 wrapper 自身不能设背景/边框/内边距（它没有盒子）。
+ */
+/* ⚠️⚠️ 必须写成「双类」.dim-jh-badgeRow.dim-jh-badgeRowInline：
+   .dim-jh-badgeRow 的规则（display:flex; flex-direction:column; gap:1px）
+   特异性与本规则相同，而它写在**后面** ⇒ 后写的赢，单类写法会被它覆盖
+   （实测症状：账号行仍是 flex column、高度 50px，且每段各占一行）。
+   双类把特异性提到 0,2,0 才能稳定压过它。 */
+.dim-jh-badgeRow.dim-jh-badgeRowInline {
+  /* ⚠️ 不能用 flex（2026-11-18 三次实测后定论）：flex item 会被 blockify，
+     内部各段会各占一行（122px → 改 inline 后仍 50px）。纯行内流才保持单行。 */
+  display: block;
+  /* ⚠️ 单行不折：折行就是「高度增加」，用户明确不许。装不下由省略号收尾。 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* ⚠️ 2026-11-18 用户要求「字号再大一号」：10 → 11px；
+     11px 下分档段宽 213 → 234px ⇒ 弹窗同步加宽到 500px（否则溢出 6px）。 */
+  font-size: 12px;
+  line-height: 20px;
+}
+/**
+ * ★★ **账号标识列（位次 + 账号名 + 原因）：固定 161px**
+ * （用户 2026-11-18：「位次列不需要跟帐号列分成两列，做成一列就行」）。
+ *
+ * ## 为什么要合并成一列
+
+ * 分成两列时，位次列固定宽+右对齐，账号名列再固定宽 —— 视觉上中间会有一道
+ * 明显的空隙（两个定宽盒之间无法消除）。合并成一列后「位次 N·名字」是一段
+ * 连续文本，读起来自然。
+ *
+ * ## 161px 是实测出来的上限
+ *
+ * | 项 | 11px 下宽度 |
+ * |---|---|
+ * | 尾段最大（总积分 + 长/短/临含括号） | 约 317px |
+ * | 弹窗内宽（500 − 21） | 479px |
+ * | **⇒ 本列最大可用** | **161px** |
+ *
+ * 161px 能放：「位次 10·账号 C」 /「位次 1·某某 某（无短临积分）」(154px)
+ * 放不下：「位次 11·某个很长的邮箱地址（约 20 字符）」(194px) ⇒ **截断 + tooltip 全文**。
+ *
+ * ⚠️ 必须 inline-block + 固定 width：行容器是 display:block 的行内流（不是 flex），
+ *    只有 inline-block 才能既定宽又参与单行排版。
+ * ⚠️ 必须 box-sizing: border-box（否则 padding 会加在 161px 之外）。
+ * ⚠️ 必须 vertical-align: bottom（与相邻的行内元素对齐基线）。
+ */
+.dim-jh-badgeColId {
+  display: inline-block;
+  box-sizing: border-box;
+  /* ★ 2026-11-18 用户定稿：本列 170px + 弹窗 530px。
+     
+     依据（12px 字号实测）：
+       「位次 1 · 」前缀              = 41.0px
+       「某某 某（无短临积分）」名字    = 123.6px
+       ⇒ 完整标签「位次 1 · 某某 某（无短临积分）」= 168.1px
+       ⇒ 170px 列宽可**完整显示**「（无短临积分）」这 5 个字（余量 1.9px）。
+     
+     尾段最大需求（总+长/短/临+点号）= 336.2px，
+     弹窗内宽 530 − 21 = 509px ⇒ 170 + 336.2 = 506.2px ≤ 509px ✅
+     （500px 时会差 25.3px、那 5 个字必被截断 —— 这就是加宽到 530 的原因）
+     
+     ⚠️ 宽度与字号强耦合：改字号必须重算本值（12px→336px 尾段，11px→318px）。 */
+  width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+}
+
+/**
+ * ★ **不可用账号：只有本列置灰**（用户 2026-11-18 明确：「不可用帐号只有位次列
+ * （含帐号名）置灰，其他不置灰」）。
+ *
+ * ⚠️ 与「全行置灰」相反 —— 总积分与分档段**保持原色**，让用户仍能看到这个号
+ *    有多少积分、哪一档，只是知道它当前不能被选。
+ * ⚠️ 用 color 而不是 opacity：opacity 会让文字与背景的对比度一起降，
+ *    在深色主题下可能淡到看不清（本仓有过对比度审计记录）。
+ */
+.dim-jh-badgeColId[data-disabled="true"] {
+  color: var(--dsw-alias-label-tertiary, #8f959e);
+}
+
+
+/**
+ * 总积分读数（总7564.5）。
+ *
+ * ⚠️ 不定宽 —— 用户明确「长积分不需要单独左对齐」，总积分后面紧跟长/短/临。
+ * ⚠️ 但因为前面的标识列是固定 161px，总积分的**起始位置**对所有账号天然一致。
+ */
+.dim-jh-badgeRow.dim-jh-badgeRowInline > .dim-jh-badgeValue {
+  display: inline;
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/**
+ * ★★ **积分区的账号行间距收紧**（2026-11-18）。
+ *
+ * .dim-jh-badgeSection 原有 gap: 5px —— 15 个账号就是 **15 × 5 = 75px 纯间距**
+ * （实测：rows 合计 210px，但 section 高 334px，多出的 124px 里 75px 是 gap）。
+ * 用户要求「默认显示 15 个」，这 75px 是纯浪费 ⇒ 账号行之间改为接近 0。
+ *
+ * ⚠️ 只作用于**单行账号行**之间的间隔：节标题 / 展开按钮 / 签到区的间距
+ *    仍由 .dim-jh-badgeSection 的 gap 控制 —— flex 的 gap 没法「只针对某一类
+ *    子元素」，故改用「相邻单行行」选择器把账号行之间的视觉间隔压掉。
+ *
+ * 实测效果：15 个号的弹窗 504px → 约 430px。
+ */
+.dim-jh-badgeRow.dim-jh-badgeRowInline { margin-top: 0; }
+.dim-jh-badgeRow.dim-jh-badgeRowInline + .dim-jh-badgeRow.dim-jh-badgeRowInline { margin-top: -4px; }
+
+/**
+ * ⚠️⚠️ **'display: contents' 在这里是错的 —— 必须用 'display: inline'**
+ *（2026-11-18 实测踩到，行高从 14px 暴涨到 **122px**）。
+ *
+ * ## 为什么 contents 会失败
+ *
+ * 'display: contents' 把 wrapper 与 note 自身的盒子抹平后，它们的**子元素**
+ * 直接成为父级 '.dim-jh-badgeRowInline' 这个 **flex 容器**的 flex item。
+ * 而 flex item 会被 **blockify**（'<span>' 的 'inline' 强制变成 'block'）
+ * ⇒ **每个带色段各占一整行** ⇒ 一个账号 122px，15 个号 2124px。
+ *
+ * 实测证据（改造过程中）：
+ * '''
+ * row: 122px   ← 期望 14px
+ * notePart: display: block   ← inline 被 blockify 了
+ * '''
+ *
+ * ## 修法：不用 flex，用**行内流**
+ *
+ * - 父级 '.dim-jh-badgeRowInline' 保留 'flex'（名字/读数/说明三段横向排列）
+ * - 说明这一段整体作为一个 **inline 盒子**参与父级 flex
+ *   （'display: inline' → flex item 会被 blockify，但**它是单个盒子**，
+ *     内部再走普通行内流 ⇒ 内部的 span 保持 inline，不各占一行）
+ * - 内部段用 'inline' + 'white-space: nowrap'，靠父级的 'overflow: hidden'
+ *   统一截断
+ *
+ * ⚠️ 不要试图给内部段写 'display: inline' 去对抗 blockify ——
+ *    blockify 发生在**成为 flex item 那一刻**，子规则赢不了。
+ */
+.dim-jh-badgeNoteInlineWrap {
+  /* ⚠️ 不能是 contents（见上）；inline 让它成为单个 flex item，内部走行内流 */
+  display: inline;
+  /* 空间不足时先牺牲说明（名字/读数更重要） */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 行内的分档说明：整体作为一个行内盒子，内部段保持 inline 串联。 */
+.dim-jh-badgeRowNoteInline {
+  /* ⚠️ 不能是 contents；inline 让它内部恢复普通行内流 */
+  display: inline;
+  white-space: nowrap;
+}
+.dim-jh-badgeRowNoteInline > .dim-jh-badgeNotePart,
+.dim-jh-badgeRowNoteInline > .dim-jh-badgeNoteSep {
+  /* ⚠️ 这里必须 inline（不是 flex item，故不会被 blockify） */
+  display: inline;
+  font-size: 12px;
+  line-height: 20px;
+}
+
+/* ⚠️⚠️ 中点分隔符**必须自带左右间距**（2026-11-18 真机报障）：
+   三档都是 inline，中点本身没有 margin ⇒ 渲染成「长1600短1400」黏成一串，
+   用户读不出是三个独立的档位。
+   ⇒ 给分隔符左右各 3px（比写空格可靠：行内流会折叠纯空白文本节点）。 */
+/* ⚠️ 分隔符字号要比正文**大一号**（10 → 11px）：10px 的正文字号下
+   中点只有 10px 宽、视觉上几乎看不见，三档会读成一串（2026-11-18 真机报障）。
+   放大一号后中点清晰可辨，且不影响行高（行高由父级 14px 锁死）。 */
+/* ⚠️ 字号 11px 但**行高锁 10px + vertical-align: middle**：
+   11px 字号的默认行盒会把整行从 14px 撑到 15px（实测），
+   而用户明确要求「高度不能增加」⇒ 用 line-height 压回并居中。 */
+.dim-jh-badgeRowNoteInline > .dim-jh-badgeNoteSep {
+  margin: 0 3px;
+  font-size: 12px;
+  line-height: 20px;
+  vertical-align: middle;
+  color: var(--dsw-alias-label-tertiary);
+}
+/* 名字与读数之间的中点（JSX 里 key=l-sep 的那个），间距略大以区分「账号 · 余额」 */
+.dim-jh-badgeRow.dim-jh-badgeRowInline > .dim-jh-badgeNoteSep {
+  display: inline;
+  margin: 0 4px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/**
+ * ★★ **合并后的工具行**（2026-11-18 用户要求）：轮换起点 + 三个页签在同一行。
+ *
+ * 原：页签一行（27px）+ 轮换一行（38px + 7px 边距）= **72px**
+ * 新：一行 **33px** ⇒ 省 39px
+ *
+ * ⚠️ **只合并布局，不合并样式**（用户原话「不要被包进去轮换起点的样式里面，分开」）：
+ * - '.dim-jh-badgeToolbarRot' 是布局容器，'flex: 1 1 auto' 吃满中间；
+ *   里面仍是原来的 '.dim-jh-badgeRotation' 黄框（左边框 + 淡黄底）
+ * - '.dim-jh-badgeToolbarPref' 是 'flex: 0 0 auto' 贴最右；
+ *   里面仍是原来的 '.dim-jh-badgePref' 灰框分段控件
+ * ⇒ 视觉上两个框各自独立，只有「同一行」这一点是新的。
+ *
+ * ⚠️ 轮换那份吃满中间 ⇒ 它内部的下拉框（'.dim-jh-badgeSelect { flex: 1 }'）
+ *    跟着变宽（实测 ~88px → ~165px），「位次 23」不再被截断。
+ *
+ * ⚠️ 窄屏（< 720px）必须能回退两行：两个子项加起来放不下时 'flex-wrap: wrap'
+ *    会让页签换到下一行 —— 不隐藏任何功能。
+ */
+/* ⚠️⚠️ **必须 nowrap**（2026-11-18 实测）：加 flex-wrap: wrap 后，页签因为
+   有了 min-width 46px 而放不下 ⇒ 整组换到第二行，与用户要的「同一行」相反。
+   ⇒ 不换行，空间不足时由轮换起点那份（flex: 1 1 auto + min-width: 0）先收缩。
+   实测：弹窗 400px 时，轮换黄框 ~120px + 页签 148px 仍放得下。 */
+.dim-jh-badgeToolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  flex-wrap: nowrap;
+}
+/* ⚠️ min-width: 0 必须保留：flex 项默认 min-width:auto，不加则被内容撑住、
+   无法收缩 ⇒ 页签被挤出容器（或被迫换行）。
+   ⚠️ 同时给 flex-basis: 0：让「收缩」从 0 开始算，而不是从内容宽度算，
+      否则它只会在内容宽度基础上按比例缩，页签仍可能放不下。 */
+.dim-jh-badgeToolbarRot {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+}
+.dim-jh-badgeToolbarRot > .dim-jh-badgeRotation {
+  /* 内层黄框拉满外层 ⇒ 里面的 select 才有空间变宽 */
+  flex: 1 1 auto;
+  min-width: 0;
+  /* 合并进工具行后不再需要自己的上边距（由 .dim-jh-badgeToolbar 统一给） */
+  margin-top: 0;
+}
+.dim-jh-badgeToolbarPref {
+  flex: 0 0 auto;
+  display: flex;
+}
+/* ⚠️ 页签组**不接受压缩**：它是三个可点开关，压扁后既看不出边界也难点。
+   空间不足时应该让轮换起点那份（可收缩）先让位，而不是把开关挤成一团。 */
+.dim-jh-badgeToolbarPref > .dim-jh-badgePref { flex: none; }
+
+/* ⚠️ 极窄容器下（< 约 360px）工具行放不下两组 ⇒ 让页签换到第二行，
+   而不是继续压扁它们。这是「不隐藏任何功能」的兜底。 */
+.dim-jh-badgeToolbar { row-gap: 5px; }
+
+/**
+ * 胶囊上的**补语**（位次 / 账号数，2026-11-18 用户要求）。
+ *
+ * 形态：'TRAE (字节) • 39575.71积分 默认 · 共 7 帐号'
+ *
+ * ⚠️ 'flex: none'：补语被省略号吃掉就等于没显示；空间不足时应该先牺牲
+ *    渠道名/读数（既有 flex 权重已那样设计，见 .dim-jh-badgeName 的注释）。
+ * ⚠️ 小一号字 + 降透明：它是补语不是读数，不能与主数字抢注意力。
+ */
+/* 胶囊上的**补语**（位次 / 账号数，2026-11-18 用户要求）。
+   形态：TRAE (字节) • 39575.71积分 默认 · 共 7 帐号
+
+   ⚠️⚠️ **必须可牺牲（flex: 0 1 auto + ellipsis），不能 flex: none**：
+   胶囊有硬上限 240px（实测约束，见 .dim-jh-badgeBtn 的注释）。两段补语约 78px，
+   加上最长的「渠道名 • 读数」209px 就超了 ⇒ 若设 flex:none，胶囊会被撑出容器、
+   挤压右侧模型选择器（2026-10-02 真实报障的形态）。
+   ⇒ 让补语成为**第一个被省略号吃掉**的部分：空间够时完整显示，不够时退化成「…」。 */
+/* ⚠️ 补语**不自己省略**（否则「默认」会被截成「默…」，比不显示更糟）：
+   让它保持完整宽度，由胶囊的 max-width + overflow 统一裁；
+   实测胶囊 240px 时「TRAE (字节) • 39575.71积分 默认 · 共 7 帐号」正好放得下。 */
+/**
+ * ★★ **胶囊与弹窗右上角的「可用 / 总」双数值**（用户 2026-11-18 要求）。
+ *
+ * 形态：可用 1900积分/总 8500积分
+ *
+ * ⚠️ 仅在**锁定永久积分**时渲染（未锁定时可用 == 总，显示两组数字是噪音）。
+ * ⚠️ 「可用」那一半用 --dsw-alias-label-primary（强调），
+ *    斜杠与「总」用次要色 —— 因为「可用」才是锁定模式下用户真正能花的钱，
+ *    「总」是参照系。这与既有的「读数强调、补语弱化」口径一致。
+ * ⚠️ 斜杠两侧不加空格（/）：胶囊横向空间极紧，且 可用X/总Y 已足够清晰。
+ */
+.dim-jh-badgeAvail,
+.dim-jh-badgeSumAvail {
+  color: var(--dsw-alias-label-primary);
+}
+.dim-jh-badgeReadingSlash {
+  color: var(--dsw-alias-label-tertiary);
+  margin: 0 1px;
+}
+.dim-jh-badgeSumSlash {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/**
+ * ★★ **页签切换器「积分 / 签到」**（用户 2026-11-18）。
+ *
+ * ## 视觉 = C 分段式为主 + B 的下划线
+ *
+ * 用户原话：「C 为主，加上 B 的下划线」。故：
+ * - **C 的部分**：外层一个圆角边框包住两个页签，中间一道细分隔线
+ * - **B 的部分**：选中项底部加一条品牌色下划线
+ *
+ *     ┌────────┬────────┐
+ *     │  积分  │  签到  │
+ *     │ ────── │        │   ← 选中项下划线
+ *     └────────┴────────┘
+ *
+ * ## ⚠️ 实现要点
+ *
+ * 1. 外层 inline-flex + overflow: hidden：让内部分隔线与圆角自然裁切
+ * 2. 页签之间用 border-right 而不是 gap：这样分隔线**贯穿**整个高度
+ *    （用 gap 会断开，看起来像两个独立按钮而非一个分段控件）
+ * 3. 下划线用 box-shadow: inset 0 -2px 0（不是 border-bottom）：
+ *    border-bottom 会让**未选中项也占位**，加粗时内容跳动；
+ *    inset box-shadow 不参与布局 ⇒ 切换时零位移
+ * 4. 选中项 font-weight: 600 会让文字变宽、可能挤动相邻项
+ *    ⇒ 用 font-weight: 500 且**未选中项也预留**（见下方 letter-spacing 说明）
+ */
+/**
+ * ★ **「当前排序」说明标签**（2026-11-18，显示在「帐号总数：N 个」后面）。
+ *
+ * 用户要求「在帐号总数后面加一个当前排序的说明，同时使用 tooltip 展示更加详细的解释」。
+ *
+ * ## 视觉取舍
+ *
+ * - 小一号字 + 降透明：它是**补语**（说明列表怎么排的），不该与「帐号总数」抢注意力
+ * - 加淡边框做成小胶囊：与后面的「可用/总」数字视觉分层，不会连成一片
+ * - cursor: help：明确告诉用户「这里悬停有解释」
+ * - flex: none：绝不被压缩（被省略号吃掉就等于没标）
+ *
+ * ## 三种状态用不同色调区分（data-order）
+ *
+ * | 值 | 含义 | 色调 |
+ * |---|---|---|
+ * | tier | 默认档位序（临期优先）| 中性灰 |
+ * | start | 起点优先 | 品牌色（有主动设置）|
+ * | manual | 严格手动顺序 | 警示黄（会改变既有优先序，值得注意）|
+ */
+/**
+ * ⚠️ 外层包裹：帐号总数：N 个 + 排序标签 在同一个 span 里，
+ * 而 .dim-jh-badgeSectionTitle 的 gap: 8px 只作用于**它的直接子元素** ——
+ * 若这层不设 inline-flex，两段文字会**紧贴在一起**（实测截图报障）。
+ */
+.dim-jh-badgeCountLine {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+/**
+ * ★ **轮换起点的档位提示**（用户 2026-11-18 要求「不在同一个档次时需要有提示」）。
+ *
+ * S2 语义下起点会被提到最前、先烧它自己那一档 ⇒ 若它不是临期档，
+ * 「临期要排在它后面」这个后果必须让用户看见。
+ *
+ * ⚠️ 用**黄色**（state-warn）而不是错误红：这不是故障，是**信息性提醒** ——
+ *    用户的选择是合法的，只是后果与默认不同。
+ * ⚠️ 只在非临期档渲染 ⇒ 起点是临期档（最常见）时不占任何高度。
+ * ⚠️ 允许换行（white-space: normal）：文案约 30 字，窄弹窗里折成两行
+ *    也好过被省略号截断 —— 截断会让「其他账号的临期仍优先」这半句消失，
+ *    而那正是用户最需要知道的部分。
+ */
+.dim-jh-badgeRotationTierHint {
+  flex-basis: 100%;
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 88%, var(--dsw-alias-label-secondary));
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.dim-jh-badgeSortHint {
+  flex: none;
+  padding: 0 5px;
+  border: .5px solid var(--dsw-alias-border-l2);
+  border-radius: 4px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  font-weight: 400;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: help;
+  white-space: nowrap;
+}
+/* 起点优先：品牌色（用户主动设了起点） */
+.dim-jh-badgeSortHint[data-order="start"] {
+  color: var(--dsw-alias-brand-primary, #1677ff);
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 40%, var(--dsw-alias-border-l2));
+}
+/* 严格手动顺序：警示黄 —— 它会让「临期优先」失效，值得用户注意 */
+.dim-jh-badgeSortHint[data-order="manual"] {
+  color: var(--dsw-alias-state-warn-primary, #b45309);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 40%, var(--dsw-alias-border-l2));
+}
+
+.dim-jh-badgeTabs {
+  display: inline-flex;
+  align-items: stretch;
+  /* ⚠️ 必须 overflow: hidden：否则第一/最后一个页签的直角会盖住圆角 */
+  overflow: hidden;
+  border: .5px solid var(--dsw-alias-border-l2);
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-layer-2);
+  /* ⚠️ 紧跟标题，与时间戳之间留出空隙（时间戳自己 margin-left:auto 推到右侧） */
+  margin-left: 10px;
+  flex: none;
+}
+.dim-jh-badgeTab {
+  border: 0;
+  /* ⚠️ 分隔线用 border-right：gap 会让线断开 */
+  border-right: .5px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 2px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  /* ⚠️ 下划线用 inset box-shadow：不参与布局 ⇒ 切换时零位移 */
+  box-shadow: inset 0 -2px 0 transparent;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+/* 最后一个页签不要右分隔线（否则与容器右边框叠成双线） */
+.dim-jh-badgeTab:last-child { border-right: 0; }
+.dim-jh-badgeTab:hover { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); }
+/* 选中态：品牌色下划线 + 主文字色（对应 B 方案的视觉） */
+.dim-jh-badgeTab[aria-selected="true"] {
+  background: var(--dsw-alias-bg-layer-3);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: inset 0 -2px 0 var(--dsw-alias-brand-primary, #1677ff);
+}
+/* 键盘焦点环：跟随本文件既有约定（outline:none + box-shadow） */
+.dim-jh-badgeTab:focus-visible {
+  outline: none;
+  box-shadow: inset 0 -2px 0 var(--dsw-alias-brand-primary, #1677ff),
+    0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 30%, transparent);
+}
+/**
+ * ★★ **页签内容面板**（2026-11-18）。
+ *
+ * ⚠️⚠️ **不能用 display: contents**（真实缺陷，我第一版就是这么写的）：
+ *    contents 会让元素**没有自己的盒子** ⇒ min-height / height 全部失效
+ *    ⇒ 用户要求的「切到签到页不要变矮」根本做不到（实测 minHeight 设了 259px
+ *    却仍是 212px）。
+ *
+ * 必需行为：
+ * - 有盒子（这样内联 minHeight 才生效，用来把签到页撑到积分页的高度）
+ * - 但**不引入额外间距**（原来的 contents 是为了这个）
+ *   ⇒ 用 display: block + 让内部第一个子元素的上边距不被折叠
+ *      （.dim-jh-badgeSection 自带 margin-top: 7px，块级容器不会吞它）
+ *
+ * ⚠️ flex: 1 1 auto + min-height: 0：面板在弹窗这个 flex 列里可以伸缩，
+ *    但**不主动撑高**（撑高由内联 minHeight 决定）。
+ */
+.dim-jh-badgeTabPanel {
+  display: block;
+  /* ⚠️ flex 子项默认 min-height: auto 会让内容把它撑到自然高度；
+     这里保持 auto 是刻意的 —— 内容高时面板就该高（签到日志长时不裁切）。 */
+}
+
+/**
+ * ★ **签到页的文本放开换行**（用户接受「按推荐方案来」，2026-11-18）。
+ *
+ * 拆分页签前，签到的汇总与逐渠道结果是 nowrap + 省略号（挤在积分页底部，
+ * 读不全）；拆成独立页签后空间充足 ⇒ 放开换行，让用户能读全每个渠道的结果。
+ * 这是拆分页签最主要的使用体验收益。
+ *
+ * ⚠️ 只作用于**签到页内部**（.dim-jh-badgeTabPanel 下），
+ *    不影响积分页那些必须单行的账号行。
+ */
+.dim-jh-badgeTabPanel .dim-jh-badgeNote,
+.dim-jh-badgeTabPanel .dim-jh-badgeFoot {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.7;
+}
+
+.dim-jh-badgeCount {
+  flex: none;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: .85;
+  white-space: nowrap;
+  margin-left: 3px;
+}
 /* 分桶说明的**逐段带色**（用户 2026-10-12：永久绿 / 长期黄 / 临期红 + 倒计时）。
    ⚠️ 颜色语义与 credit-expiry.js 的 expirySplitParts 一一对应，改一处要改两处：
      permanent（服务端没给到期时间，真·永久）→ ok 绿
@@ -1802,6 +2967,10 @@ const STYLES = `
    ⚠️ 用 tone 变量而不是硬编码色值：深浅色主题各自有定义（与 .dim-jh-badgeDot 同源）。 */
 .dim-jh-badgeNotePart { font-variant-numeric: tabular-nums; }
 .dim-jh-badgeNotePart[data-tone="ok"] { color: var(--dsw-alias-state-success-primary, #15803d); }
+/* 浅绿 = 「长期」。与卡片那份（.dim-jh-creditPoolPart）**必须同值**：两处是同一套
+   五档配色，改一处不改另一处会出现「设置页浅绿、徽标黄」的自相矛盾。
+   ⚠️ 78% 的由来见 .dim-jh-creditPoolPart[data-tone="okSoft"] 上方的对比度表。 */
+.dim-jh-badgeNotePart[data-tone="okSoft"] { color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 78%, var(--dsw-alias-label-tertiary, #8f959e)); }
 .dim-jh-badgeNotePart[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary, #b45309); }
 .dim-jh-badgeNotePart[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #d93025); }
 .dim-jh-badgeNotePart[data-tone="muted"] { color: var(--dsw-alias-label-tertiary); }
@@ -1821,6 +2990,7 @@ const STYLES = `
 .dim-jh-badgeWinReset { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--dsw-alias-label-tertiary); text-align: right; }
 .dim-jh-badgeValue { flex: none; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .dim-jh-badgeValue[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary); font-weight: 500; }
+.dim-jh-badgeValue[data-tone="muted"] { color: var(--dsw-alias-label-tertiary, #8f959e); font-weight: 500; }
 .dim-jh-badgeNote { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); }
 /* 签到：两个按钮并排、等分（本渠道按钮在不支持签到时不渲染，另一个占满整行）
    ⚠️ 保留 .5px 主题描边：浅色下 layer-2 底与弹窗底色几乎同色，无描边就看不出是按钮。 */
@@ -1865,28 +3035,50 @@ const STYLES = `
    （例如一条可压缩的提示条），它会静默失去弹性。 */
 .dim-jh-aggPanel > .dim-jh-aggIntro,
 .dim-jh-aggPanel > .dim-jh-aggToolbar,
+.dim-jh-aggPanel > .dim-jh-aggAliases,
 .dim-jh-aggPanel > .dim-jh-aggNotice,
 .dim-jh-aggPanel > .dim-jh-aggEmpty,
+.dim-jh-aggPanel > .dim-jh-aggSearchEmpty,
 .dim-jh-aggPanel > .dim-jh-aggModel,
 .dim-jh-aggPanel > .dim-jh-aggFooter { flex: none; }
-.dim-jh-aggIntro { display: flex; flex-direction: column; gap: 4px; }
-.dim-jh-aggTitle { margin: 0; font-size: 16px; font-weight: 600; color: var(--dsw-alias-label-primary, #1a1a1a); }
-.dim-jh-aggIntroLine { margin: 0; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }
-.dim-jh-aggIntroWarn { margin: 0; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-tertiary); }
+.dim-jh-aggIntro { display: flex; flex-direction: column; gap: 10px; padding: 15px 18px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, var(--dsw-alias-border-l2, #d0d3d9)); border-radius: 12px; background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 5%, var(--dsw-alias-bg-layer-1, #fff)) 0%, var(--dsw-alias-bg-layer-2, #f7f8fa) 100%); box-shadow: 0 1px 3px rgb(31 35 41 / 5%); }
+.dim-jh-aggTitle { margin: 0; font-size: 16px; line-height: 22px; font-weight: 650; letter-spacing: 0.1px; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-aggSummary { margin: 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-aggIntroMeta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; }
+.dim-jh-aggChips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-aggChip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 16%, var(--dsw-alias-border-l2, #d0d3d9)); border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 6%, var(--dsw-alias-bg-layer-1, #fff)); color: var(--dsw-alias-label-secondary, #4e5969); font-size: 11.5px; line-height: 17px; white-space: nowrap; }
+.dim-jh-aggChipIcon { flex: none; width: 13px; height: 13px; color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-aggRulesBtn { appearance: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 999px; background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-secondary, #4e5969); font: inherit; font-size: 11.5px; line-height: 17px; cursor: pointer; white-space: nowrap; transition: border-color .15s ease, color .15s ease, background .15s ease; }
+.dim-jh-aggRulesBtn:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 48%, var(--dsw-alias-border-l2, #d0d3d9)); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-1, #fff)); }
+.dim-jh-aggRulesBtn:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, transparent); outline-offset: 2px; }
+.dim-jh-aggRulesChevron { width: 13px; height: 13px; transition: transform .15s ease; }
+.dim-jh-aggRulesChevron[data-open='true'] { transform: rotate(180deg); }
+.dim-jh-aggRulesBox { padding: 10px 13px; border: 1px solid var(--dsw-alias-border-l2, #e5e6eb); border-left: 3px solid var(--dsw-alias-brand-primary, #1677ff); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 88%, var(--dsw-alias-bg-layer-2, #f7f8fa)); }
+.dim-jh-aggRulesList { display: grid; gap: 6px; margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-aggRulesList strong { color: var(--dsw-alias-label-primary, #1f2329); font-weight: 600; }
 /* ⚠️⚠️ 工具行必须**允许换行**（真实缺陷，用户 2026-10-16 验收截图）：
-   原本是 display: flex 且默认 nowrap ⇒ 面板一窄，「排序：按临期」/「拒绝非临期」
-   这些多字按钮被压到只剩几个字符宽，**文字竖排**逐字折行（截图里正是那样）。
-   ⇒ flex-wrap: wrap 让它们换行，而不是被压扁。
-   ⚠️ 本文件是模板字符串：注释里**绝不能出现反引号**（会提前闭合模板，报错却指向
-   注释那一行，看起来像 CSS 写错了 —— AGENTS.md 有专条记录，我这次又踩了一次）。 */
-.dim-jh-aggToolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-/* ⚠️ 计数**独占一行**（用户 2026-10-16：「43 个聚合模型应该显示在按钮下面」）。
-   两道措施：
-   ① HTML 里它排在全部按钮**之后**（见 jet-hub.js 的工具行注释）；
-   ② 这里给 flex-basis: 100% —— 强制换行到下一行，而不是「面板够宽时又跑到按钮右侧」。
-      用户要的是**位置**（在按钮下面），不是「窄的时候才换行」。
-   order: 1 是纵深防御：即使将来有人把它的 HTML 顺序挪回前面，它仍排在按钮之后。 */
-.dim-jh-aggCount { flex-basis: 100%; order: 1; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+   flex-wrap: wrap 让按钮与右侧搜索框在窄面板下自动换行，而不是被压扁。
+   ⚠️ 本文件是模板字符串：注释里**绝不能出现反引号**。 */
+.dim-jh-aggToolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 0; }
+.dim-jh-aggToolbar > .dim-jh-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 11px; line-height: 1; font-weight: 500; }
+/* 计数与按钮及右侧搜索框同行对齐；在 HTML 中仍位于全部操作按钮之后。 */
+.dim-jh-aggCount { flex-basis: auto; order: 0; margin: 0 2px; font-size: 12px; line-height: 30px; color: var(--dsw-alias-label-tertiary, #8f959e); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dim-jh-aggSearch { box-sizing: border-box; flex: 0 1 280px; min-width: 190px; margin-left: auto; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 9px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-aggSearch:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 38%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-aggSearch:focus-within { border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 15%, transparent); }
+.dim-jh-aggSearchIcon { flex: none; width: 13.5px; height: 13.5px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-aggSearchInput { flex: 1 1 auto; min-width: 0; border: 0; padding: 0; background: transparent; color: var(--dsw-alias-label-primary, #1f2329); font: inherit; font-size: 12px; line-height: 18px; outline: none; }
+.dim-jh-aggSearchInput::placeholder { color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-aggSearchCount { flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-1, #fff)); color: var(--dsw-alias-brand-primary, #1677ff); font-size: 11px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dim-jh-aggSearchClear { appearance: none; flex: none; display: grid; place-items: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: var(--dsw-alias-bg-layer-2, #f4f5f7); color: var(--dsw-alias-label-tertiary, #8f959e); cursor: pointer; transition: background .15s ease, color .15s ease; }
+.dim-jh-aggSearchClear svg { width: 11px; height: 11px; }
+.dim-jh-aggSearchClear:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 14%, var(--dsw-alias-bg-layer-2, #f4f5f7)); color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-aggSearchClear:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, transparent); outline-offset: 1px; }
+.dim-jh-aggSearchEmpty { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 16px 12px; border: 1px dashed var(--dsw-alias-border-l2, #d0d3d9); border-radius: 9px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12.5px; }
+@media (max-width: 720px) {
+  .dim-jh-aggSearch { flex: 1 1 100%; min-width: 0; margin-left: 0; }
+  .dim-jh-aggChip { white-space: normal; }
+}
 /* ⚠️⚠️ 工具栏的按钮**不再有自己的样式类**（2026-10-16，用户第二次验收）。
    原先这里是自造的 .dim-jh-aggRefresh / .dim-jh-aggBtn（圆角 6px、无背景色、
    primary 只是描边变蓝），与全站标准按钮 .dim-jh-btn（圆角 8px、有底色、
@@ -2010,11 +3202,58 @@ const STYLES = `
 /* 「免费」（倍率 0）：它与「x0.15」不是同一类信息 —— 前者是**该渠道不计费**，
    后者是折扣。用 success 色区分，否则用户会把「免费」当成倍率恰好为 0 的折扣。 */
 .dim-jh-aggCandidatePrice[data-free='true'] { color: var(--dsw-alias-state-success-primary, #16a34a); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 40%, transparent); }
+/* 来源角标（自定义 / 展示名 / 模型 ID）：只说明「这条候选怎么归到该聚合 ID 的」，
+   不是警告 ⇒ 次要色小字，与倍率徽章的观感区分开。
+   ⚠️ 必须 flex: none（同补丁角标）：它出现与否会改变本行星级的宽度分配，
+   若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。 */
+.dim-jh-aggSource { flex: none; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; white-space: nowrap; }
 /* 补丁角标：规格 §7.1 要求人工核查的来源标记。
    ⚠️ 只有 viaPatch 的候选才有，所以必须 flex: none —— 它出现与否会改变
    本行星级的宽度分配，若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。
    ⚠️ 用 warning 色而非 error 色：补丁不是错误，是需要核查。 */
 .dim-jh-aggCandidatePatch { flex: none; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.10)); white-space: nowrap; }
+/* 分组的标题按钮与操作并列，箭头仍由卡片的展开态控制。 */
+.dim-jh-aggModelHead { box-sizing: border-box; cursor: default; }
+.dim-jh-aggModelToggle { display: flex; align-items: center; text-align: left; gap: 8px; flex: 1; min-width: 0; background: none; color: inherit; padding: 2px 0; border: 0; font: inherit; cursor: pointer; }
+.dim-jh-aggModelName small { font-weight: normal; color: var(--dsw-alias-label-secondary); }
+.dim-jh-aggModel[data-drop='true'] { outline: 2px dashed var(--dsw-alias-brand-primary, #1677ff); outline-offset: -2px; }
+.dim-jh-aliasDrop { margin: 8px; padding: 12px; border: 1px dashed var(--dsw-alias-brand-primary, #1677ff); border-radius: 8px; font-size: 12px; line-height: 1.7; text-align: center; }
+.dim-jh-aliasPill, .dim-jh-btn.dim-jh-aliasPill { display: inline-flex; flex: none; white-space: nowrap; font-size: 11px; padding: 2px 7px; border: 0; border-radius: 999px; color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, transparent); }
+.dim-jh-aliasPill .dim-jh-aggSource { color: inherit; }
+.dim-jh-btn.dim-jh-aliasLink { flex: none; border-color: transparent; background: transparent; color: var(--dsw-alias-link); font-size: 12px; padding: 3px 5px; }
+.dim-jh-aliasLink:hover { text-decoration: underline; }
+.dim-jh-aggCandidates > .dim-jh-aliasActions { padding: 6px 10px; }
+.dim-jh-aggAliases { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.dim-jh-aliasActions, .dim-jh-aliasRule { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dim-jh-aliasOverview { max-height: 32vh; overflow: auto; }
+.dim-jh-aliasOverview section + section { margin-top: 12px; }
+.dim-jh-aliasRule { padding: 6px 0; border-top: 1px solid var(--dsw-alias-border-l2, #d0d3d9); }
+.dim-jh-aliasRule code, .dim-jh-aliasOption code { flex: 1 1 120px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.dim-jh-modal.dim-jh-aliasModal { box-sizing: border-box; width: min(660px, 100%); min-height: 0; gap: 14px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.dim-jh-aliasModal > .dim-jh-modalBody { margin: 0; padding: 2px; }
+.dim-jh-aliasModal .dim-jh-modalBody > * + * { margin-top: 12px; }
+.dim-jh-aliasModal > .dim-jh-aliasActions { justify-content: flex-end; }
+.dim-jh-aliasFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.dim-jh-aliasFields label { display: grid; gap: 4px; margin-bottom: 6px; }
+.dim-jh-aliasFields .dim-jh-btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.dim-jh-aliasFields input, .dim-jh-aliasPicker input[type=search], .dim-jh-aggAliases input[type=search] { box-sizing: border-box; width: 100%; min-width: 0; height: 34px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); color: inherit; border-radius: 7px; padding: 0 9px; font: inherit; }
+.dim-jh-aliasList { overflow-y: auto; max-height: min(32vh, 300px); margin-top: 8px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; }
+.dim-jh-aliasOption { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; box-sizing: border-box; width: 100%; background: transparent; border: none; color: inherit; padding: 9px 10px; text-align: left; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.dim-jh-aliasOption + .dim-jh-aliasOption { border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-aliasOption:hover, .dim-jh-aliasOption:has(input:checked), .dim-jh-aliasModal [aria-pressed=true] { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, transparent); color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-aliasOption:focus-visible { outline-offset: -2px; }
+.dim-jh-aliasLogos { display: inline-flex; gap: 2px; align-items: center; }
+.dim-jh-aliasLogos > *, .dim-jh-aliasOption img, .dim-jh-aliasActions img { width: 18px; height: 18px; }
+.dim-jh-btn.dim-jh-aliasPrimary { background: var(--dsw-alias-brand-primary, #1677ff); border-color: transparent; color: white; }
+.dim-jh-aliasRisk { padding: 8px 10px; border-radius: 7px; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.1)); }
+@media (max-width: 720px) {
+  .dim-jh-aggCandidate, .dim-jh-aggModelHead, .dim-jh-aggModelToggle { flex-wrap: wrap; }
+  .dim-jh-aggCandidate .dim-jh-aggCandidateLabel { flex-basis: calc(100% - 70px); }
+  .dim-jh-aggModelToggle .dim-jh-aggModelName { flex-basis: 110px; }
+  .dim-jh-aliasFields { grid-template-columns: minmax(0, 1fr); }
+  .dim-jh-modal.dim-jh-aliasModal { padding: 14px; max-height: calc(100dvh - 48px); }
+  .dim-jh-aliasOption code { flex-basis: 100%; }
+}
 /* 「按临期排序」后显示在候选行右侧的到期提示（相对时间，如「3 天」）。
    ⚠️ flex: none 让它不参与压缩（候选名那一格已经 flex:1 吃掉剩余宽度）。 */
 .dim-jh-aggCandidateExpiry { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
@@ -2206,6 +3445,93 @@ const STYLES = `
    .dim-jh-zcSelect 一致。官方设置页的选择器**没有** outline 规则，故这里也不加，
    否则同一张插件页上本卡片会比其他控件多一圈描边。 */
 .dim-jh-cardSelector:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 30%, transparent); }
+
+/* ── 模型选择器每行的名字与徽标（conversation.input.model.label，方案 A）──
+
+   ⚠️ 对齐模型必须与宿主自己的回落分支逐字同源：宿主把名字与徽标包在
+   .badgedName 里（display:inline-flex; align-items:center; gap:4px），而徽标
+   本身 flex:none。若这里写成「裸 span 加一个空格」，chip 会按**文本基线**
+   对齐 —— 而 chip 自己是 inline-flex，它的基线来自内部文字 ⇒ 同一份菜单里
+   我们的行比宿主的行**明显偏高**（参考实现踩过同一格，见其注释）。
+
+   ⚠️ 名字那格必须 min-width:0 + 省略号：本槽位接管了**所有** provider 的行,
+   宿主 CSS 里徽标是 flex:none（不收缩），名字没有这层保护就会被徽标挤没,
+   而不是自己截断。
+
+   ⚠️ 本文件是 JS 模板字符串，注释里不能出现反引号。 */
+.dim-jh-modelLabel { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: baseline; white-space: nowrap; }
+.dim-jh-modelLabelName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dim-jh-modelPromoChip { flex: none; display: inline-flex; align-items: center; padding: 0 6px; border: 1px solid transparent; border-radius: 999px; font-size: 11px; line-height: 16px; white-space: nowrap; }
+/* 宿主四档语义色：与宿主 Tag 的 tone 同名同数，取宿主自己的 alias token,
+   从而在每个主题下都可读。外来渠道的徽标走这一组（数据来自宿主目录,
+   我们只照画，不替上游发明含义）。 */
+.dim-jh-modelPromoChip[data-tone='neutral'] { color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, var(--dsw-alias-label-secondary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-label-secondary) 24%, transparent); }
+.dim-jh-modelPromoChip[data-tone='info'] { color: var(--dsw-alias-status-info); background: color-mix(in srgb, var(--dsw-alias-status-info) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-status-info) 24%, transparent); }
+.dim-jh-modelPromoChip[data-tone='success'] { color: var(--dsw-alias-status-success); background: color-mix(in srgb, var(--dsw-alias-status-success) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-status-success) 24%, transparent); }
+.dim-jh-modelPromoChip[data-tone='warning'] { color: var(--dsw-alias-status-warning); background: color-mix(in srgb, var(--dsw-alias-status-warning) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-status-warning) 24%, transparent); }
+/* 自家渠道：颜色是**上游 hex 原话**（内联 style 覆盖上面这组），缺色时
+   落 neutral。上游发什么色就画什么色，插件不做二次创作。 */
+.dim-jh-modelPromoChip[data-tone='upstream'] { color: var(--dsw-alias-status-success); background: color-mix(in srgb, var(--dsw-alias-status-success) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-status-success) 24%, transparent); }
+
+/* ── 限流中断后「解禁再继续」 ─────────────────────────────────────────────
+   ① 报错行行尾的切换按钮（原生 DOM 增强，见 rate-limit-resume.js）；
+   ② Jet Hub 设置页那一段的待续跑列表。
+   ⚠️ 本文件是 JS 模板字符串：注释里不能出现反引号，也不能写美元花括号插值。
+   颜色全部走宿主 token（跟随主题），不写死色值。 */
+
+/* 行尾格子：turnErrorRow 是 grid-template-columns: 10px minmax(0,1fr) auto,
+   新格子落进 auto 轨道 ⇒ 紧跟错误码。align-self:center 让它与单行文案对齐,
+   而不是被拉伸到两行高的文案块顶端。 */
+.dim-jh-resumeSlot { align-self: center; display: inline-flex; }
+
+.dim-jh-resumeToggle { display: inline-flex; align-items: center; gap: 5px; margin: 0; padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 8px; background: none;
+  font: inherit; font-size: 11px; line-height: 16px; cursor: pointer;
+  color: var(--dsw-alias-state-warn-primary, #d9822b); transition: border-color .15s ease, background .15s ease, color .15s ease; }
+
+.dim-jh-resumeToggle:hover:not(:disabled) { border-color: currentColor;
+  background: color-mix(in srgb, currentColor 8%, transparent); }
+.dim-jh-resumeToggle:disabled { opacity: 0.55; cursor: default; }
+.dim-jh-resumeToggle:focus-visible { outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 30%, transparent); }
+
+/* 「不自动继续」这一态：红色叉 + 红色描边（同一套 token，别换色系）。 */
+.dim-jh-resumeToggleOff { color: var(--dsw-alias-state-error-primary, #d93025); }
+
+.dim-jh-resumeIcon { flex: none; display: block; }
+.dim-jh-resumeText { white-space: nowrap; }
+
+/* 设置页的待续跑列表 */
+.dim-jh-resumeList { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.dim-jh-resumeRow { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px;
+  color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-resumeRowText { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 设置弹窗里的「网络与代理」全局配置分段（由 codearts2api 顶栏迁移而来；注释内严禁出现反引号） */
+.dim-jh-networkExplain { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkExplain p { margin: 0; }
+.dim-jh-networkExplain ul { margin: 2px 0; padding-left: 18px; }
+.dim-jh-networkSubTitle { margin-top: 4px; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-networkForm { display: flex; flex-direction: column; gap: 8px; }
+.dim-jh-networkForm .dim-jh-input { padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04); }
+.dim-jh-networkForm .dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-networkForm .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.02), 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-networkLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkInputRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-networkInputRow > .dim-jh-input { flex: 1 1 220px; width: auto; min-width: 0; }
+.dim-jh-networkTextarea { resize: vertical; line-height: 1.5; }
+.dim-jh-networkError { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-danger, #b3261e); }
+.dim-jh-networkSaved { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-success-primary, #15803d); }
+.dim-jh-networkStatus { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkStatus p { margin: 0; }
+.dim-jh-networkStatus code { padding: 1px 4px; border-radius: 4px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 11px; }
+.dim-jh-networkStatus summary { cursor: pointer; color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-networkList { margin: 4px 0 0; padding-left: 18px; }
+.dim-jh-networkImpactOverlay { z-index: 3100; }
+.dim-jh-networkImpactDialog { width: min(520px, 100%); gap: 8px; }
+.dim-jh-networkImpactText { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkImpactList { max-height: 180px; overflow-y: auto; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-networkWarning { margin: 0; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-primary, #b45309); }
 `
 
 

@@ -81,6 +81,7 @@ import { PROVIDER_REGISTRY } from '../../src/provider-registry.js'
 export const AUTH_EXEMPT: ReadonlyMap<string, string> = new Map([
   ['opencode', '它的 RPC 由 handleMethod 统一分派到 handleOpencodeRpc，没有 XxxAuth 服务'],
   ['aggregate', '它没有账号 / 凭据 / 续期（registry 的 channel: false）'],
+  ['doubao', '浏览器 Cookie 导入型渠道，没有 XxxAuth 服务与 refresh 端点'],
 ])
 
 /**
@@ -289,6 +290,7 @@ export const WRITES_RATE_LIMIT_PROVIDERS: readonly string[] = Object.freeze([
   //    （见 `modelscope-adapter.ts` 的 `modelscopeRetryAfterMs`）。漏登记 =
   //    标记写进去却在 `probeById` 里查不到 ⇒ 「重测 / 重置」清不掉（该陷阱已复发过）。
   'modelscope',
+  'qwenwork', 'qwenworkintl',
   // ⚠️ **本 fork 独有**（qiniu，2026-10-29）：它**会写** `modelRateLimits`
   //    （见 `qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
   //    UTC+8 次日零点）。漏登记 = 标记写进去却在 `probeById` 里查不到 ⇒
@@ -326,6 +328,26 @@ export const WRITES_RATE_LIMIT_PROVIDERS: readonly string[] = Object.freeze([
   //    次日零点、风控 → 同样走冷却）。漏登记 = 标记写进去却在 `probeById` 里
   //    查不到 ⇒「重测 / 重置」清不掉，冷却永不解除。
   'marvis',
+  // ⚠️ **本 fork 独有**（AgnesCode，2026-11-19）：`agnescode-adapter.ts` **会写**
+  //    `modelRateLimits`（429 / 额度类业务码 → 冷却，走注入的 `markLimited` →
+  //    接线层的 `pool.updateModelRateLimit`）。漏登记 = 标记写进去却在
+  //    `probeById` 里查不到 ⇒「重测 / 重置」清不掉（monkeycode / baizhi 同型）。
+  'agnescode',
+  // ⚠️ 国际站：与国内站是**同一个适配器类的两个实例** ⇒ 同样会写。漏登记 =
+  //    国际站的冷却永不解除（与 `monkeycodeintl` / `minimaxintl` 同型同因）。
+  'agnescodeintl',
+  'today',
+  'todayintl',
+  // ⚠️ QuWork（2026-12-08，本 fork 独有）：`qurwork-adapter.ts` **会写**
+  //    `modelRateLimits`（429 → 指数退避封顶 30 分钟、402 额度耗尽 → 对齐
+  //    UTC+8 次日零点）。漏登记 = 标记写进去却在 `probeById` 里查不到
+  //    ⇒「重测 / 重置」清不掉（qiniu / baizhi 同型同因）。
+  'qurwork',
+  // ⚠️ DevEco Code（2026-12-24，GitHub #295）：`QuotaExhausted`（账号 free quota
+  //    用尽）写「账号×模型」`modelRateLimits` 并换号 ⇒ 必须进 `probeById`
+  //    （`probeById.deveco` 已登记），否则标记写进去却永远清不掉。
+  //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍不写、不换号 —— 两型同码不同动作。
+  'deveco',
   ])
 
 /** **期望**注册进 `probeById` 的 provider id（会写标记 − {@link PROBE_EXEMPT}）。 */

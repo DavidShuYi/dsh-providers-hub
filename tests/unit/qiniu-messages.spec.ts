@@ -51,9 +51,15 @@ describe('buildQiniuPayload：字段门禁', () => {
     expect(payload.tools, '缺 tools 字段是 invalid_parameter_error 事故的另一半').toEqual([])
   })
 
-  it('system 与 reasoning_effort 只在非空时下发', () => {
+  it('★ system 折进 messages[]（不放顶层，GitHub #97）；reasoning_effort 只在非空时下发', () => {
+    // 顶层 `system` 被上游静默忽略 ⇒ 必须作为第一条 `messages[]` 成员下发。
+    // ⚠️ 下面**空串那条单独是恒真的**（修前 `input.system.length > 0` 同样不带顶层键），
+    //    所以必须再钉「`messages` 原样」—— 那才是「空串不折」的判据。
     expect('system' in buildQiniuPayload({ ...base, system: '' })).toBe(false)
-    expect(buildQiniuPayload({ ...base, system: '你是助手' }).system).toBe('你是助手')
+    expect(buildQiniuPayload({ ...base, system: '' }).messages).toEqual(base.messages)
+    const folded = buildQiniuPayload({ ...base, system: '你是助手' })
+    expect('system' in folded, '顶层不许再有 system').toBe(false)
+    expect(folded.messages).toEqual([{ role: 'system', content: '你是助手' }, ...base.messages])
     expect('reasoning_effort' in buildQiniuPayload({ ...base, reasoningEffort: '' })).toBe(false)
     // 声明了档位就必须真的发出去，否则选择器只是 UI 装饰。
     expect(buildQiniuPayload({ ...base, reasoningEffort: 'high' }).reasoning_effort).toBe('high')
@@ -70,5 +76,64 @@ describe('buildQiniuPayload：字段门禁', () => {
   it('temperature 只在有限数时下发', () => {
     expect('temperature' in buildQiniuPayload({ ...base, temperature: Number.NaN })).toBe(false)
     expect(buildQiniuPayload({ ...base, temperature: 0 }).temperature).toBe(0)
+  })
+})
+
+/**
+ * ★★★ **`parameters` 必须做 schema 规范化**（GitHub issue #217）。
+ *
+ * ## 缺陷
+ *
+ * 原实现把 `tool.parameters` **原样透传**，而 qiniu 走 OpenAI 兼容网关，
+ * 校验器要求 `parameters` 是合法 JSON Schema。报障者用真实 lib 产物实测：
+ * 五类形态（`{}` / 裸 schema / `object` 缺 `properties` / `array` 缺 `items` /
+ * 根级 `$schema`|`$id`）**全部被上游 400**：`tools is invalid: function name or
+ * schema definition is malformed`。用户侧表现是「选 qiniu 模型发消息必失败」。
+ *
+ * ## 为什么这些用例必须打在**这里**（而不是只测 `sanitizeToolSchema`）
+ *
+ * 那个函数本身早已有测试；漏的是**接线** —— qiniu 这份没接它。
+ * 只测叶子函数的话，把 `buildQiniuTools` 改回原样透传，叶子用例**照样全绿**。
+ */
+describe('★★★ buildQiniuTools：parameters 的 schema 规范化（issue #217）', () => {
+  const wire = (parameters: unknown) => buildQiniuTools([{ name: 'f', parameters } as never])[0]!.function as unknown as Record<string, unknown>
+  const params = (parameters: unknown) => wire(parameters).parameters as Record<string, unknown>
+
+  it('★★★ 空对象 `{}` ⇒ 补成合法 object schema（原样发 `{}` 必 400）', () => {
+    const p = params({})
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★★ 裸 schema（只有描述性字段、无约束关键字）⇒ 补 `type:object` + `properties:{}`', () => {
+    const p = params({ description: '一个对象' })
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★★ **带约束关键字但无 type 的 schema 不得被强加 `type:object`**（会按 object 校验而误拒合法输入）', () => {
+    const p = params({ minimum: 0 })
+    expect(p.type).toBeUndefined()
+    expect(p.minimum).toBe(0)
+  })
+
+  it('★★★ `type:object` 缺 `properties` ⇒ 补 `{}`', () => {
+    expect(params({ type: 'object' }).properties).toEqual({})
+  })
+
+  it('★★★ `type:array` 缺 `items` ⇒ 补 `items`', () => {
+    expect(params({ type: 'array' }).items).toBeDefined()
+  })
+
+  it('★★★ 根级 `$schema` / `$id` 必须剥掉（原样发必 400）', () => {
+    const p = params({ $schema: 'http://json-schema.org/draft-07/schema#', $id: 'x', type: 'object', properties: {} })
+    expect(p.$schema).toBeUndefined()
+    expect(p.$id).toBeUndefined()
+    expect(p.type).toBe('object')
+  })
+
+  it('★★ **无 `parameters` ⇒ 仍然整个省略该字段**（既有契约，本次不改）', () => {
+    const fn = wire(undefined)
+    expect('parameters' in fn).toBe(false)
   })
 })

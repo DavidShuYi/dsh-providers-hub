@@ -72,8 +72,10 @@
  */
 
 import { withDeadModelPruning } from './dead-model-store.js'
+import { LlmError } from './llm-error-compat.js'
 import { withAnalyzeImageScoping } from './codearts-vision.js'
 import { withStrongestReasoningDefault } from './reasoning-default.js'
+import { withProviderRequestRateLimit } from './rate-limit.js'
 
 /** dsh-llm 对「configurable provider 已存在」抛的 code。**当前仅作防御**保留。 */
 const DUPLICATE_DIRECTORY = 'DUPLICATE_DIRECTORY'
@@ -307,7 +309,12 @@ export async function* recordThroughStream(
           const reasoning = readCount(usage.reasoningTokens)
           if (input !== undefined) inputTokens = input
           if (output !== undefined) outputTokens = output
-          if (cacheRead !== undefined) cacheReadTokens = cacheRead > 0 ? cacheRead : undefined
+          // ⚠️ 明确上报的 0 必须原样保留（PR #122）：`0` = 这次没命中缓存，
+          // `undefined` = 上游没上报。折叠成 undefined 会让面板的命中率与网关
+          // 对外口径对不上（那边已经把两者分开了）。
+          // 下面 cacheWrite / reasoning 仍按旧的 `> 0` 省略 —— 那两个字段的
+          // 「0 与未上报」在本仓没有区分需求，别顺手改成同一套（会扩大改动面）。
+          if (cacheRead !== undefined) cacheReadTokens = cacheRead
           if (cacheWrite !== undefined) cacheWriteTokens = cacheWrite > 0 ? cacheWrite : undefined
           if (reasoning !== undefined) reasoningTokens = reasoning > 0 ? reasoning : undefined
           if (accountId === '') accountId = accountContext.accountId
@@ -471,6 +478,25 @@ export function registerAdapterIdempotent(
       target = withDeadModelPruning(providers, target, pruning)
     } catch (error) {
       warn?.(`[llm-register] 已失效模型剔除包装失败，使用原适配器: ${String(error)}`)
+    }
+  }
+  /**
+   * **渠道级 / 模型级主动请求间隔**（GitHub issue #230）。
+   *
+   * 放在**最外层**：它只关心「什么时候允许开始这一次请求」，与内层改
+   * `this` / 返回值 / options 的包装互不重叠；放最外层也保证无论内层怎么
+   * 重建 `prepareCall` 的返回对象，最终交给宿主的 `stream` 都被限速。
+   *
+   * ⚠️ 跳过两个**虚拟路由**：`aggregate` 与 `jet-hub-auto` 本身不持有渠道
+   * 配置，它们派发时经 `ctx.llm.stream(candidate)` 最终仍会命中**候选渠道
+   * 自己**的包装层 ⇒ 自然遵守该渠道的间隔。给它们再包一层只会拿一个永远
+   * 查不到的 provider id 做无意义检查。
+   */
+  if (!providers.includes('aggregate') && !providers.includes('jet-hub-auto')) {
+    try {
+      target = withProviderRequestRateLimit(providers, target)
+    } catch (error) {
+      warn?.(`[llm-register] 请求间隔包装失败，使用原适配器: ${String(error)}`)
     }
   }
   try {

@@ -13,6 +13,7 @@ import {
   clearRejectionLayer,
   createJetHubStore,
   mergeLegacyLoomyLock,
+  migrateDisabledModelKey,
   sanitizeAccounts,
   sanitizeAggregateAllowed,
   sanitizeAggregateOrder,
@@ -217,13 +218,25 @@ describe('老契约后端（SettingsStore）', () => {
       sessionBalanceEnabled: true,
       // save 未携带严格手动顺序 → 写出空表（= 全部走余额分档，升级前行为）。
       strictManualOrder: {},
+      // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）
+      creditWindows: {},
       preferredRotation: {},
+      // 子代理分配表同理：缺省即空表（= 没有已分配的子代理）
+      subagentAssignments: {},
+      // 子代理分配表同理：缺省即空表（= 没有已分配的子代理）
+      subagentAssignments: {},
       // save 未携带面板入口 → 写出「仅侧栏」（缺省），读回同值。
       panelEntry: 'sidebar',
       // save 未携带顺序 → 写出空数组（未自定义），读回同值。
+      // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
+      qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
+      // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
+      requestIntervals: {},
     })
     // ⚠️ 锁定表**不进**这份文档：它是同机多 profile 共享的，旧版本代码全量重写
     // 时不会携带自己不认识的键 —— 表放这儿会被静默抹掉（详见
@@ -388,13 +401,23 @@ describe('文件后端（FileStore）', () => {
       sessionBalanceEnabled: true,
       // 严格手动顺序缺省空表 —— 与升级前行为一致（余额分档优先）
       strictManualOrder: {},
+      // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）
+      creditWindows: {},
       preferredRotation: {},
+      // 子代理分配表同理：缺省即空表（= 没有已分配的子代理）
+      subagentAssignments: {},
       // 面板入口缺省「仅侧栏」—— 与升级前行为一致
       panelEntry: 'sidebar',
       // 顺序缺省空数组（未自定义）—— 与升级前行为一致
+      // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
+      qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
+      // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
+      requestIntervals: {},
     })
     // 落盘文本里也不该出现锁定表（它属于 permanent-locks.json）
     expect(readFileSync(statePath, 'utf-8')).not.toContain('permanentLocks')
@@ -506,6 +529,35 @@ describe('文件后端（FileStore）', () => {
       'utf-8',
     )
     expect(createJetHubStore(makeCtx(undefined)).load()?.sessionBalanceEnabled).toBe(true)
+  })
+
+  // ── 「已关闭供应商跟随手动排序」开关（与上面两组逐条同构，默认方向相反）──
+  it('⚠️ 已关闭供应商跟随手动排序 true 可跨实例读回（开了就是开了，含老契约后端）', async () => {
+    const writer = createJetHubStore(makeCtx(undefined))
+    await writer.save({ accounts: [], disabledModels: {}, closedProviderFollowsOrder: true })
+
+    const reader = createJetHubStore(makeCtx(undefined))
+    expect(reader.load()?.closedProviderFollowsOrder).toBe(true)
+  })
+
+  it('老文档没有该开关时缺省关闭（= 升级前行为：已关闭组仍按声明序）', () => {
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(
+      join(dir, 'jet-hub', 'state.json'),
+      JSON.stringify({ accounts: [], disabledModels: {} }),
+      'utf-8',
+    )
+    expect(createJetHubStore(makeCtx(undefined)).load()?.closedProviderFollowsOrder).toBe(false)
+  })
+
+  it('该开关落盘时脏值被归一化为关闭（不能把 "on" 当成打开）', () => {
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(
+      join(dir, 'jet-hub', 'state.json'),
+      JSON.stringify({ accounts: [], disabledModels: {}, closedProviderFollowsOrder: 'on' }),
+      'utf-8',
+    )
+    expect(createJetHubStore(makeCtx(undefined)).load()?.closedProviderFollowsOrder).toBe(false)
   })
 
   /**
@@ -912,13 +964,23 @@ describe('文件后端（FileStore）', () => {
       sessionBalanceEnabled: true,
       // 严格手动顺序同理：写盘时缺省即空表（= 余额分档优先），读回同值。
       strictManualOrder: {},
+      // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）
+      creditWindows: {},
       preferredRotation: {},
+      // 子代理分配表同理：缺省即空表（= 没有已分配的子代理）
+      subagentAssignments: {},
       // 面板入口同理：写盘时缺省即「仅侧栏」，读回同值。
       panelEntry: 'sidebar',
       // 顺序缺省空数组（未自定义）：读回同值。
+      // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
+      qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
+      // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
+      requestIntervals: {},
     })
   })
 })
@@ -1210,6 +1272,27 @@ describe('sanitizeAggregateOrderMode（只有字面量 manual 才算手工）', 
     expect(sanitizeAggregateOrderMode(null)).toBe('expiry')
     expect(sanitizeAggregateOrderMode('MANUAL')).toBe('expiry')
     expect(sanitizeAggregateOrderMode(1)).toBe('expiry')
+  })
+})
+
+describe('migrateDisabledModelKey：改名把模型级关闭位一起带走（双审 B1）', () => {
+  const BEFORE = { aggregate: { 'qwen4-max': true, other: true } }
+
+  it('旧键删除、新键置关闭（不回退成静默开启）', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'renamed'))
+      .toEqual({ aggregate: { other: true, renamed: true } })
+  })
+
+  it('目标已关闭时取「或」并去重（同一个键只留一条）', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'other'))
+      .toEqual({ aggregate: { other: true } })
+  })
+
+  it('无变更返回**原引用**（调用方据此跳过无意义的落盘），且不改入参', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'never-disabled', 'x')).toBe(BEFORE)
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'qwen4-max')).toBe(BEFORE)
+    expect(migrateDisabledModelKey(BEFORE, 'buddy', 'qwen4-max', 'x')).toBe(BEFORE)
+    expect(BEFORE.aggregate).toEqual({ 'qwen4-max': true, other: true })
   })
 })
 

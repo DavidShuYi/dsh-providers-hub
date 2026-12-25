@@ -345,6 +345,52 @@ const MAGICREW_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAY
  */
 const MARVIS_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzBCNUZGRiIvPjxwYXRoIGQ9Ik01IDE4VjZoMi42bDQuNCA3LjFMMTYuNCA2SDE5djEyaC0yLjVWOS45bC0zLjkgNi4yaC0xLjJMNy41IDkuOVYxOEg1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=='
 
+/**
+ * AgnesCode（`agnescode` + `agnescodeintl`，2026-11-19）—— **占位图标**。
+ *
+ * ⚠️ 这是**自制占位**，不是官方 logo：本轮没取到可核对的官方 SVG
+ *（网页端 `app.agnes-ai.cn` 根路径实测 403 维护页）。
+ * 形状 = 圆角方块 + 白色「A」，与其它占位图标同风格；拿到官方资产后**只换
+ * 本常量**即可（两站共用，与 `magicrewintl` / `monkeycodeintl` 同型）。
+ */
+const AGNESCODE_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzBGNzY2RSIvPjxwYXRoIGQ9Ik0xMS4xIDVoMS44TDE3IDE5aC0yLjZsLS45LTNIMTAuNWwtLjkgM0g3TDExLjEgNXoiIGZpbGw9IiNmZmYiLz48cGF0aCBkPSJNMTIgOS4ybC0xLjQgNC4zaDIuOEwxMiA5LjJ6IiBmaWxsPSIjMEY3NjZFIi8+PC9zdmc+'
+
+// Today 面板图标（取自官方安装目录 D:\Program Files\Today CN\...\resources\icon.png 缩至 48x48 PNG，国内版与国际版共用）。
+const TODAY_ICON = 'data:image/png;base64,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'
+
+/**
+ * QuWork 面板图标（官方 `https://quwork.cn/brand/qw-mark.svg`，深色 mark +
+ * 蓝色星点）。图标容器是白底（见 `jet-hub-styles.js` 的 `.dim-jh-providerIcon.qurwork`），
+ * 深色 mark 在两种主题下都可读。
+ */
+const QURWORK_ICON = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHZpZXdCb3g9Ii04IDcuNSA2NCAzMy41IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPgo8cGF0aCBpZD0iU3VidHJhY3QiIGQ9Ik0xMi41IDExLjVDMTkuNDAzNiAxMS41IDI1IDE3LjA5NjQgMjUgMjRDMjUgMjUuOTMwNSAyNC41NjE0IDI3Ljc1ODIgMjMuNzc5OSAyOS4zOTA1QzIzLjc0MjkgMjkuNDY3NiAyMy42NDEgMjkuNDg0MyAyMy41ODA2IDI5LjQyMzhMMjEuNDgxMSAyNy4zMjQ0QzIwLjk1ODkgMjYuODAyMiAyMC43ODY1IDI2LjAzNzIgMjAuODk5NiAyNS4zMDc1QzIwLjk2NTYgMjQuODgxMyAyMSAyNC40NDQ3IDIxIDI0QzIxIDE5LjMwNTYgMTcuMTk0NCAxNS41IDEyLjUgMTUuNUM3LjgwNTU4IDE1LjUgNCAxOS4zMDU2IDQgMjRDNCAyOC42OTQ0IDcuODA1NTggMzIuNSAxMi41IDMyLjVDMTIuOTQ0NSAzMi41IDEzLjM4MSAzMi40NjU2IDEzLjgwNzEgMzIuMzk5NkMxNC41MzY4IDMyLjI4NjUgMTUuMzAxNyAzMi40NTg5IDE1LjgyMzggMzIuOTgxTDE3LjkyMzMgMzUuMDgwNkMxNy45ODM4IDM1LjE0MSAxNy45NjcxIDM1LjI0MjkgMTcuODkgMzUuMjc5OEMxNi4yNTc4IDM2LjA2MTIgMTQuNDMwMyAzNi41IDEyLjUgMzYuNUM1LjU5NjQ0IDM2LjUgMCAzMC45MDM2IDAgMjRDMCAxNy4wOTY0IDUuNTk2NDQgMTEuNSAxMi41IDExLjVaIiBmaWxsPSIjMEYxMTE1Ii8+CjxwYXRoIGlkPSJVbmlvbiIgZD0iTTM3LjA2NTkgMzIuMzM1OUw0MC41NzU5IDI0LjgwOTRDNDEuMjMyOCAyMy40MDA2IDQyLjY0NjUgMjIuNSA0NC4yMDEgMjIuNUg0NS44NzAyQzQ1Ljk2MTYgMjIuNSA0Ni4wMjIxIDIyLjU5NSA0NS45ODM1IDIyLjY3NzhMNDAuMDc2NiAzNS4zNDUyQzM5Ljc0ODEgMzYuMDQ5NyAzOS4wNDEyIDM2LjUgMzguMjYzOSAzNi41SDM1LjkzNTZDMzUuMTg4NiAzNi41IDM0LjUwMzkgMzYuMDgzOCAzNC4xNjAxIDM1LjQyMDZMMzAuNzUgMjguODQ0MkwyNy4zMzk5IDM1LjQyMDZDMjYuOTk2MSAzNi4wODM4IDI2LjMxMTQgMzYuNSAyNS41NjQ0IDM2LjVIMjIuOTk5OEMyMi40Njk0IDM2LjUgMjEuOTYwNyAzNi4yODkzIDIxLjU4NTYgMzUuOTE0MkwxMi4zNTk5IDI2LjY4ODVDMTIuMjgxMSAyNi42MDk3IDEyLjMzNjkgMjYuNDc1MSAxMi40NDgzIDI2LjQ3NTFIMTYuMTQ2OUMxNy4yMDc3IDI2LjQ3NTEgMTguMjI1MSAyNi44OTY1IDE4Ljk3NTMgMjcuNjQ2N0wyNC4xNzA5IDMyLjg0MjNMMjguOTc0NSAyMy41NzkzQzI5LjMxODMgMjIuOTE2MiAzMC4wMDMgMjIuNSAzMC43NSAyMi41QzMxLjQ5NjkgMjIuNSAzMi4xODE3IDIyLjkxNjIgMzIuNTI1NSAyMy41Nzk0TDM3LjA2NTkgMzIuMzM1OVoiIGZpbGw9IiMwRjExMTUiLz4KPHBhdGggaWQ9IlN0YXIgMyIgZD0iTTQ0LjI2NTUgMTQuMTMzNkM0NC4zNDYxIDEzLjkxNiA0NC42NTM5IDEzLjkxNiA0NC43MzQ1IDE0LjEzMzZMNDUuNDA1NCAxNS45NDY5QzQ1LjQzMDcgMTYuMDE1MyA0NS40ODQ3IDE2LjA2OTMgNDUuNTUzMSAxNi4wOTQ2TDQ3LjM2NjQgMTYuNzY1NUM0Ny41ODQgMTYuODQ2MSA0Ny41ODQgMTcuMTUzOSA0Ny4zNjY0IDE3LjIzNDVMNDUuNTUzMSAxNy45MDU0QzQ1LjQ4NDcgMTcuOTMwNyA0NS40MzA3IDE3Ljk4NDcgNDUuNDA1NCAxOC4wNTMxTDQ0LjczNDUgMTkuODY2NEM0NC42NTM5IDIwLjA4NCA0NC4zNDYxIDIwLjA4NCA0NC4yNjU1IDE5Ljg2NjRMNDMuNTk0NiAxOC4wNTMxQzQzLjU2OTMgMTcuOTg0NyA0My41MTUzIDE3LjkzMDcgNDMuNDQ2OSAxNy45MDU0TDQxLjYzMzYgMTcuMjM0NUM0MS40MTYgMTcuMTUzOSA0MS40MTYgMTYuODQ2MSA0MS42MzM2IDE2Ljc2NTVMNDMuNDQ2OSAxNi4wOTQ2QzQzLjUxNTMgMTYuMDY5MyA0My41NjkzIDE2LjAxNTMgNDMuNTk0NiAxNS45NDY5TDQ0LjI2NTUgMTQuMTMzNloiIGZpbGw9IiMwNjYxRkYiLz4KPC9zdmc+';
+
+/**
+ * DevEco Code（华为 DevEco Studio 账号体系的**内置模型通道**，2026-12-12）面板图标：
+ * **手写内联 SVG**（华为蓝 `#0a59f7` 圆角方块 + 白色 `<` `/` `>` 三个笔画），
+ * **不是官方素材**。
+ *
+ * ## 为什么不取官方 favicon
+ *
+ * DevEco Code 站点（`cn.devecostudio.huawei.com`）的官方 favicon 是 **16×16 的
+ * 华为企业 logo（红色花瓣）**，**不是本产品图标** —— 直接拿来会与同门渠道
+ * `codearts` / `officeace` 的华为系图标混成一个样（那一行看起来像华为云产品，
+ * 用户分不清点的是哪个渠道）；16×16 位图缩放到 20×20 本身也会糊。
+ *
+ * ## 与同文件先例一致（手绘占位）
+ *
+ * 做法照本文件的 `LOBSTERAI_ICON` / `QODER_ICON` / `TRAE_ICON` 先例：拿不到可核对的
+ * 官方小图标时**手写内联 SVG**（体积小、无色差，在 `.dim-jh-providerIcon` 白底容器里
+ * 20×20 下清晰），并在注释里**如实写明「手写、非官方美术资产」**；将来拿到官方素材
+ * 只换本常量即可，`PROVIDER_ICONS` 的键名不动。
+ *
+ * ⚠️ 内容是**预先算好的 base64 字面量**，不用 `btoa()` 运行时拼接：该 bundle 由
+ * esbuild 打包，目标环境未必提供 `btoa`（理由与 LobsterAI 那条注释完全相同）。
+ */
+const DEVECO_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0Ij48cmVjdCB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI1IiBmaWxsPSIjMGE1OWY3Ii8+PHBhdGggZD0iTTkuNCA3LjggNS45IDEybDMuNSA0LjIiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxLjciIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwYXRoIGQ9Ik0xNC42IDcuOCAxOC4xIDEybC0zLjUgNC4yIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMS43IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48cGF0aCBkPSJNMTMuMSA2LjYgMTAuOSAxNy40IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMS43IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4='
+
+const QWENWORK_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM2MzY2ZjEiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM5MzMzZWEiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iNTYiIGhlaWdodD0iNTYiIHJ4PSIxNCIgZmlsbD0idXJsKCNnKSIvPjxjaXJjbGUgY3g9IjI5IiBjeT0iMzAiIHI9IjE0IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNi41Ii8+PHBhdGggZD0iTTMzIDM1bDEzIDEzIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNi41IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48cGF0aCBkPSJNNDcgMTNsMS44IDQuMkw1MyAxOWwtNC4yIDEuOEw0NyAyNWwtMS44LTQuMkw0MSAxOWw0LjItMS44eiIgZmlsbD0iI2UwZTdmZiIvPjwvc3ZnPg==';
+
 export const PROVIDER_ICONS = {
   codearts: CODEARTS_ICON,
   buddy: CODEBUDDY_ICON,
@@ -398,6 +444,24 @@ export const PROVIDER_ICONS = {
   //    漏加这行 ⇒ `provider-registry.spec.ts` 的「键集合 == registry id 集合」
   //    断言变红（而不是渲染出空白图标）—— 这正是把图标表做成纯数据模块的理由。
   marvis: MARVIS_ICON,
+  // ⚠️ AgnesCode（2026-11-19，本 fork 独有）：**自制占位图标**（见 AGNESCODE_ICON
+  //    注释）。`PROVIDER_ICONS` 的键集合与 registry 的 id 集合必须完全相等
+  //    （`provider-icon-coverage.spec.ts` + `provider-registry.spec.ts` 都有
+  //    行为断言）⇒ 两站漏任一键都会红，而不是渲染出一张空白图标。
+  agnescode: AGNESCODE_ICON,
+  // ⚠️ 国际站与国内站共用同一个占位（同产品、两套部署），与 magicrewintl 同型。
+  agnescodeintl: AGNESCODE_ICON,
+  today: TODAY_ICON,
+  todayintl: TODAY_ICON,
+  // QuWork（2026-12-08，本 fork 独有）：官方 mark。漏加这行 ⇒
+  // `provider-registry.spec.ts` / `provider-icon-coverage.spec.ts` 的
+  // 「键集合 == registry id 集合」断言变红。
+  qurwork: QURWORK_ICON,
+  // DevEco Code（2026-12-12，本 fork 独有）：**手绘内联 SVG**（见 DEVECO_ICON 注释 ——
+  //    官方 favicon 是华为企业 logo，与 codearts / officeace 的华为系图标会混淆）。
+  //    漏加这行 ⇒ `provider-registry.spec.ts` 的「键集合 == registry id 集合」与
+  //    `provider-icon-coverage.spec.ts` 的覆盖断言同时变红（而不是渲染出空白图标）。
+  deveco: DEVECO_ICON,
   aggregate: AGGREGATE_ICON,
   // ⚠️ Codely（Unity，本 fork 独有）：UI 先行阶段（registry 里 channel:false），
   //    但图标键集合守卫按**全量** registry 比对 —— 漏加这行会红（而非渲染空白图标）。
@@ -410,4 +474,7 @@ export const PROVIDER_ICONS = {
   //    但「守卫全绿 + 有警告」这种组合正是本仓库记过的「假绿」形态：
   //    一旦哪天两处值不同，就会变成静默用错图标而无人报警。
   codely: CODELY_ICON,
+  // 千问办公国内 / 国际：logoClass 同为 qwenwork，但键各占一行且不重复。
+  qwenwork: QWENWORK_ICON,
+  qwenworkintl: QWENWORK_ICON,
 };

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import {
   AccountPool,
+  providerCatalogVisible,
   rateLimitSinkEnabled,
   sinkAccountToProviderEnd,
 } from '../../src/account-pool.js'
@@ -1104,6 +1105,27 @@ describe('AccountPool', () => {
    * ③ **选号按账号排除**（不是按模型）—— 11140 是账号级，换模型也必然 403。
    */
   describe('★ 账号级封禁标记（issue IKS2MV）', () => {
+    it('LobsterAI 账号限制只写 policy 标记、绝不写 enabled:false；清除限制后一步恢复', async () => {
+      await pool.addAccount(makeMockAccount({ provider: 'lobsterai', id: 'lobster-a', enabled: true }))
+      await pool.markAccountPolicyBlocked('lobster-a', '账号受限')
+      // ⚠️ 历史缺陷：mark 顺手写 enabled:false ⇒ 用户点「重置」只清 policy、enabled
+      //    仍是 false，账号依旧不可用（还要再点一次启用）。上游受限 ≠ 用户手动停用。
+      expect(pool.findAccount('lobster-a')).toMatchObject({
+        enabled: true, policyBlockedAtMs: expect.any(Number), policyBlockedMessage: '账号受限',
+      })
+      await pool.clearAccountPolicyBlocked('lobster-a')
+      expect(pool.findAccount('lobster-a')?.policyBlockedAtMs).toBeUndefined()
+      expect(pool.findAccount('lobster-a')?.enabled).toBe(true)
+    })
+
+    it('清除限制不会自行开启用户手动停用的账号（重置不清 enabled）', async () => {
+      await pool.addAccount(makeMockAccount({ provider: 'lobsterai', id: 'lobster-b', enabled: false }))
+      await pool.markAccountPolicyBlocked('lobster-b', '账号受限')
+      expect(pool.findAccount('lobster-b')?.enabled).toBe(false)
+      await pool.clearAccountPolicyBlocked('lobster-b')
+      expect(pool.findAccount('lobster-b')?.enabled).toBe(false)
+    })
+
     it('★★ 写入后整个账号从选号里消失（与「逐模型限流」不同）', async () => {
       // ⚠️ 选号会去解析凭据：没有凭据的账号恒返回 null（那是「凭据坏」，
       //    不是「封禁」）—— 先把凭据放好，判据才打在过滤逻辑上。
@@ -2944,6 +2966,47 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
    * 但判据必须分开 —— 网关开关丢键的后果是「回到默认启用」，绝不能反过来
    * 把一次读取失败变成「网关被静默关掉」。
    */
+  describe('Qoder 单账号限流设置', () => {
+    it.each(['SettingsStore', 'FileStore'])('%s：旧状态默认开启，两渠道独立保存', async (store) => {
+      vi.stubEnv('DSH_QODER_TRAFFIC_GUARD', '')
+      try {
+        const context = store === 'SettingsStore' ? createMockContext([makeMockAccount()]) : {}
+        const pool = new AccountPool(context as never)
+        expect(pool.qoderTrafficGuardEnabled('qoder')).toBe(true)
+        expect(pool.qoderTrafficGuardEnabled('qodercn')).toBe(true)
+        await pool.setQoderTrafficGuardEnabled('qoder', false)
+        await pool.setGatewayEnabled(false)
+        const reloaded = new AccountPool(context as never)
+        expect(reloaded.qoderTrafficGuardEnabled('qoder')).toBe(false)
+        expect(reloaded.qoderTrafficGuardEnabled('qodercn')).toBe(true)
+        vi.stubEnv('DSH_QODER_TRAFFIC_GUARD', 'off')
+        expect(reloaded.qoderTrafficGuardEnabled('qodercn')).toBe(false)
+        await reloaded.setQoderTrafficGuardEnabled('qodercn', true)
+        expect(new AccountPool(context as never).qoderTrafficGuardEnabled('qodercn')).toBe(true)
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    })
+
+    it('保存失败时后续写入不会落盘失败的开关值', async () => {
+      vi.stubEnv('DSH_QODER_TRAFFIC_GUARD', '')
+      try {
+        const context = createMockContext([], { failReplaceOf: (call) => call === 0 })
+        const pool = new AccountPool(context as never)
+        const failed = pool.setQoderTrafficGuardEnabled('qoder', false)
+        const succeeded = pool.setQoderTrafficGuardEnabled('qodercn', false)
+        await expect(failed).rejects.toThrow()
+        await succeeded
+        expect(pool.qoderTrafficGuardEnabled('qoder')).toBe(true)
+        const reloaded = new AccountPool(context as never)
+        expect(reloaded.qoderTrafficGuardEnabled('qoder')).toBe(true)
+        expect(reloaded.qoderTrafficGuardEnabled('qodercn')).toBe(false)
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    })
+  })
+
   describe('本机网关开关', () => {
     it('默认启用（老用户升级后行为不变）', () => {
       expect(new AccountPool(createMockContext() as never).gatewayEnabled()).toBe(true)
@@ -3094,6 +3157,66 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
       await other.setProviderOrder(['buddy'])
 
       expect(new AccountPool(seeded as never).sessionBalanceEnabled()).toBe(false)
+    })
+  })
+
+  /**
+   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
+   *
+   * ⚠️ 与上面两组**判据同构**（默认值 / 跨实例落盘 / 重开可读回 / 改开关不抹
+   * 别的键 / 无关写入不抹本键），但**默认方向相反**：本开关打开会改变既有展示
+   * 顺序，缺键必须回到 `false`（= 升级前行为），不能替老用户默认做主。
+   */
+  describe('已关闭供应商跟随手动排序开关', () => {
+    it('默认关闭（老用户升级后展示顺序不变）', () => {
+      expect(new AccountPool(createMockContext() as never).closedProviderFollowsOrder()).toBe(false)
+    })
+
+    it('⚠️ 打开后可读回，且跨实例落盘（开了就是开了）', async () => {
+      const seeded = createMockContext([makeMockAccount()])
+      const writer = new AccountPool(seeded as never)
+      expect(writer.closedProviderFollowsOrder()).toBe(false)
+      await writer.setClosedProviderFollowsOrder(true)
+      expect(writer.closedProviderFollowsOrder()).toBe(true)
+
+      // 新实例从同一后端载入 —— 证明不是只改了内存副本。
+      expect(new AccountPool(seeded as never).closedProviderFollowsOrder()).toBe(true)
+    })
+
+    it('重新关闭后可读回 false', async () => {
+      const seeded = createMockContext()
+      const pool = new AccountPool(seeded as never)
+      await pool.setClosedProviderFollowsOrder(true)
+      await pool.setClosedProviderFollowsOrder(false)
+      expect(pool.closedProviderFollowsOrder()).toBe(false)
+    })
+
+    it('⚠️ 改开关不得抹掉同一文档里的账号与黑名单', async () => {
+      const seeded = createMockContext([makeMockAccount()])
+      const pool = new AccountPool(seeded as never)
+      await pool.setClosedProviderFollowsOrder(true)
+
+      const raw = seeded.replacePayloads.at(-1) as
+        {
+          accounts?: ProviderAccountEntry[]
+          disabledModels?: Record<string, unknown>
+          closedProviderFollowsOrder?: boolean
+        }
+      expect(raw.accounts).toHaveLength(1)
+      expect(raw.disabledModels).toBeDefined()
+      expect(raw.closedProviderFollowsOrder).toBe(true)
+    })
+
+    it('⚠️ 另一次无关写入不得把已打开的开关抹回关闭', async () => {
+      // `SettingsStore.save` 是整体替换白名单 —— 漏键时任何一次顺序写入都会
+      // 把本开关从文档里删掉，重启后静默回到声明序。
+      const seeded = createMockContext([makeMockAccount()])
+      const writer = new AccountPool(seeded as never)
+      await writer.setClosedProviderFollowsOrder(true)
+      const other = new AccountPool(seeded as never)
+      await other.setProviderOrder(['buddy'])
+
+      expect(new AccountPool(seeded as never).closedProviderFollowsOrder()).toBe(true)
     })
   })
 
@@ -3313,5 +3436,252 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
       expect(raw.disabledModels).toBeDefined()
       expect(raw.providerOrder).toEqual(['buddy', 'zcode'])
     })
+  })
+})
+
+/**
+ * ★ per-provider 分档窗口的存储层守卫（2026-11-19）。
+ *
+ * 走**真实 AccountPool**（不是替身），验证「内存缓存 + 落盘载荷 + 返回值副本」。
+ */
+describe('AccountPool：per-provider 分档窗口', () => {
+  it('★★ 缺键 => undefined（回落环境变量/默认，升级前行为）', () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    expect(pool.creditWindow('trae')).toBeUndefined()
+  })
+
+  it('★ 写入后可读回', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { windowDays: 7, imminentDays: 3 })
+    expect(pool.creditWindow('trae')).toEqual({ windowDays: 7, imminentDays: 3 })
+  })
+
+  it('★★★ 返回值是副本（变异 M8 实测无牙后补）', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { windowDays: 7 })
+    const got = pool.creditWindow('trae')
+    got.windowDays = 999
+    expect(pool.creditWindow('trae').windowDays, '外部改副本不该影响存储').toBe(7)
+  })
+
+  it('★★ 恢复默认 = 删键（不是写空对象）', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { windowDays: 7 })
+    await pool.setCreditWindow('trae', undefined)
+    expect(pool.creditWindow('trae')).toBeUndefined()
+  })
+
+  it('★★★ 落盘载荷必须带 creditWindows（漏了会被其它写入抹掉）', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { windowDays: 7, imminentDays: 3 })
+    const raw = seeded.replacePayloads.at(-1) as { creditWindows?: Record<string, unknown> }
+    expect(raw.creditWindows, '落盘载荷必须包含 creditWindows').toEqual({
+      trae: { windowDays: 7, imminentDays: 3 },
+    })
+  })
+
+  it('★★ 其它写入不得抹掉已存的窗口', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { windowDays: 7 })
+    await pool.setProviderOrder(['buddy', 'zcode'])
+    const raw = seeded.replacePayloads.at(-1) as { creditWindows?: Record<string, unknown> }
+    expect(raw.creditWindows, '无关写入后窗口必须还在').toEqual({ trae: { windowDays: 7 } })
+    expect(pool.creditWindow('trae')).toEqual({ windowDays: 7 })
+  })
+
+  it('★ 数字 0 被正确保存（不是被当假值丢掉）', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('trae', { imminentDays: 0 })
+    expect(pool.creditWindow('trae')).toEqual({ imminentDays: 0 })
+  })
+
+  it('⚠️ 空 provider id => 无操作', async () => {
+    const seeded = createMockContext()
+    const pool = new AccountPool(seeded as never)
+    await pool.setCreditWindow('', { windowDays: 7 })
+    expect(pool.creditWindow('')).toBeUndefined()
+  })
+})
+
+
+/**
+ * ★★★ **停用账号不得让 provider 通过目录门控**（2026-11-20 真实首屏卡顿修复）。
+ *
+ * ## 真实缺陷
+ *
+ * `hasLoggedInAccount` 的判据是「凭据可解析」，**刻意不看 `enabled`**
+ *（那条语义是对的 —— 停用只影响自动选号，与「是否已登录」无关，
+ * 见 `TRAE 签到设备轮换代次` 那个 describe 里的「账号被停用时仍返回 true」用例）。
+ *
+ * 但**目录拉取**付的是真金白银：本机 `cline` 的账号已停用、凭据还在
+ * ⇒ 通过门控 ⇒ 真的去拉「两个端点 + models.dev」
+ * ⇒ models.dev 实测 25 秒超时 × `MODELS_DEV_TIMEOUT_MS` × 重试 ⇒ **首屏 60 秒+**。
+ *
+ * ⇒ 新增 `hasEnabledLoggedInAccount`：目录拉取用更严的判据（看 `enabled`）。
+ *
+ * ⚠️ **两个方法都必须保留**：老的「不看 enabled」语义服务于展示与其它调用方，
+ * 不能因为新增了严格版就把它改掉。
+ *
+ * ⚠️ 本节是**独立顶层 describe**（自带 ctx/pool/工厂）—— 追加段落时若不确认
+ * 作用域，会以 ReferenceError 整段失败（本文件已有一次前车之鉴，见
+ * `setAccountsEnabled` 上方的说明）。
+ */
+describe('AccountPool · hasEnabledLoggedInAccount（目录拉取专用判据）', () => {
+  let ctx: ReturnType<typeof createMockContext>
+  let pool: AccountPool
+
+  /** 本地工厂（不跨 describe 复用，避免作用域耦合）。 */
+  function makeTraeAccount(overrides: Partial<ProviderAccountEntry> = {}): ProviderAccountEntry {
+    return {
+      id: 'trae-1',
+      provider: 'trae',
+      nickname: 'trae-user',
+      enabled: true,
+      credentialRef: 'TRAE_ACCOUNT_T1',
+      createdAt: Date.now(),
+      refreshable: true,
+      ...overrides,
+    }
+  }
+
+  beforeEach(() => {
+    ctx = createMockContext()
+    pool = new AccountPool(ctx as never)
+  })
+
+  it('★★★ 账号停用但凭据还在 ⇒ false（不得拉目录）', async () => {
+    await pool.addAccount(makeTraeAccount({ enabled: false }))
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    // ⚠️ 旧判据（凭据可解析）应为 true —— 那正是本缺陷的成因
+    expect(await pool.hasLoggedInAccount('trae'), '旧判据：凭据在就算已登录').toBe(true)
+    // ★ 新判据必须 false
+    expect(await pool.hasEnabledLoggedInAccount('trae'), '新判据：停用 ⇒ 不拉目录').toBe(false)
+  })
+
+  it('★★ 有启用账号 ⇒ true（正常路径不受影响）', async () => {
+    await pool.addAccount(makeTraeAccount())
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    expect(await pool.hasEnabledLoggedInAccount('trae')).toBe(true)
+  })
+
+  it('★★ 一个停用 + 一个启用 ⇒ true（只要有一个启用就拉）', async () => {
+    await pool.addAccount(makeTraeAccount({ id: 'trae-off', enabled: false }))
+    await pool.addAccount(makeTraeAccount({ id: 'trae-on', credentialRef: 'TRAE_ACCOUNT_T2' }))
+    // 只有**启用**那个的凭据可用
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T2'), '{"access_token":"AT"}')
+    expect(await pool.hasEnabledLoggedInAccount('trae')).toBe(true)
+  })
+
+  it('★★ 只有停用号的凭据可用 ⇒ false（不得因它拉目录 —— cline 的真实形态）', async () => {
+    await pool.addAccount(makeTraeAccount({ id: 'trae-off', enabled: false }))
+    await pool.addAccount(makeTraeAccount({ id: 'trae-on', credentialRef: 'TRAE_ACCOUNT_T2' }))
+    // ⚠️ **只有停用那个**有凭据；启用那个读不到
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    expect(await pool.hasEnabledLoggedInAccount('trae'), '停用号的凭据不算数').toBe(false)
+  })
+
+  it('★ 无账号 ⇒ false', async () => {
+    expect(await pool.hasEnabledLoggedInAccount('trae')).toBe(false)
+  })
+
+  it('★ enabled 缺省视为启用（与账号池其它判据一致）', async () => {
+    const entry = makeTraeAccount()
+    delete (entry as { enabled?: boolean }).enabled
+    await pool.addAccount(entry)
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    expect(await pool.hasEnabledLoggedInAccount('trae')).toBe(true)
+  })
+})
+
+
+/**
+ * ★★★ **`providerCatalogVisible` 必须用「已登录**且启用**」判据**
+ *（2026-11-20 真实首屏卡顿修复 —— 变异 M2 无牙后补）。
+ *
+ * ## 它守的是哪一环
+ *
+ * `hasEnabledLoggedInAccount`（上面的 describe）只是**判据本身**。
+ * 真正决定「要不要为某家拉目录」的是**接线**：骨架 `ModelCatalog.listModels`
+ * 第一步就是
+ *
+ * ```ts
+ * if (!await providerCatalogVisible(deps.accountPool, providerId)) return []
+ * ```
+ *
+ * ⇒ 若本函数退回「不看 enabled」的旧判据，**停用账号照样会去拉目录**
+ *（本机 cline = models.dev 25 秒超时 × 重试 = 首屏 60 秒+），
+ * 而 `hasEnabledLoggedInAccount` 自己的用例**全绿** —— 那正是 M2 的形态。
+ *
+ * ⚠️ 判据必须**行为级**（真的调这个函数），不能只做源码文本断言：
+ * 文本断言挡不住「函数留着但接线改回去」。
+ */
+describe('AccountPool · providerCatalogVisible（目录门控接线）', () => {
+  let ctx: ReturnType<typeof createMockContext>
+  let pool: AccountPool
+  const ENV_KEY = 'DSH_HIDE_MODELS_WITHOUT_ACCOUNT'
+  let savedEnv: string | undefined
+
+  function makeTraeAccount(overrides: Partial<ProviderAccountEntry> = {}): ProviderAccountEntry {
+    return {
+      id: 'trae-1',
+      provider: 'trae',
+      nickname: 'trae-user',
+      enabled: true,
+      credentialRef: 'TRAE_ACCOUNT_T1',
+      createdAt: Date.now(),
+      refreshable: true,
+      ...overrides,
+    }
+  }
+
+  beforeEach(() => {
+    savedEnv = process.env[ENV_KEY]
+    // 门控默认开启（只有显式假值才关），这里显式写 '1' 避免受外部环境影响。
+    process.env[ENV_KEY] = '1'
+    ctx = createMockContext()
+    pool = new AccountPool(ctx as never)
+  })
+
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env[ENV_KEY]
+    else process.env[ENV_KEY] = savedEnv
+  })
+
+  it('★★★ 账号停用但凭据还在 ⇒ **不得**为它拉目录（false）', async () => {
+    await pool.addAccount(makeTraeAccount({ enabled: false }))
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    // 先确认底层判据确实分叉（否则本用例测不到接线）
+    expect(await pool.hasLoggedInAccount('trae'), '旧判据为 true').toBe(true)
+    expect(await pool.hasEnabledLoggedInAccount('trae'), '新判据为 false').toBe(false)
+    // ★ 接线必须走严格判据
+    expect(await providerCatalogVisible(pool, 'trae'), '停用 ⇒ 不拉目录').toBe(false)
+  })
+
+  it('★★ 有启用账号 ⇒ true（正常展示不受影响）', async () => {
+    await pool.addAccount(makeTraeAccount())
+    await ctx.credentials.set(credentialRef('TRAE_ACCOUNT_T1'), '{"access_token":"AT"}')
+    expect(await providerCatalogVisible(pool, 'trae')).toBe(true)
+  })
+
+  it('★★ 无账号 ⇒ false（既有语义不变）', async () => {
+    expect(await providerCatalogVisible(pool, 'trae')).toBe(false)
+  })
+
+  it('★ 池缺席 ⇒ true（能力检测，不因缺依赖而隐藏全部模型）', async () => {
+    expect(await providerCatalogVisible(undefined, 'trae')).toBe(true)
+  })
+
+  it('★ 显式关闭开关 ⇒ true（用户选择不看门控）', async () => {
+    process.env[ENV_KEY] = '0'
+    await pool.addAccount(makeTraeAccount({ enabled: false }))
+    // 没有凭据也无所谓：开关关闭时直接放行
+    expect(await providerCatalogVisible(pool, 'trae')).toBe(true)
   })
 })

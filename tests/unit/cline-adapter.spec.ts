@@ -35,11 +35,11 @@ const POOL_ACCOUNT_ID = 'cline-bb211a53'
 /** 实测凭据形态（access_token 自带 workos: 前缀）。 */
 const cred: ClineCredential = {
   access_token: 'workos:eyJhbGciOiJSUzI1NiIs',
-  refresh_token: 'tmgEeM2rd9ybYoWpXl8JqUfvK',
+  refresh_token: '<REDACTED-cline-workos-refresh-token>',
   expire_time: Date.now() + 3_600_000,
-  account_id: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-  email: 'ijetlee@163.com',
-  nickname: 'ijetlee@163.com',
+  account_id: 'usr-example-0001',
+  email: 'user@example.com',
+  nickname: 'user@example.com',
 }
 
 /**
@@ -2045,5 +2045,40 @@ describe('stream 门禁的后缀回退（issue #18 的第二条腿）', () => {
       inputModalitiesFor(id: string): readonly string[] | undefined
     }).inputModalitiesFor('cline-pass/base-model-1017')
     expect(mods).toContain('image')
+  })
+})
+
+/**
+ * PR #270 双审 E（2026-12-20）：cline 原先没有 `refreshForPanel` / 不读失效表 ——
+ * `remoteComplete` 短路让 force 变成静默 no-op。补手动刷新钩子并锁行为。
+ */
+describe('ClineAdapter 手动刷新（refreshForPanel）', () => {
+  it('清 remoteComplete 短路后真正重读目录（force 对 cline 不再是 no-op）', async () => {
+    let models: ClineModel[] = MODELS
+    const load = vi.fn(async () => ({ models, warnings: [] }))
+    const adapter = makeAdapter({ loadModels: load })
+    expect((await adapter.listModels('cline')).some(m => m.id === 'vendor/new-model')).toBe(false)
+    const before = load.mock.calls.length
+    models = [...MODELS, { id: 'vendor/new-model', name: 'Vendor New Model' } as ClineModel]
+    // 未刷新前：remoteComplete 短路 ⇒ 仍看不到新模型。
+    expect((await adapter.listModels('cline')).some(m => m.id === 'vendor/new-model')).toBe(false)
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(load.mock.calls.length).toBeGreaterThan(before)
+    expect((await adapter.listModels('cline')).some(m => m.id === 'vendor/new-model')).toBe(true)
+  })
+
+  it('刷新失败返回 false 且保留旧目录（不把兜底子集回写）', async () => {
+    let fail = false
+    const adapter = makeAdapter({
+      loadModels: async () => {
+        if (fail) throw new Error('offline')
+        return { models: MODELS, warnings: [] }
+      },
+    })
+    const first = await adapter.listModels('cline')
+    expect(first.length).toBeGreaterThan(0)
+    fail = true
+    await expect(adapter.refreshForPanel()).resolves.toBe(false)
+    expect((await adapter.listModels('cline')).length).toBeGreaterThan(0)
   })
 })
